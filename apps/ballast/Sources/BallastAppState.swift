@@ -19,6 +19,7 @@ final class BallastAppState {
     // Navigation & Scoped State
     var selectedTab: BallastTab = .cockpit
     var config: BallastConfig = BallastConfig()
+    var showOnboarding = false
 
     // Cockpit, Trends, Journal & Bounded AI Telemetry
     var cockpit: BallastCockpitSnapshot?
@@ -194,6 +195,16 @@ final class BallastAppState {
         }
     }
 
+    func authorizeMedicationsContext() async {
+        do {
+            try await syncEngine.requestMedicationPerObjectAuthorization()
+            statusMessage = "Medications context updated"
+            await syncNow()
+        } catch {
+            statusMessage = error.localizedDescription
+        }
+    }
+
     func syncNow() async {
         guard !isSyncing else { return }
         isSyncing = true
@@ -330,12 +341,13 @@ final class BallastAppState {
                         bedtime: bed,
                         wakeTime: wake,
                         efficiencyPercent: 96.4,
-                        sourceCount: 1
+                        sourceCount: 1,
+                        asleepEpochIntervals: [SleepEpochInterval(start: bed, end: wake)]
                     ),
                     recovery: RecoverySummary(
                         hrvSDNNMs: sdnn,
                         hrvRMSSDMs: rmssd,
-                        hrvSampleContext: "sleep_rmssd",
+                        hrvSampleContext: "native_sleep_rmssd",
                         restingHeartRateBPM: rhr,
                         vo2Max: 50.2 + Double(34 - offset) * 0.03,
                         respiratoryRateBPM: resp,
@@ -394,6 +406,18 @@ final class BallastAppState {
                         activeEnergyKcal: isRide ? 640 : 495,
                         averageHeartRateBPM: isRide ? 142 : 152,
                         effortScore: isRide ? 6 : 7,
+                        effortSource: "user_rated",
+                        heartRateZones: isRide
+                            ? [
+                                WorkoutHeartRateZoneDuration(zoneIndex: 1, lowerBoundBPM: 100, upperBoundBPM: 125, durationSeconds: 420),
+                                WorkoutHeartRateZoneDuration(zoneIndex: 2, lowerBoundBPM: 125, upperBoundBPM: 145, durationSeconds: 2_340),
+                                WorkoutHeartRateZoneDuration(zoneIndex: 3, lowerBoundBPM: 145, upperBoundBPM: 162, durationSeconds: 540)
+                            ]
+                            : [
+                                WorkoutHeartRateZoneDuration(zoneIndex: 2, lowerBoundBPM: 125, upperBoundBPM: 145, durationSeconds: 660),
+                                WorkoutHeartRateZoneDuration(zoneIndex: 3, lowerBoundBPM: 145, upperBoundBPM: 162, durationSeconds: 1_080),
+                                WorkoutHeartRateZoneDuration(zoneIndex: 4, lowerBoundBPM: 162, upperBoundBPM: 176, durationSeconds: 360)
+                            ],
                         runningPowerAvgWatts: isRide ? nil : 286,
                         sourceName: "Apple Watch"
                     )
@@ -415,6 +439,14 @@ final class BallastAppState {
                 activeEnergyKcal: 612,
                 averageHeartRateBPM: 164,
                 effortScore: 7,
+                effortSource: "user_rated",
+                heartRateZones: [
+                    WorkoutHeartRateZoneDuration(zoneIndex: 1, lowerBoundBPM: 100, upperBoundBPM: 125, durationSeconds: 240),
+                    WorkoutHeartRateZoneDuration(zoneIndex: 2, lowerBoundBPM: 125, upperBoundBPM: 145, durationSeconds: 540),
+                    WorkoutHeartRateZoneDuration(zoneIndex: 3, lowerBoundBPM: 145, upperBoundBPM: 162, durationSeconds: 720),
+                    WorkoutHeartRateZoneDuration(zoneIndex: 4, lowerBoundBPM: 162, upperBoundBPM: 176, durationSeconds: 900),
+                    WorkoutHeartRateZoneDuration(zoneIndex: 5, lowerBoundBPM: 176, upperBoundBPM: 190, durationSeconds: 240)
+                ],
                 runningPowerAvgWatts: 318,
                 sourceName: "Apple Watch",
                 segments: [

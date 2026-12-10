@@ -27,6 +27,10 @@ struct TrendsView: View {
                                 Task { await state.reloadTrends(days: newValue) }
                             }
 
+                            if report.sleepRegularityIndex != nil || report.latestACWR != nil {
+                                circadianAndLoadCard(report)
+                            }
+
                             recoveryAndStrainChart(report.points)
 
                             hrvAndRHRChart(report.points)
@@ -50,6 +54,55 @@ struct TrendsView: View {
                 }
             }
             .navigationTitle("Trends")
+        }
+    }
+
+    private func circadianAndLoadCard(_ report: BallastTrendsReport) -> some View {
+        HStack(spacing: 12) {
+            if let sri = report.sleepRegularityIndex {
+                VStack(alignment: .leading, spacing: 4) {
+                    Label("Sleep Regularity", systemImage: "moon.stars.fill")
+                        .font(.caption.weight(.semibold))
+                        .foregroundStyle(.secondary)
+                        .lineLimit(1)
+                    Text(String(format: "%.0f / 100", sri))
+                        .font(.title3.weight(.bold).monospacedDigit())
+                        .foregroundStyle(sri >= 75 ? BulkheadPalette.gaugeEmerald : BulkheadPalette.marineBrass)
+                    Text("Phillips 14d SRI")
+                        .font(.caption2)
+                        .foregroundStyle(.secondary)
+                }
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .padding(12)
+                .background(.regularMaterial, in: RoundedRectangle(cornerRadius: BulkheadMetrics.cardCornerRadius, style: .continuous))
+            }
+
+            if let acwr = report.latestACWR {
+                VStack(alignment: .leading, spacing: 4) {
+                    Label("Workload ACWR", systemImage: "flame.fill")
+                        .font(.caption.weight(.semibold))
+                        .foregroundStyle(.secondary)
+                        .lineLimit(1)
+                    Text(String(format: "%.2f", acwr.ratio))
+                        .font(.title3.weight(.bold).monospacedDigit())
+                        .foregroundStyle(acwrColor(acwr.status))
+                    Text(acwr.status.displayLabel)
+                        .font(.caption2)
+                        .foregroundStyle(.secondary)
+                }
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .padding(12)
+                .background(.regularMaterial, in: RoundedRectangle(cornerRadius: BulkheadMetrics.cardCornerRadius, style: .continuous))
+            }
+        }
+    }
+
+    private func acwrColor(_ status: ACWRStatus) -> Color {
+        switch status {
+        case .sweetSpot: BulkheadPalette.gaugeEmerald
+        case .taper, .calibrating: .secondary
+        case .overreaching: BulkheadPalette.marineBrass
+        case .spike: .red
         }
     }
 

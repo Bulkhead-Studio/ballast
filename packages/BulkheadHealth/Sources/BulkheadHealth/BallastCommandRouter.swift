@@ -159,13 +159,19 @@ public struct BallastCommandRouter: Sendable {
 
         let workouts = try store.loadWorkouts(since: nil, activityType: nil, limit: nil)
         let journal = try mergedJournalEntries(days: 90)
-        let engine = makeEngine(config: config)
+        let status = try? store.loadSyncStatus()
+        let limitedWarning: String? = {
+            guard let truncated = status?.limitedAccessTruncatedDays, truncated < 30 else { return nil }
+            return "Apple Health limited access exposes only \(truncated)d of history — grant full history in Health Settings for 60d baselines."
+        }()
+        let engine = makeEngine(config: config, syncStatus: status)
         return engine.evaluateCockpit(
             targetDay: targetDay,
             dailySummaries: dailies,
             workouts: workouts,
             journalEntries: journal,
             includeHealthspan: config.scopes.healthspan,
+            limitedAccessWarning: limitedWarning,
             generatedAt: referenceDate
         )
     }
@@ -183,7 +189,7 @@ public struct BallastCommandRouter: Sendable {
             targetDay = dailies.first?.day ?? BulkheadHealthCodec.dayString(from: referenceDate, timeZone: timeZone)
         }
         let workouts = try store.loadWorkouts(since: nil, activityType: nil, limit: nil)
-        let engine = makeEngine(config: config)
+        let engine = makeEngine(config: config, syncStatus: try? store.loadSyncStatus())
         return engine.explainRecovery(targetDay: targetDay, dailySummaries: dailies, workouts: workouts)
     }
 
@@ -192,8 +198,30 @@ public struct BallastCommandRouter: Sendable {
         let fetchCount = max(90, days + 60)
         let dailies = try store.loadDailySummaries(days: fetchCount, exactDay: nil)
         let workouts = try store.loadWorkouts(since: nil, activityType: nil, limit: nil)
-        let engine = makeEngine(config: config)
+        let engine = makeEngine(config: config, syncStatus: try? store.loadSyncStatus())
         return engine.evaluateTrends(days: days, dailySummaries: dailies, workouts: workouts)
+    }
+
+    public func medications(
+        includeArchived: Bool = false,
+        doseDays: Int = 30,
+        now: Date = Date()
+    ) throws -> MedicationsSnapshot {
+        guard let snapshot = try store.loadMedicationsSnapshot() else {
+            return MedicationsSnapshot(updatedAt: now, medications: [], recentDoses: [])
+        }
+        let filteredMeds = includeArchived
+            ? snapshot.medications
+            : snapshot.medications.filter { !$0.isArchived }
+        let cutoff = Calendar.current.date(byAdding: .day, value: -max(1, doseDays), to: now)
+            ?? now.addingTimeInterval(-Double(max(1, doseDays)) * 86400)
+        let filteredDoses = snapshot.recentDoses.filter { $0.loggedAt >= cutoff }
+        return MedicationsSnapshot(
+            schemaVersion: snapshot.schemaVersion,
+            updatedAt: snapshot.updatedAt,
+            medications: filteredMeds,
+            recentDoses: filteredDoses
+        )
     }
 
     // MARK: - Raw HealthKit Deltas & Sync Status
@@ -231,6 +259,8 @@ public struct BallastCommandRouter: Sendable {
                     activeEnergyKcal: w.activeEnergyKcal,
                     averageHeartRateBPM: w.averageHeartRateBPM,
                     effortScore: w.effortScore,
+                    effortSource: w.effortSource,
+                    heartRateZones: w.heartRateZones,
                     runningPowerAvgWatts: w.runningPowerAvgWatts,
                     runningSpeedAvgMetersPerSecond: w.runningSpeedAvgMetersPerSecond,
                     runningStrideLengthMeters: w.runningStrideLengthMeters,
@@ -474,10 +504,10 @@ public struct BallastCommandRouter: Sendable {
 
     // MARK: - Private Helpers
 
-    private func makeEngine(config: BallastConfig) -> BallastPhysiologyEngine {
+    private func makeEngine(config: BallastConfig, syncStatus: SyncStatusRecord? = nil) -> BallastPhysiologyEngine {
         BallastPhysiologyEngine(
             sleepGoalHours: config.sleepGoalHours,
-            maxHeartRateBPM: config.maxHeartRateBPM ?? 190.0,
+            maxHeartRateBPM: config.maxHeartRateBPM ?? syncStatus?.watchConfiguredMaxHeartRateBPM ?? 190.0,
             timeZone: timeZone
         )
     }

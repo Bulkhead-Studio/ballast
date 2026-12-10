@@ -18,6 +18,7 @@ public enum HealthMetricKind: String, CaseIterable, Sendable {
     case spo2 = "spo2"
     case walkingHeartRate = "walking-heart-rate"
     case wristTemperature = "wrist-temperature"
+    case sleepingBreathingDisturbances = "sleeping-breathing-disturbances"
 
     // Daily Activity
     case steps = "steps"
@@ -62,6 +63,7 @@ public enum HealthMetricKind: String, CaseIterable, Sendable {
         case .spo2: return .oxygenSaturation
         case .walkingHeartRate: return .walkingHeartRateAverage
         case .wristTemperature: return .appleSleepingWristTemperature
+        case .sleepingBreathingDisturbances: return .appleSleepingBreathingDisturbances
         case .steps: return .stepCount
         case .activeEnergy: return .activeEnergyBurned
         case .basalEnergy: return .basalEnergyBurned
@@ -102,6 +104,8 @@ public enum HealthMetricKind: String, CaseIterable, Sendable {
             return .percent()
         case .wristTemperature:
             return .degreeCelsius()
+        case .sleepingBreathingDisturbances:
+            return .count()
         case .steps:
             return .count()
         case .activeEnergy, .basalEnergy, .dietaryEnergy:
@@ -259,8 +263,33 @@ public enum BallastHealthKitPermissions: Sendable {
         if let menstrualType = HKObjectType.categoryType(forIdentifier: .menstrualFlow) {
             types.insert(menstrualType)
         }
+        if let dobType = HKObjectType.characteristicType(forIdentifier: .dateOfBirth) {
+            types.insert(dobType)
+        }
+        if let sexType = HKObjectType.characteristicType(forIdentifier: .biologicalSex) {
+            types.insert(sexType)
+        }
+        if #available(iOS 26.2, macOS 26.2, watchOS 26.2, *) {
+            if let htnType = HKObjectType.categoryType(forIdentifier: .hypertensionEvent) {
+                types.insert(htnType)
+            }
+        }
+        if #available(iOS 27.0, macOS 27.0, watchOS 27.0, *) {
+            if let rmssdType = HKQuantityType.quantityType(forIdentifier: .heartRateVariabilityRMSSD) {
+                types.insert(rmssdType)
+            }
+        }
         types.insert(HKObjectType.activitySummaryType())
-        return types
+        // INVARIANT: Never pass per-object authorization types (e.g. userAnnotatedMedicationType / medicationDoseEventType)
+        // into bulk requestAuthorization(toShare:read:) — HealthKit throws NSInvalidArgumentException.
+        return types.filter { !$0.requiresPerObjectAuthorization() }
+    }
+
+    /// iOS 26+ Medications require per-object read authorization (`requestPerObjectReadAuthorization`)
+    /// rather than bulk `requestAuthorization(toShare:read:)`.
+    @available(iOS 26.0, macOS 26.0, watchOS 26.0, *)
+    public static func perObjectMedicationType() -> HKObjectType {
+        HKObjectType.userAnnotatedMedicationType()
     }
 
     /// Phase 2 seam: Ballast stays read-only unless Strength or opt-in raw-macro MCP writing is enabled.
@@ -298,6 +327,11 @@ public enum BallastHealthKitPermissions: Sendable {
         for metric: HealthMetricKind in [.hrv, .restingHeartRate, .weight, .dietaryEnergy] {
             if let qt = metric.quantityType {
                 list.append((qt, .hourly))
+            }
+        }
+        if #available(iOS 27.0, macOS 27.0, watchOS 27.0, *) {
+            if let rmssd = HKQuantityType.quantityType(forIdentifier: .heartRateVariabilityRMSSD) {
+                list.append((rmssd, .hourly))
             }
         }
         return list

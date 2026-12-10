@@ -139,6 +139,8 @@ public actor TelegraphMCPServer {
                 payloadJSON = try toolGetWorkouts(args: args)
             case "get_daily_summary":
                 payloadJSON = try toolGetDailySummary(args: args)
+            case "get_medications":
+                payloadJSON = try toolGetMedications(args: args)
             case "get_sync_status":
                 payloadJSON = try encodePretty(try router.syncStatus())
             case "get_ballast_config":
@@ -286,6 +288,12 @@ public actor TelegraphMCPServer {
         let exactDay = args["date"]?.stringValue
         let days = args["days"]?.intValue ?? 7
         return try encodePretty(try router.dailySummaries(days: exactDay == nil ? days : nil, exactDay: exactDay))
+    }
+
+    private func toolGetMedications(args: [String: JSONValue]) throws -> String {
+        let includeArchived = args["include_archived"]?.boolValue ?? false
+        let doseDays = args["dose_days"]?.intValue ?? 30
+        return try encodePretty(try router.medications(includeArchived: includeArchived, doseDays: doseDays))
     }
 
     // MARK: - Watch Workout Write Tools
@@ -631,12 +639,23 @@ public actor TelegraphMCPServer {
             ]),
             .object([
                 "name": .string("get_daily_summary"),
-                "description": .string("Read daily Apple Health rollups: deduped sleep stages, nocturnal HRV, RHR, VO2max, activity, Tare body composition, and dietary nutrition."),
+                "description": .string("Read daily Apple Health rollups: deduped sleep stages, nocturnal HRV, RHR, VO2max, breathing disturbances, hypertension events, activity, Tare body composition, and dietary nutrition."),
                 "inputSchema": .object([
                     "type": .string("object"),
                     "properties": .object([
                         "days": .object(["type": .string("integer"), "default": .int(7)]),
                         "date": .object(["type": .string("string"), "description": .string("Exact YYYY-MM-DD day to fetch")])
+                    ])
+                ])
+            ]),
+            .object([
+                "name": .string("get_medications"),
+                "description": .string("Read synced Apple Health medications (iOS 26 HKUserAnnotatedMedication) and recent dose adherence logs (HKMedicationDoseEvent) for clinical confounder context."),
+                "inputSchema": .object([
+                    "type": .string("object"),
+                    "properties": .object([
+                        "include_archived": .object(["type": .string("boolean"), "default": .bool(false)]),
+                        "dose_days": .object(["type": .string("integer"), "default": .int(30)])
                     ])
                 ])
             ]),

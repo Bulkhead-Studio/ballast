@@ -53,6 +53,13 @@ public protocol HealthContainerStore: Sendable {
     func loadJournalEntries(days: Int?, exactDay: String?) throws -> [JournalEntry]
     func saveGramSiblingContext(_ context: GramSiblingDailyContext) throws
     func loadGramSiblingContexts(days: Int?, exactDay: String?) throws -> [GramSiblingDailyContext]
+    func saveMedicationsSnapshot(_ snapshot: MedicationsSnapshot) throws
+    func loadMedicationsSnapshot() throws -> MedicationsSnapshot?
+}
+
+public extension HealthContainerStore {
+    func saveMedicationsSnapshot(_ snapshot: MedicationsSnapshot) throws {}
+    func loadMedicationsSnapshot() throws -> MedicationsSnapshot? { nil }
 }
 
 public final class CoordinatedContainerFileStore: HealthContainerStore, @unchecked Sendable {
@@ -413,6 +420,21 @@ public final class CoordinatedContainerFileStore: HealthContainerStore, @uncheck
             return Array(contexts.prefix(days))
         }
         return contexts
+    }
+
+    // MARK: - Read-Only Medications Snapshot (iOS 26+ Apple Health)
+
+    public func saveMedicationsSnapshot(_ snapshot: MedicationsSnapshot) throws {
+        let dir = directoryURL(BulkheadContainerLayout.medicationsDirectory)
+        let fileURL = dir.appendingPathComponent(BulkheadContainerLayout.medicationsSnapshotFilename)
+        try writeJSON(snapshot, to: fileURL)
+    }
+
+    public func loadMedicationsSnapshot() throws -> MedicationsSnapshot? {
+        let fileURL = directoryURL(BulkheadContainerLayout.medicationsDirectory)
+            .appendingPathComponent(BulkheadContainerLayout.medicationsSnapshotFilename)
+        guard let data = try readData(from: fileURL) else { return nil }
+        return try BulkheadHealthCodec.makeDecoder().decode(MedicationsSnapshot.self, from: data)
     }
 
     // MARK: - Coordinated Primitives

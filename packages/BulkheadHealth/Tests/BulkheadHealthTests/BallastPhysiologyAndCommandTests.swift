@@ -426,3 +426,225 @@ private func buildBaselineHistory(
     #expect(writer.savedEntries().count == 1)
     #expect(try store.loadDietaryEntry(id: entry.id)?.status == .ingested)
 }
+
+// MARK: - Slice 3: iOS 27 Native RMSSD, Sleep Episode Clustering, Phillips SRI, Edwards Zones & EWMA ACWR
+
+@Test func nativeRMSSDTakesPriorityOverHeartbeatSeriesAndNeverMixesSDNN() {
+    let utc = TimeZone(secondsFromGMT: 0)!
+    let dayStart = BulkheadHealthCodec.date(fromDayString: "2026-12-10", timeZone: utc)!
+    let bed = dayStart.addingTimeInterval(-3600)   // 23:00
+    let wake = dayStart.addingTimeInterval(7 * 3600) // 07:00
+
+    let selection = NocturnalHRVCalculator.selectNocturnalHRV(
+        dayStart: dayStart,
+        sleepWindow: (bed, wake),
+        nativeRMSSDSamples: [
+            TimedHRVReading(date: dayStart.addingTimeInterval(2 * 3600), valueMs: 64.0),
+            TimedHRVReading(date: dayStart.addingTimeInterval(4 * 3600), valueMs: 68.0),
+            TimedHRVReading(date: dayStart.addingTimeInterval(14 * 3600), valueMs: 25.0) // daytime excluded
+        ],
+        sleepSeriesRMSSDs: [52.0, 54.0],
+        sdnnSamples: [
+            TimedHRVReading(date: dayStart.addingTimeInterval(3 * 3600), valueMs: 74.0)
+        ],
+        timeZone: utc
+    )
+
+    #expect(selection.rmssdMs == 66.0)
+    #expect(selection.sdnnMs == 74.0)
+    #expect(selection.context == "native_sleep_rmssd")
+}
+
+@Test func sleepEpisodeClusteringSeparatesPrimaryNightFromDaytimeNapsAndHandlesShiftWork() throws {
+    let utc = TimeZone(secondsFromGMT: 0)!
+    let dayStart = BulkheadHealthCodec.date(fromDayString: "2026-12-10", timeZone: utc)!
+
+    // Primary night: 23:00 (Dec 9) -> 06:30 (Dec 10) with a brief 20-min awake gap (< 45m, stays same episode).
+    let night1Start = dayStart.addingTimeInterval(-3600)
+    let night1Mid = dayStart.addingTimeInterval(2 * 3600)
+    let night2Start = dayStart.addingTimeInterval(2 * 3600 + 20 * 60)
+    let night2End = dayStart.addingTimeInterval(6.5 * 3600)
+
+    // Afternoon nap: 14:00 -> 14:45 (45 min, gap > 45m from primary night -> counted as nap, not primary night).
+    let napStart = dayStart.addingTimeInterval(14 * 3600)
+    let napEnd = dayStart.addingTimeInterval(14.75 * 3600)
+
+    // Night-shift day (Dec 11): sleeps 09:00 -> 16:30 (7.5h, wakes past 16:00 -> still captured via >= 3h shift fallback).
+    let shiftDayStart = BulkheadHealthCodec.date(fromDayString: "2026-12-11", timeZone: utc)!
+    let shiftStart = shiftDayStart.addingTimeInterval(9 * 3600)
+    let shiftEnd = shiftDayStart.addingTimeInterval(16.5 * 3600)
+
+    let intervals: [RawSleepInterval] = [
+        RawSleepInterval(start: night1Start, end: night1Mid, stage: .asleepDeep, sourceName: "Apple Watch", sourceBundleID: "com.apple.health"),
+        RawSleepInterval(start: night1Mid, end: night2Start, stage: .awake, sourceName: "Apple Watch", sourceBundleID: "com.apple.health"),
+        RawSleepInterval(start: night2Start, end: night2End, stage: .asleepCore, sourceName: "Apple Watch", sourceBundleID: "com.apple.health"),
+        RawSleepInterval(start: napStart, end: napEnd, stage: .asleepCore, sourceName: "Apple Watch", sourceBundleID: "com.apple.health"),
+        RawSleepInterval(start: shiftStart, end: shiftEnd, stage: .asleepCore, sourceName: "Apple Watch", sourceBundleID: "com.apple.health")
+    ]
+
+    let grouped = SleepIntervalDeduplicator.aggregateByWakeDay(intervals, timeZone: utc)
+    let dec10 = try #require(grouped["2026-12-10"])
+    #expect(abs(dec10.totalHours - 7.17) < 0.05)
+    #expect(dec10.napCount == 1)
+    #expect(abs((dec10.napHours ?? 0) - 0.75) < 0.02)
+    #expect(dec10.wakeTime == night2End)
+    #expect((dec10.asleepEpochIntervals?.count ?? 0) == 3)
+
+    let dec11 = try #require(grouped["2026-12-11"])
+    #expect(abs(dec11.totalHours - 7.5) < 0.02)
+    #expect(dec11.napCount == nil)
+}
+
+@Test func phillipsSRIScores100ForIdenticalSchedulesAndDropsOnIrregularBedtimes() throws {
+    let utc = TimeZone(secondsFromGMT: 0)!
+    var calendar = Calendar(identifier: .gregorian)
+    calendar.timeZone = utc
+    let baseDay = BulkheadHealthCodec.date(fromDayString: "2026-12-01", timeZone: utc)!
+
+    // 1. Identical schedule every night (23:00 -> 07:00) over 10 days -> SRI == 100.0
+    var steady: [DailyHealthSummary] = []
+    var erratic: [DailyHealthSummary] = []
+    for offset in 0..<10 {
+        let dayStart = calendar.date(byAdding: .day, value: offset, to: baseDay)!
+        let dayStr = BulkheadHealthCodec.dayString(from: dayStart, timeZone: utc)
+
+        let steadyBed = dayStart.addingTimeInterval(-3600)
+        let steadyWake = dayStart.addingTimeInterval(7 * 3600)
+        steady.append(DailyHealthSummary(
+            day: dayStr,
+            sleep: SleepSummary(
+                totalHours: 8.0,
+                bedtime: steadyBed,
+                wakeTime: steadyWake,
+                asleepEpochIntervals: [SleepEpochInterval(start: steadyBed, end: steadyWake)]
+            )
+        ))
+
+        let shiftHours: Double = offset % 2 == 0 ? 0.0 : 4.0
+        let errBed = dayStart.addingTimeInterval((-1.0 + shiftHours) * 3600)
+        let errWake = dayStart.addingTimeInterval((7.0 + shiftHours) * 3600)
+        erratic.append(DailyHealthSummary(
+            day: dayStr,
+            sleep: SleepSummary(
+                totalHours: 8.0,
+                bedtime: errBed,
+                wakeTime: errWake,
+                asleepEpochIntervals: [SleepEpochInterval(start: errBed, end: errWake)]
+            )
+        ))
+    }
+
+    let steadySRI = try #require(SleepRegularityCalculator.computePhillipsSRI(summaries: steady, windowDays: 14, timeZone: utc))
+    let erraticSRI = try #require(SleepRegularityCalculator.computePhillipsSRI(summaries: erratic, windowDays: 14, timeZone: utc))
+    #expect(steadySRI == 100.0)
+    #expect(erraticSRI < 60.0)
+}
+
+@Test func edwardsZoneTRIMPAndEWMAACWRThrottleTargetStrainOnWorkloadSpike() throws {
+    let utc = TimeZone(secondsFromGMT: 0)!
+    var calendar = Calendar(identifier: .gregorian)
+    calendar.timeZone = utc
+
+    let history = buildBaselineHistory(days: 28, endingDay: "2026-12-28", timeZone: utc)
+    // Days 1..23: steady light Zone 2 rides (~30m Z2).
+    // Days 24..28: sudden 5-day high-intensity Zone 4/5 block -> drives EWMA ACWR > 1.40!
+    var workouts: [WorkoutDeltaRecord] = []
+    for (idx, summary) in history.enumerated() {
+        let dayStart = BulkheadHealthCodec.date(fromDayString: summary.day, timeZone: utc)!
+        let start = dayStart.addingTimeInterval(8 * 3600)
+        if idx < 23 {
+            workouts.append(WorkoutDeltaRecord(
+                externalUUID: UUID(),
+                activityType: "cycling",
+                start: start,
+                end: start.addingTimeInterval(1800),
+                durationSeconds: 1800,
+                heartRateZones: [
+                    WorkoutHeartRateZoneDuration(zoneIndex: 1, durationSeconds: 600),
+                    WorkoutHeartRateZoneDuration(zoneIndex: 2, durationSeconds: 1200)
+                ]
+            ))
+        } else {
+            workouts.append(WorkoutDeltaRecord(
+                externalUUID: UUID(),
+                activityType: "running",
+                start: start,
+                end: start.addingTimeInterval(4500),
+                durationSeconds: 4500,
+                effortScore: 9,
+                effortSource: "user_rated",
+                heartRateZones: [
+                    WorkoutHeartRateZoneDuration(zoneIndex: 3, durationSeconds: 900),
+                    WorkoutHeartRateZoneDuration(zoneIndex: 4, durationSeconds: 2400),
+                    WorkoutHeartRateZoneDuration(zoneIndex: 5, durationSeconds: 1200)
+                ]
+            ))
+        }
+    }
+
+    let engine = BallastPhysiologyEngine(sleepGoalHours: 7.5, maxHeartRateBPM: 190, timeZone: utc)
+    let cockpit = engine.evaluateCockpit(
+        targetDay: "2026-12-28",
+        dailySummaries: history,
+        workouts: workouts,
+        includeHealthspan: false
+    )
+
+    let acwr = try #require(cockpit.strain.acwr)
+    #expect(acwr.calibratedDays >= 14)
+    #expect(acwr.ratio > 1.40)
+    #expect(acwr.status == .overreaching || acwr.status == .spike)
+    // Even with normal/green baseline recovery, ACWR > 1.40 must throttle Target Strain to Restore (<= 35 / 7.4).
+    #expect(cockpit.strain.targetRange.maxScore <= 35)
+    #expect(cockpit.strain.targetRange.guidance.contains("ACWR"))
+    // Edwards TRIMP from 75m of Z3-Z5 must register strong high-output Strain.
+    #expect(cockpit.strain.cardiovascularLoad > 180.0)
+}
+
+@Test func medicationsSnapshotBreathingDisturbancesHypertensionAndLimitedAccessRoundTrip() throws {
+    let tempDir = FileManager.default.temporaryDirectory
+        .appendingPathComponent("ballast-slice3-router-\(UUID().uuidString)", isDirectory: true)
+    defer { try? FileManager.default.removeItem(at: tempDir) }
+
+    let utc = TimeZone(secondsFromGMT: 0)!
+    let store = CoordinatedContainerFileStore(rootURL: tempDir)
+    let now = BulkheadHealthCodec.date(fromDayString: "2026-12-10", timeZone: utc)!.addingTimeInterval(10 * 3600)
+
+    try store.saveSyncStatus(SyncStatusRecord(
+        lastSuccessAt: now,
+        earliestAuthorizedSampleDate: now.addingTimeInterval(-10 * 86400),
+        limitedAccessTruncatedDays: 10,
+        watchConfiguredMaxHeartRateBPM: 186
+    ))
+    try store.saveMedicationsSnapshot(MedicationsSnapshot(
+        updatedAt: now,
+        medications: [
+            MedicationRecord(displayName: "Magnesium Glycinate", nickname: "Evening Mag", generalForm: "capsule", isArchived: false, hasSchedule: true),
+            MedicationRecord(displayName: "Old Antibiotic", isArchived: true, hasSchedule: false)
+        ],
+        recentDoses: [
+            MedicationDoseRecord(medicationName: "Evening Mag", loggedAt: now.addingTimeInterval(-3600), scheduleType: "scheduled", status: "taken", doseQuantity: 400, scheduledDoseQuantity: 400, unit: "mg")
+        ]
+    ))
+    try store.saveDailySummary(DailyHealthSummary(
+        day: "2026-12-10",
+        updatedAt: now,
+        sleep: SleepSummary(totalHours: 7.2, deepHours: 1.4, remHours: 1.6, coreHours: 4.2, breathingDisturbancesValue: 12.4, breathingDisturbancesElevated: true),
+        recovery: RecoverySummary(hrvRMSSDMs: 60, restingHeartRateBPM: 52, hypertensionEventDetected: true)
+    ))
+
+    let router = BallastCommandRouter(store: store, timeZone: utc)
+    let medsActive = try router.medications(includeArchived: false, doseDays: 30, now: now)
+    #expect(medsActive.medications.count == 1)
+    #expect(medsActive.medications[0].displayName == "Magnesium Glycinate")
+    #expect(medsActive.recentDoses.count == 1)
+
+    let medsAll = try router.medications(includeArchived: true, doseDays: 30, now: now)
+    #expect(medsAll.medications.count == 2)
+
+    let cockpit = try router.cockpitSnapshot(day: "2026-12-10", referenceDate: now)
+    #expect(cockpit.limitedAccessWarning?.contains("10d") == true)
+    #expect(cockpit.healthMonitor.status == .alert)
+    #expect(cockpit.healthMonitor.checks.contains { $0.metric == "sleeping_breathing_disturbances" && $0.status == .elevated })
+    #expect(cockpit.healthMonitor.checks.contains { $0.metric == "hypertension_event" && $0.status == .elevated })
+}

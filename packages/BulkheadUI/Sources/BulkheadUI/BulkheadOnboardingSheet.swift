@@ -152,7 +152,6 @@ public struct BulkheadOnboardingSheet: View {
             Spacer()
 
             Button {
-                onPrimaryAction()
                 dismiss()
             } label: {
                 Image(systemName: "xmark")

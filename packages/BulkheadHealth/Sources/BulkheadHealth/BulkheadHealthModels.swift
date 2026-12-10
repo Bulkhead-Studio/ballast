@@ -100,6 +100,25 @@ public struct WorkoutSegmentRecord: Codable, Equatable, Sendable {
     }
 }
 
+public struct WorkoutHeartRateZoneDuration: Codable, Equatable, Sendable {
+    public let zoneIndex: Int
+    public let lowerBoundBPM: Double?
+    public let upperBoundBPM: Double?
+    public let durationSeconds: Double
+
+    public init(
+        zoneIndex: Int,
+        lowerBoundBPM: Double? = nil,
+        upperBoundBPM: Double? = nil,
+        durationSeconds: Double
+    ) {
+        self.zoneIndex = zoneIndex
+        self.lowerBoundBPM = lowerBoundBPM
+        self.upperBoundBPM = upperBoundBPM
+        self.durationSeconds = durationSeconds
+    }
+}
+
 public struct WorkoutDeltaRecord: Codable, Equatable, Identifiable, Sendable {
     public var id: UUID { externalUUID }
 
@@ -118,6 +137,8 @@ public struct WorkoutDeltaRecord: Codable, Equatable, Identifiable, Sendable {
     public let activeEnergyKcal: Double?
     public let averageHeartRateBPM: Double?
     public let effortScore: Double?
+    public let effortSource: String?
+    public let heartRateZones: [WorkoutHeartRateZoneDuration]
     public let runningPowerAvgWatts: Double?
     public let runningSpeedAvgMetersPerSecond: Double?
     public let runningStrideLengthMeters: Double?
@@ -143,6 +164,8 @@ public struct WorkoutDeltaRecord: Codable, Equatable, Identifiable, Sendable {
         activeEnergyKcal: Double? = nil,
         averageHeartRateBPM: Double? = nil,
         effortScore: Double? = nil,
+        effortSource: String? = nil,
+        heartRateZones: [WorkoutHeartRateZoneDuration] = [],
         runningPowerAvgWatts: Double? = nil,
         runningSpeedAvgMetersPerSecond: Double? = nil,
         runningStrideLengthMeters: Double? = nil,
@@ -167,6 +190,8 @@ public struct WorkoutDeltaRecord: Codable, Equatable, Identifiable, Sendable {
         self.activeEnergyKcal = activeEnergyKcal
         self.averageHeartRateBPM = averageHeartRateBPM
         self.effortScore = effortScore
+        self.effortSource = effortSource
+        self.heartRateZones = heartRateZones
         self.runningPowerAvgWatts = runningPowerAvgWatts
         self.runningSpeedAvgMetersPerSecond = runningSpeedAvgMetersPerSecond
         self.runningStrideLengthMeters = runningStrideLengthMeters
@@ -194,6 +219,8 @@ public struct WorkoutDeltaRecord: Codable, Equatable, Identifiable, Sendable {
         activeEnergyKcal = try c.decodeIfPresent(Double.self, forKey: .activeEnergyKcal)
         averageHeartRateBPM = try c.decodeIfPresent(Double.self, forKey: .averageHeartRateBPM)
         effortScore = try c.decodeIfPresent(Double.self, forKey: .effortScore)
+        effortSource = try c.decodeIfPresent(String.self, forKey: .effortSource)
+        heartRateZones = try c.decodeIfPresent([WorkoutHeartRateZoneDuration].self, forKey: .heartRateZones) ?? []
         runningPowerAvgWatts = try c.decodeIfPresent(Double.self, forKey: .runningPowerAvgWatts)
         runningSpeedAvgMetersPerSecond = try c.decodeIfPresent(Double.self, forKey: .runningSpeedAvgMetersPerSecond)
         runningStrideLengthMeters = try c.decodeIfPresent(Double.self, forKey: .runningStrideLengthMeters)
@@ -212,6 +239,16 @@ public struct WorkoutDeltaRecord: Codable, Equatable, Identifiable, Sendable {
 
 // MARK: - Daily Health Rollups (Recovery, Activity, Tare Body Comp, Gram Nutrition)
 
+public struct SleepEpochInterval: Codable, Equatable, Sendable {
+    public let start: Date
+    public let end: Date
+
+    public init(start: Date, end: Date) {
+        self.start = start
+        self.end = end
+    }
+}
+
 public struct SleepSummary: Codable, Equatable, Sendable {
     public let totalHours: Double
     public let deepHours: Double
@@ -223,6 +260,11 @@ public struct SleepSummary: Codable, Equatable, Sendable {
     public let wakeTime: Date?
     public let efficiencyPercent: Double?
     public let sourceCount: Int?
+    public let napHours: Double?
+    public let napCount: Int?
+    public let asleepEpochIntervals: [SleepEpochInterval]?
+    public let breathingDisturbancesValue: Double?
+    public let breathingDisturbancesElevated: Bool?
 
     public init(
         totalHours: Double,
@@ -234,7 +276,12 @@ public struct SleepSummary: Codable, Equatable, Sendable {
         bedtime: Date? = nil,
         wakeTime: Date? = nil,
         efficiencyPercent: Double? = nil,
-        sourceCount: Int? = nil
+        sourceCount: Int? = nil,
+        napHours: Double? = nil,
+        napCount: Int? = nil,
+        asleepEpochIntervals: [SleepEpochInterval]? = nil,
+        breathingDisturbancesValue: Double? = nil,
+        breathingDisturbancesElevated: Bool? = nil
     ) {
         self.totalHours = totalHours
         self.deepHours = deepHours
@@ -246,6 +293,11 @@ public struct SleepSummary: Codable, Equatable, Sendable {
         self.wakeTime = wakeTime
         self.efficiencyPercent = efficiencyPercent
         self.sourceCount = sourceCount
+        self.napHours = napHours
+        self.napCount = napCount
+        self.asleepEpochIntervals = asleepEpochIntervals
+        self.breathingDisturbancesValue = breathingDisturbancesValue
+        self.breathingDisturbancesElevated = breathingDisturbancesElevated
     }
 
     public init(from decoder: Decoder) throws {
@@ -260,6 +312,31 @@ public struct SleepSummary: Codable, Equatable, Sendable {
         wakeTime = try c.decodeIfPresent(Date.self, forKey: .wakeTime)
         efficiencyPercent = try c.decodeIfPresent(Double.self, forKey: .efficiencyPercent)
         sourceCount = try c.decodeIfPresent(Int.self, forKey: .sourceCount)
+        napHours = try c.decodeIfPresent(Double.self, forKey: .napHours)
+        napCount = try c.decodeIfPresent(Int.self, forKey: .napCount)
+        asleepEpochIntervals = try c.decodeIfPresent([SleepEpochInterval].self, forKey: .asleepEpochIntervals)
+        breathingDisturbancesValue = try c.decodeIfPresent(Double.self, forKey: .breathingDisturbancesValue)
+        breathingDisturbancesElevated = try c.decodeIfPresent(Bool.self, forKey: .breathingDisturbancesElevated)
+    }
+
+    public func withBreathingDisturbances(value: Double?, elevated: Bool?) -> SleepSummary {
+        SleepSummary(
+            totalHours: totalHours,
+            deepHours: deepHours,
+            remHours: remHours,
+            coreHours: coreHours,
+            awakeHours: awakeHours,
+            inBedHours: inBedHours,
+            bedtime: bedtime,
+            wakeTime: wakeTime,
+            efficiencyPercent: efficiencyPercent,
+            sourceCount: sourceCount,
+            napHours: napHours,
+            napCount: napCount,
+            asleepEpochIntervals: asleepEpochIntervals,
+            breathingDisturbancesValue: value,
+            breathingDisturbancesElevated: elevated
+        )
     }
 
     public var restorativeHours: Double {
@@ -284,6 +361,7 @@ public struct RecoverySummary: Codable, Equatable, Sendable {
     public let daytimeAverageHeartRateBPM: Double?
     public let daytimeMinHRVMs: Double?
     public let cyclePhaseHint: String?
+    public let hypertensionEventDetected: Bool?
 
     public init(
         hrvSDNNMs: Double? = nil,
@@ -296,7 +374,8 @@ public struct RecoverySummary: Codable, Equatable, Sendable {
         wristTemperatureCelsius: Double? = nil,
         daytimeAverageHeartRateBPM: Double? = nil,
         daytimeMinHRVMs: Double? = nil,
-        cyclePhaseHint: String? = nil
+        cyclePhaseHint: String? = nil,
+        hypertensionEventDetected: Bool? = nil
     ) {
         self.hrvSDNNMs = hrvSDNNMs
         self.hrvRMSSDMs = hrvRMSSDMs
@@ -309,6 +388,7 @@ public struct RecoverySummary: Codable, Equatable, Sendable {
         self.daytimeAverageHeartRateBPM = daytimeAverageHeartRateBPM
         self.daytimeMinHRVMs = daytimeMinHRVMs
         self.cyclePhaseHint = cyclePhaseHint
+        self.hypertensionEventDetected = hypertensionEventDetected
     }
 
     public init(from decoder: Decoder) throws {
@@ -324,6 +404,7 @@ public struct RecoverySummary: Codable, Equatable, Sendable {
         daytimeAverageHeartRateBPM = try c.decodeIfPresent(Double.self, forKey: .daytimeAverageHeartRateBPM)
         daytimeMinHRVMs = try c.decodeIfPresent(Double.self, forKey: .daytimeMinHRVMs)
         cyclePhaseHint = try c.decodeIfPresent(String.self, forKey: .cyclePhaseHint)
+        hypertensionEventDetected = try c.decodeIfPresent(Bool.self, forKey: .hypertensionEventDetected)
     }
 
     public var isEmpty: Bool {
@@ -334,7 +415,8 @@ public struct RecoverySummary: Codable, Equatable, Sendable {
             respiratoryRateBPM == nil &&
             oxygenSaturationPercent == nil &&
             wristTemperatureCelsius == nil &&
-            daytimeAverageHeartRateBPM == nil
+            daytimeAverageHeartRateBPM == nil &&
+            hypertensionEventDetected != true
     }
 }
 
@@ -502,6 +584,9 @@ public struct SyncStatusRecord: Codable, Equatable, Sendable {
     public let backgroundDeliveryEnabled: Bool
     public let cloudKitSubscriptionActive: Bool
     public let deviceName: String?
+    public let earliestAuthorizedSampleDate: Date?
+    public let limitedAccessTruncatedDays: Int?
+    public let watchConfiguredMaxHeartRateBPM: Double?
 
     public init(
         schemaVersion: Int = BulkheadContainerLayout.schemaVersion,
@@ -516,7 +601,10 @@ public struct SyncStatusRecord: Codable, Equatable, Sendable {
         pendingInboxPlansCount: Int = 0,
         backgroundDeliveryEnabled: Bool = false,
         cloudKitSubscriptionActive: Bool = false,
-        deviceName: String? = nil
+        deviceName: String? = nil,
+        earliestAuthorizedSampleDate: Date? = nil,
+        limitedAccessTruncatedDays: Int? = nil,
+        watchConfiguredMaxHeartRateBPM: Double? = nil
     ) {
         self.schemaVersion = schemaVersion
         self.lastSyncStartedAt = lastSyncStartedAt
@@ -531,6 +619,107 @@ public struct SyncStatusRecord: Codable, Equatable, Sendable {
         self.backgroundDeliveryEnabled = backgroundDeliveryEnabled
         self.cloudKitSubscriptionActive = cloudKitSubscriptionActive
         self.deviceName = deviceName
+        self.earliestAuthorizedSampleDate = earliestAuthorizedSampleDate
+        self.limitedAccessTruncatedDays = limitedAccessTruncatedDays
+        self.watchConfiguredMaxHeartRateBPM = watchConfiguredMaxHeartRateBPM
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        schemaVersion = try c.decodeIfPresent(Int.self, forKey: .schemaVersion) ?? BulkheadContainerLayout.schemaVersion
+        lastSyncStartedAt = try c.decodeIfPresent(Date.self, forKey: .lastSyncStartedAt)
+        lastSyncCompletedAt = try c.decodeIfPresent(Date.self, forKey: .lastSyncCompletedAt)
+        lastSuccessAt = try c.decodeIfPresent(Date.self, forKey: .lastSuccessAt)
+        lastError = try c.decodeIfPresent(String.self, forKey: .lastError)
+        wasDatabaseInaccessible = try c.decodeIfPresent(Bool.self, forKey: .wasDatabaseInaccessible) ?? false
+        workoutsSyncedCount = try c.decodeIfPresent(Int.self, forKey: .workoutsSyncedCount) ?? 0
+        dailyDaysSyncedCount = try c.decodeIfPresent(Int.self, forKey: .dailyDaysSyncedCount) ?? 0
+        scheduledPlansCount = try c.decodeIfPresent(Int.self, forKey: .scheduledPlansCount) ?? 0
+        pendingInboxPlansCount = try c.decodeIfPresent(Int.self, forKey: .pendingInboxPlansCount) ?? 0
+        backgroundDeliveryEnabled = try c.decodeIfPresent(Bool.self, forKey: .backgroundDeliveryEnabled) ?? false
+        cloudKitSubscriptionActive = try c.decodeIfPresent(Bool.self, forKey: .cloudKitSubscriptionActive) ?? false
+        deviceName = try c.decodeIfPresent(String.self, forKey: .deviceName)
+        earliestAuthorizedSampleDate = try c.decodeIfPresent(Date.self, forKey: .earliestAuthorizedSampleDate)
+        limitedAccessTruncatedDays = try c.decodeIfPresent(Int.self, forKey: .limitedAccessTruncatedDays)
+        watchConfiguredMaxHeartRateBPM = try c.decodeIfPresent(Double.self, forKey: .watchConfiguredMaxHeartRateBPM)
+    }
+}
+
+// MARK: - Read-Only Medications & Dose Adherence (iOS 26+ Apple Health Context)
+
+public struct MedicationRecord: Codable, Equatable, Identifiable, Sendable {
+    public var id: String { displayName + "|" + (nickname ?? "") }
+    public let displayName: String
+    public let nickname: String?
+    public let generalForm: String
+    public let isArchived: Bool
+    public let hasSchedule: Bool
+    public let clinicalCodes: [String]
+
+    public init(
+        displayName: String,
+        nickname: String? = nil,
+        generalForm: String = "unknown",
+        isArchived: Bool = false,
+        hasSchedule: Bool = false,
+        clinicalCodes: [String] = []
+    ) {
+        self.displayName = displayName
+        self.nickname = nickname
+        self.generalForm = generalForm
+        self.isArchived = isArchived
+        self.hasSchedule = hasSchedule
+        self.clinicalCodes = clinicalCodes
+    }
+}
+
+public struct MedicationDoseRecord: Codable, Equatable, Sendable {
+    public let medicationName: String
+    public let loggedAt: Date
+    public let scheduledAt: Date?
+    public let scheduleType: String
+    public let status: String
+    public let doseQuantity: Double?
+    public let scheduledDoseQuantity: Double?
+    public let unit: String
+
+    public init(
+        medicationName: String,
+        loggedAt: Date,
+        scheduledAt: Date? = nil,
+        scheduleType: String,
+        status: String,
+        doseQuantity: Double? = nil,
+        scheduledDoseQuantity: Double? = nil,
+        unit: String
+    ) {
+        self.medicationName = medicationName
+        self.loggedAt = loggedAt
+        self.scheduledAt = scheduledAt
+        self.scheduleType = scheduleType
+        self.status = status
+        self.doseQuantity = doseQuantity
+        self.scheduledDoseQuantity = scheduledDoseQuantity
+        self.unit = unit
+    }
+}
+
+public struct MedicationsSnapshot: Codable, Equatable, Sendable {
+    public let schemaVersion: Int
+    public let updatedAt: Date
+    public let medications: [MedicationRecord]
+    public let recentDoses: [MedicationDoseRecord]
+
+    public init(
+        schemaVersion: Int = BulkheadContainerLayout.schemaVersion,
+        updatedAt: Date = Date(),
+        medications: [MedicationRecord] = [],
+        recentDoses: [MedicationDoseRecord] = []
+    ) {
+        self.schemaVersion = schemaVersion
+        self.updatedAt = updatedAt
+        self.medications = medications
+        self.recentDoses = recentDoses
     }
 }
 

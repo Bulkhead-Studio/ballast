@@ -216,7 +216,19 @@ struct BallastSettingsView: View {
                     Button {
                         Task { await state.authorizeHealthKit() }
                     } label: {
-                        Label("Authorize Apple Health & Observers", systemImage: "heart.fill")
+                        Label("Reconnect Apple Health & Observers", systemImage: "heart.fill")
+                    }
+
+                    Button {
+                        Task { await state.authorizeMedicationsContext() }
+                    } label: {
+                        Label("Share Medications Context (Optional)", systemImage: "pills.fill")
+                    }
+
+                    Button {
+                        state.showOnboarding = true
+                    } label: {
+                        Label("Show Welcome Guide", systemImage: "hand.wave.fill")
                     }
 
                     Button {

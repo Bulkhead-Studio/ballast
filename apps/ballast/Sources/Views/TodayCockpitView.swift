@@ -67,33 +67,31 @@ struct TodayCockpitView: View {
     }
 
     private var emptyCockpitView: some View {
-        VStack(spacing: 20) {
-            ContentUnavailableView(
-                "Ballast Cockpit Ready",
-                systemImage: "gauge.with.dots.needle.67percent",
-                description: Text("Authorize Apple Health for a 60-day baseline backfill across sleep, nocturnal HRV, strain, and recovery.")
-            )
+        VStack(spacing: 16) {
+            if state.isSyncing {
+                ProgressView()
+                    .controlSize(.large)
+                Text("Syncing Apple Health Baseline…")
+                    .font(.headline)
+                Text("Reading sleep, nocturnal RMSSD HRV, resting HR, and workouts.")
+                    .font(.subheadline)
+                    .foregroundStyle(.secondary)
+                    .multilineTextAlignment(.center)
+                    .padding(.horizontal, 28)
+            } else {
+                ContentUnavailableView(
+                    "Waiting for Apple Health Data",
+                    systemImage: "gauge.with.dots.needle.67percent",
+                    description: Text("Pull down to sync or open the Welcome Guide to connect Apple Health.")
+                )
 
-            GlassEffectContainer(spacing: 12) {
-                VStack(spacing: 10) {
-                    Button {
-                        Task { await state.authorizeHealthKit() }
-                    } label: {
-                        Label("Authorize & Sync Apple Health", systemImage: "heart.fill")
-                            .font(.subheadline.weight(.semibold))
-                            .frame(maxWidth: 260)
-                    }
-                    .buttonStyle(.glassProminent)
-
-                    Button {
-                        Task { await state.seedDemoHistory() }
-                    } label: {
-                        Label("Load 35-Day Sample Data", systemImage: "chart.xyaxis.line")
-                            .font(.subheadline.weight(.medium))
-                            .frame(maxWidth: 260)
-                    }
-                    .buttonStyle(.glass)
+                Button {
+                    state.showOnboarding = true
+                } label: {
+                    Label("Open Welcome Guide", systemImage: "sparkles")
+                        .font(.subheadline.weight(.medium))
                 }
+                .buttonStyle(.glass)
             }
 
             if let msg = state.statusMessage {
@@ -112,12 +110,16 @@ struct TodayCockpitView: View {
             VStack(spacing: 18) {
                 heroHeaderBar(cockpit)
 
+                if let warning = cockpit.limitedAccessWarning {
+                    limitedAccessBanner(warning)
+                }
+
                 heroDial(cockpit)
 
                 telemetryDeck(cockpit)
 
                 if let brief = state.morningBrief {
-                    morningBriefCard(brief)
+                    morningBriefCard(brief, acwr: cockpit.strain.acwr)
                 }
 
                 healthMonitorCard(cockpit)
@@ -288,15 +290,38 @@ struct TodayCockpitView: View {
         }
     }
 
+    private func limitedAccessBanner(_ warning: String) -> some View {
+        HStack(spacing: 10) {
+            Image(systemName: "clock.badge.exclamationmark")
+                .font(.subheadline.weight(.semibold))
+                .foregroundStyle(BulkheadPalette.marineBrass)
+            Text(warning)
+                .font(.caption)
+                .foregroundStyle(.secondary)
+                .fixedSize(horizontal: false, vertical: true)
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .padding(12)
+        .background(BulkheadPalette.marineBrass.opacity(0.14), in: RoundedRectangle(cornerRadius: 14, style: .continuous))
+    }
+
     // MARK: - Bounded Morning Brief Card
 
-    private func morningBriefCard(_ brief: BallastMorningBrief) -> some View {
+    private func morningBriefCard(_ brief: BallastMorningBrief, acwr: EWMAACWRAssessment?) -> some View {
         VStack(alignment: .leading, spacing: 8) {
             HStack(spacing: 6) {
                 Label("Morning Brief", systemImage: brief.backend == .deterministic ? "waveform.path.ecg" : "sparkles")
                     .font(.caption.weight(.semibold))
                     .foregroundStyle(BulkheadPalette.gaugeEmerald)
                 Spacer(minLength: 4)
+                if let acwr, acwr.calibratedDays >= 14 {
+                    Text(String(format: "ACWR %.2f", acwr.ratio))
+                        .font(.caption2.weight(.bold).monospacedDigit())
+                        .padding(.horizontal, 7)
+                        .padding(.vertical, 2)
+                        .background(acwrColor(acwr.status).opacity(0.18), in: Capsule())
+                        .foregroundStyle(acwrColor(acwr.status))
+                }
                 Text(brief.backend.rawValue)
                     .font(.caption2.weight(.semibold))
                     .padding(.horizontal, 7)
@@ -568,6 +593,15 @@ struct TodayCockpitView: View {
         }
     }
 
+    private func acwrColor(_ status: ACWRStatus) -> Color {
+        switch status {
+        case .sweetSpot: BulkheadPalette.gaugeEmerald
+        case .taper, .calibrating: .secondary
+        case .overreaching: BulkheadPalette.marineBrass
+        case .spike: .red
+        }
+    }
+
     private func shortMetricLabel(_ metric: String) -> String {
         switch metric {
         case "hrv_rmssd": "RMSSD"
@@ -576,6 +610,8 @@ struct TodayCockpitView: View {
         case "respiratory_rate": "Resp"
         case "wrist_temperature": "Temp"
         case "spo2": "SpO2"
+        case "sleeping_breathing_disturbances": "Breathing"
+        case "hypertension_event": "BP Event"
         default: metric.uppercased()
         }
     }
@@ -584,7 +620,8 @@ struct TodayCockpitView: View {
         switch check.metric {
         case "wrist_temperature": String(format: "%.2f°", check.value)
         case "spo2": String(format: "%.0f%%", check.value)
-        case "respiratory_rate": String(format: "%.1f", check.value)
+        case "respiratory_rate", "sleeping_breathing_disturbances": String(format: "%.1f", check.value)
+        case "hypertension_event": "Alert"
         default: "\(Int(check.value.rounded())) \(check.unit)"
         }
     }
@@ -653,6 +690,7 @@ private struct CockpitWorkoutRow: View {
                         .foregroundStyle(.secondary)
                     }
                 }
+                .contentShape(Rectangle())
             }
             .buttonStyle(.plain)
 
@@ -671,6 +709,11 @@ private struct CockpitWorkoutRow: View {
                     }
                     .font(.caption.monospacedDigit())
                     .foregroundStyle(.secondary)
+
+                    if !workout.heartRateZones.isEmpty {
+                        Divider()
+                        workoutZoneBars(workout.heartRateZones)
+                    }
 
                     if !workout.segments.isEmpty {
                         Divider()
@@ -697,6 +740,47 @@ private struct CockpitWorkoutRow: View {
                 }
                 .padding(.top, 4)
             }
+        }
+    }
+
+    private func workoutZoneBars(_ zones: [WorkoutHeartRateZoneDuration]) -> some View {
+        let total = max(1.0, zones.reduce(0.0) { $0 + $1.durationSeconds })
+        return VStack(alignment: .leading, spacing: 5) {
+            Text("Heart Rate Zones")
+                .font(.caption2.weight(.semibold))
+                .foregroundStyle(.secondary)
+            ForEach(zones, id: \.zoneIndex) { z in
+                let fraction = min(1.0, max(0.0, z.durationSeconds / total))
+                HStack(spacing: 8) {
+                    Text("Z\(z.zoneIndex)")
+                        .font(.caption2.weight(.bold).monospacedDigit())
+                        .foregroundStyle(zoneColor(z.zoneIndex))
+                        .frame(width: 22, alignment: .leading)
+                    GeometryReader { geo in
+                        ZStack(alignment: .leading) {
+                            Capsule().fill(Color.primary.opacity(0.08))
+                            Capsule()
+                                .fill(zoneColor(z.zoneIndex))
+                                .frame(width: max(4, geo.size.width * fraction))
+                        }
+                    }
+                    .frame(height: 6)
+                    Text(formatDuration(z.durationSeconds))
+                        .font(.caption2.monospacedDigit())
+                        .foregroundStyle(.secondary)
+                        .frame(width: 44, alignment: .trailing)
+                }
+            }
+        }
+    }
+
+    private func zoneColor(_ zone: Int) -> Color {
+        switch zone {
+        case 1: .cyan
+        case 2: BulkheadPalette.gaugeEmerald
+        case 3: .yellow
+        case 4: BulkheadPalette.marineBrass
+        default: .red
         }
     }
 

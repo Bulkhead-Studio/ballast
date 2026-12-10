@@ -1,4 +1,5 @@
 import Foundation
+import HealthKit
 import Testing
 import BulkheadHealth
 @testable import Ballast
@@ -74,4 +75,15 @@ import BulkheadHealth
     let goalMsg = SetBallastSleepGoalIntent.execute(hours: 8.25, router: router)
     #expect(goalMsg.contains("8.2") || goalMsg.contains("8.3"))
     #expect(try router.getConfig().sleepGoalHours == 8.25)
+}
+
+@Test func healthKitReadTypesNeverContainPerObjectTypesAndPassStoreValidation() async throws {
+    let readTypes = BallastHealthKitPermissions.readTypes()
+    let perObjectTypes = readTypes.filter { $0.requiresPerObjectAuthorization() }
+    #expect(perObjectTypes.isEmpty, "Per-object types crash bulk requestAuthorization: \(perObjectTypes.map(\.identifier))")
+
+    guard HKHealthStore.isHealthDataAvailable() else { return }
+    let store = HKHealthStore()
+    let status = try await store.statusForAuthorizationRequest(toShare: [], read: readTypes)
+    #expect(status == .shouldRequest || status == .unnecessary || status == .unknown)
 }

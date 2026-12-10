@@ -131,8 +131,51 @@ struct BallastApp: App {
     }
 }
 
+enum BallastOnboarding {
+    static func config(hasData: Bool) -> BulkheadOnboardingConfig {
+        BulkheadOnboardingConfig(
+            appName: "Ballast",
+            tagline: "Hardware-agnostic Recovery, Strain, and Sleep cockpit over Apple Health.",
+            symbolName: "gauge.with.dots.needle.67percent",
+            accentColor: BulkheadPalette.gaugeEmerald,
+            features: [
+                BulkheadOnboardingFeature(
+                    icon: "waveform.path.ecg",
+                    title: "Transparent Physiology",
+                    subtitle: "Nocturnal RMSSD HRV, Sleep Debt, Phillips SRI, Watch HR Zones, and EWMA ACWR — auditable on-device."
+                ),
+                BulkheadOnboardingFeature(
+                    icon: "cpu",
+                    title: "Agentic-Ready via MCP & Siri",
+                    subtitle: "Every metric, journal habit, and Watch plan syncs cleanly to your own agent via Telegraph MCP and offline AppIntents.",
+                    tint: BulkheadPalette.marineBrass
+                ),
+                BulkheadOnboardingFeature(
+                    icon: "lock.shield.fill",
+                    title: "Apple Health Kernel · Zero Servers",
+                    subtitle: "No developer cloud, no analytics, no chat lock-in. Only non-HealthKit state syncs via your private iCloud container.",
+                    tint: .blue
+                )
+            ],
+            footnote: "100% private · Zero analytics · Apple Health native",
+            primaryActionTitle: hasData ? "Done" : "Connect Apple Health",
+            secondaryActionTitle: hasData ? nil : "Explore With 35-Day Sample Data"
+        )
+    }
+}
+
 struct BallastRootView: View {
     @Bindable var state: BallastAppState
+    @AppStorage("ballast.hasSeenWelcome") private var hasSeenWelcome = false
+
+    private var hasAnyCockpitData: Bool {
+        guard let cockpit = state.cockpit else { return false }
+        return cockpit.recovery != nil ||
+            cockpit.sleep != nil ||
+            cockpit.bodyComposition != nil ||
+            cockpit.nutrition != nil ||
+            !state.recentWorkouts.isEmpty
+    }
 
     var body: some View {
         TabView(selection: $state.selectedTab) {
@@ -152,6 +195,28 @@ struct BallastRootView: View {
             }
             Tab("Settings", systemImage: "slider.horizontal.3", value: BallastTab.settings) {
                 BallastSettingsView(state: state)
+            }
+        }
+        .sheet(isPresented: $state.showOnboarding) {
+            BulkheadOnboardingSheet(
+                config: BallastOnboarding.config(hasData: hasAnyCockpitData),
+                onPrimaryAction: {
+                    hasSeenWelcome = true
+                    if !hasAnyCockpitData {
+                        Task { await state.authorizeHealthKit() }
+                    }
+                },
+                onSecondaryAction: hasAnyCockpitData ? nil : {
+                    hasSeenWelcome = true
+                    Task { await state.seedDemoHistory() }
+                }
+            )
+            .onDisappear { hasSeenWelcome = true }
+        }
+        .onAppear {
+            let isTesting = ProcessInfo.processInfo.environment["XCTestConfigurationFilePath"] != nil
+            if !isTesting && !hasSeenWelcome && !hasAnyCockpitData {
+                state.showOnboarding = true
             }
         }
     }

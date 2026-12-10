@@ -240,6 +240,10 @@ public struct SleepAssessment: Codable, Equatable, Sendable {
     public let restorativePercent: Double?
     public let efficiencyPercent: Double?
     public let bedtimeConsistencyMinutes: Double?
+    public let sleepRegularityIndex: Double?
+    public let napHours: Double?
+    public let breathingDisturbancesValue: Double?
+    public let breathingDisturbancesElevated: Bool?
     public let sourceCount: Int?
     public let formulaVersion: String
 
@@ -251,8 +255,12 @@ public struct SleepAssessment: Codable, Equatable, Sendable {
         restorativePercent: Double? = nil,
         efficiencyPercent: Double? = nil,
         bedtimeConsistencyMinutes: Double? = nil,
+        sleepRegularityIndex: Double? = nil,
+        napHours: Double? = nil,
+        breathingDisturbancesValue: Double? = nil,
+        breathingDisturbancesElevated: Bool? = nil,
         sourceCount: Int? = nil,
-        formulaVersion: String = "ballast.sleep.v1"
+        formulaVersion: String = "ballast.sleep.v2"
     ) {
         self.score = score
         self.totalHours = totalHours
@@ -261,12 +269,59 @@ public struct SleepAssessment: Codable, Equatable, Sendable {
         self.restorativePercent = restorativePercent
         self.efficiencyPercent = efficiencyPercent
         self.bedtimeConsistencyMinutes = bedtimeConsistencyMinutes
+        self.sleepRegularityIndex = sleepRegularityIndex
+        self.napHours = napHours
+        self.breathingDisturbancesValue = breathingDisturbancesValue
+        self.breathingDisturbancesElevated = breathingDisturbancesElevated
         self.sourceCount = sourceCount
         self.formulaVersion = formulaVersion
     }
 }
 
-// MARK: - Strain, Energy Bank, Daytime Stress
+// MARK: - Strain, EWMA ACWR, Energy Bank, Daytime Stress
+
+public enum ACWRStatus: String, Codable, Equatable, Sendable {
+    case calibrating
+    case taper
+    case sweetSpot
+    case overreaching
+    case spike
+
+    public var displayLabel: String {
+        switch self {
+        case .calibrating: "Calibrating"
+        case .taper: "Taper"
+        case .sweetSpot: "Sweet Spot"
+        case .overreaching: "Overreaching"
+        case .spike: "Workload Spike"
+        }
+    }
+}
+
+public struct EWMAACWRAssessment: Codable, Equatable, Sendable {
+    public let acuteLoadEWMA: Double
+    public let chronicLoadEWMA: Double
+    public let ratio: Double
+    public let status: ACWRStatus
+    public let calibratedDays: Int
+    public let guidance: String
+
+    public init(
+        acuteLoadEWMA: Double,
+        chronicLoadEWMA: Double,
+        ratio: Double,
+        status: ACWRStatus,
+        calibratedDays: Int,
+        guidance: String
+    ) {
+        self.acuteLoadEWMA = acuteLoadEWMA
+        self.chronicLoadEWMA = chronicLoadEWMA
+        self.ratio = ratio
+        self.status = status
+        self.calibratedDays = calibratedDays
+        self.guidance = guidance
+    }
+}
 
 public struct StrainTargetRange: Codable, Equatable, Sendable {
     public let minScore: Int
@@ -297,6 +352,7 @@ public struct StrainAssessment: Codable, Equatable, Sendable {
     public let muscularLoad: Double
     public let workoutCount: Int
     public let targetRange: StrainTargetRange
+    public let acwr: EWMAACWRAssessment?
     public let formulaVersion: String
 
     public init(
@@ -306,7 +362,8 @@ public struct StrainAssessment: Codable, Equatable, Sendable {
         muscularLoad: Double = 0,
         workoutCount: Int,
         targetRange: StrainTargetRange,
-        formulaVersion: String = "ballast.strain.v1"
+        acwr: EWMAACWRAssessment? = nil,
+        formulaVersion: String = "ballast.strain.v2"
     ) {
         self.score = score
         self.whoopScale = whoopScale
@@ -314,6 +371,7 @@ public struct StrainAssessment: Codable, Equatable, Sendable {
         self.muscularLoad = muscularLoad
         self.workoutCount = workoutCount
         self.targetRange = targetRange
+        self.acwr = acwr
         self.formulaVersion = formulaVersion
     }
 }
@@ -486,6 +544,7 @@ public struct BallastCockpitSnapshot: Codable, Equatable, Sendable {
     public let nutrition: NutritionSummary?
     public let timeline: [TimelineEntry]
     public let personalRecords: [CardioPersonalRecord]
+    public let limitedAccessWarning: String?
 
     public init(
         day: String,
@@ -501,7 +560,8 @@ public struct BallastCockpitSnapshot: Codable, Equatable, Sendable {
         bodyComposition: BodyCompositionSummary?,
         nutrition: NutritionSummary?,
         timeline: [TimelineEntry],
-        personalRecords: [CardioPersonalRecord]
+        personalRecords: [CardioPersonalRecord],
+        limitedAccessWarning: String? = nil
     ) {
         self.day = day
         self.generatedAt = generatedAt
@@ -517,6 +577,7 @@ public struct BallastCockpitSnapshot: Codable, Equatable, Sendable {
         self.nutrition = nutrition
         self.timeline = timeline
         self.personalRecords = personalRecords
+        self.limitedAccessWarning = limitedAccessWarning
     }
 }
 
@@ -588,17 +649,23 @@ public struct BallastTrendsReport: Codable, Equatable, Sendable {
     public let points: [DailyTrendPoint]
     public let healthspan: HealthspanAssessment?
     public let personalRecords: [CardioPersonalRecord]
+    public let sleepRegularityIndex: Double?
+    public let latestACWR: EWMAACWRAssessment?
 
     public init(
         daysRequested: Int,
         points: [DailyTrendPoint],
         healthspan: HealthspanAssessment?,
-        personalRecords: [CardioPersonalRecord]
+        personalRecords: [CardioPersonalRecord],
+        sleepRegularityIndex: Double? = nil,
+        latestACWR: EWMAACWRAssessment? = nil
     ) {
         self.daysRequested = daysRequested
         self.points = points
         self.healthspan = healthspan
         self.personalRecords = personalRecords
+        self.sleepRegularityIndex = sleepRegularityIndex
+        self.latestACWR = latestACWR
     }
 }
 
@@ -625,6 +692,7 @@ public struct BallastPhysiologyEngine: Sendable {
         workouts: [WorkoutDeltaRecord],
         journalEntries: [JournalEntry] = [],
         includeHealthspan: Bool = true,
+        limitedAccessWarning: String? = nil,
         generatedAt: Date = Date()
     ) -> BallastCockpitSnapshot {
         let sortedAscending = dailySummaries.sorted { $0.day < $1.day }
@@ -648,20 +716,24 @@ public struct BallastPhysiologyEngine: Sendable {
                 daySummary: prev,
                 dayWorkouts: workoutsByDay[prev.day] ?? [],
                 recoveryScore: nil,
-                restingHRBaseline: rhrBaseline?.median ?? prev.recovery?.restingHeartRateBPM ?? 58.0
+                restingHRBaseline: rhrBaseline?.median ?? prev.recovery?.restingHeartRateBPM ?? 58.0,
+                acwr: nil
             )
         }
 
+        let summariesThroughTarget = sortedAscending.filter { $0.day <= targetDay }
         let sleepAssessment = targetSummary?.sleep.map { sleep in
             evaluateSleep(
                 sleep: sleep,
                 trailingSummaries: trailing60,
+                summariesThroughTarget: summariesThroughTarget,
                 priorDayStrainScore: priorDayStrain?.score
             )
         }
 
         let healthMonitor = evaluateHealthMonitor(
             recovery: targetSummary?.recovery,
+            sleep: targetSummary?.sleep,
             trailing60: trailing60
         )
 
@@ -676,11 +748,18 @@ public struct BallastPhysiologyEngine: Sendable {
         let restingHRRef = rhrBaseline?.median
             ?? targetSummary?.recovery?.restingHeartRateBPM
             ?? 58.0
+
+        let acwrAssessment = computeEWMAACWR(
+            summariesThroughTarget: Array(summariesThroughTarget.suffix(60)),
+            workoutsByDay: workoutsByDay,
+            restingHRBaseline: restingHRRef
+        )
         let strainAssessment = evaluateStrain(
             daySummary: targetSummary,
             dayWorkouts: dayWorkouts,
             recoveryScore: recoveryAssessment?.score,
-            restingHRBaseline: restingHRRef
+            restingHRBaseline: restingHRRef,
+            acwr: acwrAssessment
         )
 
         let stressAssessment = evaluateDaytimeStress(
@@ -701,7 +780,7 @@ public struct BallastPhysiologyEngine: Sendable {
         )
 
         let healthspan = includeHealthspan
-            ? evaluateHealthspan(allAscendingSummaries: sortedAscending.filter { $0.day <= targetDay })
+            ? evaluateHealthspan(allAscendingSummaries: summariesThroughTarget)
             : nil
 
         let dayJournal = journalEntries.first { $0.day == targetDay }
@@ -727,7 +806,8 @@ public struct BallastPhysiologyEngine: Sendable {
             bodyComposition: targetSummary?.bodyComposition,
             nutrition: targetSummary?.nutrition,
             timeline: timeline,
-            personalRecords: prs
+            personalRecords: prs,
+            limitedAccessWarning: limitedAccessWarning
         )
     }
 
@@ -794,11 +874,25 @@ public struct BallastPhysiologyEngine: Sendable {
         }
         let healthspan = evaluateHealthspan(allAscendingSummaries: sortedAscending)
         let prs = computeCardioPersonalRecords(workouts: workouts)
+        let sri = SleepRegularityCalculator.computePhillipsSRI(summaries: sortedAscending, windowDays: 14, timeZone: timeZone)
+        let workoutsByDay = Dictionary(grouping: workouts) { BulkheadHealthCodec.dayString(from: $0.start, timeZone: timeZone) }
+        let rhrRef = RobustBaseline.compute(
+            metric: "resting_heart_rate",
+            values: sortedAscending.suffix(60).compactMap { $0.recovery?.restingHeartRateBPM },
+            minSigmaFloor: 2.0
+        )?.median ?? 58.0
+        let latestACWR = computeEWMAACWR(
+            summariesThroughTarget: Array(sortedAscending.suffix(60)),
+            workoutsByDay: workoutsByDay,
+            restingHRBaseline: rhrRef
+        )
         return BallastTrendsReport(
             daysRequested: windowCount,
             points: points,
             healthspan: healthspan,
-            personalRecords: prs
+            personalRecords: prs,
+            sleepRegularityIndex: sri,
+            latestACWR: latestACWR
         )
     }
 
@@ -1015,9 +1109,10 @@ public struct BallastPhysiologyEngine: Sendable {
 
     private func evaluateHealthMonitor(
         recovery: RecoverySummary?,
+        sleep: SleepSummary? = nil,
         trailing60: [DailyHealthSummary]
     ) -> HealthMonitorReport {
-        guard let recovery else {
+        guard recovery != nil || sleep?.breathingDisturbancesValue != nil else {
             return HealthMonitorReport(
                 status: .nominal,
                 outOfRangeCount: 0,
@@ -1028,9 +1123,9 @@ public struct BallastPhysiologyEngine: Sendable {
         }
 
         var checks: [BiomarkerCheck] = []
-        let isLuteal = recovery.cyclePhaseHint == "luteal"
+        let isLuteal = recovery?.cyclePhaseHint == "luteal"
 
-        if let hrv = recovery.hrvRMSSDMs ?? recovery.hrvSDNNMs {
+        if let recovery, let hrv = recovery.hrvRMSSDMs ?? recovery.hrvSDNNMs {
             let isRMSSD = recovery.hrvRMSSDMs != nil
             let values = trailing60.compactMap { isRMSSD ? $0.recovery?.hrvRMSSDMs : $0.recovery?.hrvSDNNMs }
             let base = RobustBaseline.compute(metric: "hrv", values: values, minSigmaFloor: isRMSSD ? 6.0 : 8.0)
@@ -1048,7 +1143,7 @@ public struct BallastPhysiologyEngine: Sendable {
             ))
         }
 
-        if let rhr = recovery.restingHeartRateBPM {
+        if let recovery, let rhr = recovery.restingHeartRateBPM {
             let base = RobustBaseline.compute(
                 metric: "resting_heart_rate",
                 values: trailing60.compactMap { $0.recovery?.restingHeartRateBPM },
@@ -1082,7 +1177,7 @@ public struct BallastPhysiologyEngine: Sendable {
             ))
         }
 
-        if let resp = recovery.respiratoryRateBPM {
+        if let recovery, let resp = recovery.respiratoryRateBPM {
             let base = RobustBaseline.compute(
                 metric: "respiratory_rate",
                 values: trailing60.compactMap { $0.recovery?.respiratoryRateBPM },
@@ -1105,7 +1200,7 @@ public struct BallastPhysiologyEngine: Sendable {
             ))
         }
 
-        if let temp = recovery.wristTemperatureCelsius {
+        if let recovery, let temp = recovery.wristTemperatureCelsius {
             let base = RobustBaseline.compute(
                 metric: "wrist_temperature",
                 values: trailing60.compactMap { $0.recovery?.wristTemperatureCelsius },
@@ -1139,7 +1234,7 @@ public struct BallastPhysiologyEngine: Sendable {
             ))
         }
 
-        if let spo2 = recovery.oxygenSaturationPercent {
+        if let recovery, let spo2 = recovery.oxygenSaturationPercent {
             let base = RobustBaseline.compute(
                 metric: "spo2",
                 values: trailing60.compactMap { $0.recovery?.oxygenSaturationPercent },
@@ -1156,6 +1251,35 @@ public struct BallastPhysiologyEngine: Sendable {
                 zScore: z.map(round2),
                 status: status,
                 note: status == .depressed ? String(format: "SpO2 dipped to %.1f%%", spo2) : "Blood oxygen within normal range"
+            ))
+        }
+
+        if let bdValue = sleep?.breathingDisturbancesValue {
+            let elevated = sleep?.breathingDisturbancesElevated == true
+            checks.append(BiomarkerCheck(
+                metric: "sleeping_breathing_disturbances",
+                value: round1(bdValue),
+                unit: "events/hr",
+                baselineMedian: nil,
+                deltaFromBaseline: nil,
+                zScore: nil,
+                status: elevated ? .elevated : .inRange,
+                note: elevated
+                    ? String(format: "Elevated sleeping breathing disturbances (%.1f)", bdValue)
+                    : "Sleeping breathing disturbances not elevated"
+            ))
+        }
+
+        if recovery?.hypertensionEventDetected == true {
+            checks.append(BiomarkerCheck(
+                metric: "hypertension_event",
+                value: 1,
+                unit: "event",
+                baselineMedian: nil,
+                deltaFromBaseline: nil,
+                zScore: nil,
+                status: .elevated,
+                note: "Apple Health hypertension notification detected"
             ))
         }
 
@@ -1177,7 +1301,7 @@ public struct BallastPhysiologyEngine: Sendable {
         return HealthMonitorReport(
             status: status,
             outOfRangeCount: flagged.count,
-            cyclePhaseHint: recovery.cyclePhaseHint,
+            cyclePhaseHint: recovery?.cyclePhaseHint,
             checks: checks,
             headline: headline
         )
@@ -1188,6 +1312,7 @@ public struct BallastPhysiologyEngine: Sendable {
     private func evaluateSleep(
         sleep: SleepSummary,
         trailingSummaries: [DailyHealthSummary],
+        summariesThroughTarget: [DailyHealthSummary],
         priorDayStrainScore: Int?
     ) -> SleepAssessment {
         // Compute rolling 7-day sleep debt prior to tonight.
@@ -1198,12 +1323,13 @@ public struct BallastPhysiologyEngine: Sendable {
         }
         let clampedPriorDebt = max(-2.0, min(6.0, priorDebtHours))
 
-        // Dynamic tonight sleep need: base + strain bump + 20% debt payback.
+        // Dynamic tonight sleep need: base + strain bump + 20% debt payback - nap credit (up to 1.5h).
         let strainBoost = priorDayStrainScore.map { max(0.0, Double($0 - 50) / 50.0) * 0.65 } ?? 0.0
         let debtPayback = max(0.0, clampedPriorDebt) * 0.20
-        let targetNeed = round2(min(10.5, sleepGoalHours + strainBoost + debtPayback))
+        let napCredit = min(max(0.0, sleep.napHours ?? 0.0), 1.5)
+        let targetNeed = round2(min(10.5, max(4.5, sleepGoalHours + strainBoost + debtPayback - napCredit)))
 
-        let updatedDebt = round2(max(-2.0, min(8.0, clampedPriorDebt + (sleepGoalHours - sleep.totalHours))))
+        let updatedDebt = round2(max(-2.0, min(8.0, clampedPriorDebt + (sleepGoalHours - (sleep.totalHours + napCredit)))))
 
         // 1. Duration ratio (50% weight)
         let durationSub = min(100.0, (sleep.totalHours / max(1.0, targetNeed)) * 100.0)
@@ -1222,7 +1348,12 @@ public struct BallastPhysiologyEngine: Sendable {
         }()
         let efficiencySub: Double? = effPct.map { min(100.0, max(0.0, ($0 / 92.0) * 100.0)) }
 
-        // 4. Bedtime Consistency vs trailing 14-day median (circular wrap around midnight) (10% weight)
+        // 4. Circadian Consistency: Phillips SRI (1-min epochs) blended with circular midnight bedtime delta (10% weight).
+        let sri = SleepRegularityCalculator.computePhillipsSRI(
+            summaries: summariesThroughTarget,
+            windowDays: 14,
+            timeZone: timeZone
+        )
         let bedtimeDeltaMinutes: Double? = {
             guard let bed = sleep.bedtime else { return nil }
             let recentBedMinutes = trailingSummaries.suffix(14).compactMap { $0.sleep?.bedtime }.map {
@@ -1232,10 +1363,17 @@ public struct BallastPhysiologyEngine: Sendable {
             let todayMin = Self.signedMinutesFromMidnight(bed, timeZone: timeZone)
             return round1(abs(todayMin - medBed))
         }()
-        let consistencySub: Double? = bedtimeDeltaMinutes.map { delta in
-            // 0 min drift -> 100; 120+ min drift -> 20.
+        let circularSub: Double? = bedtimeDeltaMinutes.map { delta in
             max(20.0, min(100.0, 100.0 - (delta / 120.0) * 80.0))
         }
+        let consistencySub: Double? = {
+            switch (sri, circularSub) {
+            case let (s?, c?): return s * 0.65 + c * 0.35
+            case let (s?, nil): return s
+            case let (nil, c?): return c
+            case (nil, nil): return nil
+            }
+        }()
 
         var weighted = durationSub * 0.50
         var weightTotal = 0.50
@@ -1261,6 +1399,10 @@ public struct BallastPhysiologyEngine: Sendable {
             restorativePercent: restorativePct,
             efficiencyPercent: effPct,
             bedtimeConsistencyMinutes: bedtimeDeltaMinutes,
+            sleepRegularityIndex: sri,
+            napHours: sleep.napHours,
+            breathingDisturbancesValue: sleep.breathingDisturbancesValue,
+            breathingDisturbancesElevated: sleep.breathingDisturbancesElevated,
             sourceCount: sleep.sourceCount
         )
     }
@@ -1279,14 +1421,13 @@ public struct BallastPhysiologyEngine: Sendable {
         return Double(hour * 60 + minute)
     }
 
-    // MARK: - Cardiovascular Strain & Dynamic Target
+    // MARK: - Cardiovascular Strain, Edwards Zone TRIMP & Williams EWMA ACWR
 
-    private func evaluateStrain(
+    private func computeDailyInternalLoad(
         daySummary: DailyHealthSummary?,
         dayWorkouts: [WorkoutDeltaRecord],
-        recoveryScore: Int?,
         restingHRBaseline: Double
-    ) -> StrainAssessment {
+    ) -> Double {
         let hrReserve = max(40.0, maxHeartRateBPM - restingHRBaseline)
         var workoutTRIMP: Double = 0
 
@@ -1295,7 +1436,16 @@ public struct BallastPhysiologyEngine: Sendable {
             guard durationMin > 0 else { continue }
 
             var sessionLoad: Double = 0
-            if let avgHR = workout.averageHeartRateBPM, avgHR > restingHRBaseline {
+
+            // Primary fast path (iOS 27 native Watch HR Zones): exact Edwards TRIMP normalized to Banister scale.
+            let totalZoneSec = workout.heartRateZones.reduce(0.0) { $0 + max(0.0, $1.durationSeconds) }
+            if totalZoneSec >= 60.0 {
+                let edwardsRaw = workout.heartRateZones.reduce(0.0) { acc, zone in
+                    let weight = Double(max(1, min(5, zone.zoneIndex)))
+                    return acc + (max(0.0, zone.durationSeconds) / 60.0) * weight
+                }
+                sessionLoad = edwardsRaw * 0.65
+            } else if let avgHR = workout.averageHeartRateBPM, avgHR > restingHRBaseline {
                 let hrr = min(1.0, max(0.15, (avgHR - restingHRBaseline) / hrReserve))
                 sessionLoad = durationMin * hrr * 0.64 * exp(1.92 * hrr)
             } else if let effort = workout.effortScore {
@@ -1307,8 +1457,8 @@ public struct BallastPhysiologyEngine: Sendable {
                 sessionLoad = durationMin * 0.55
             }
 
-            // Blend Apple's subjective workoutEffortScore when both HR and effort exist (helps lifting/intervals).
-            if let effort = workout.effortScore, workout.averageHeartRateBPM != nil {
+            // Blend Apple's subjective workoutEffortScore (user-rated RPE via HKWorkoutEffortRelationshipQuery).
+            if let effort = workout.effortScore, (totalZoneSec >= 60.0 || workout.averageHeartRateBPM != nil) {
                 let effortLoad = durationMin * min(1.0, max(0.1, effort / 10.0)) * 1.4
                 sessionLoad = max(sessionLoad, sessionLoad * 0.70 + effortLoad * 0.30)
             }
@@ -1321,19 +1471,113 @@ public struct BallastPhysiologyEngine: Sendable {
         let stepLoad = min(18.0, (daySummary?.activity?.steps ?? 0) / 1000.0 * 1.3)
         let dailyBaselineLoad = min(35.0, nonWorkoutActiveKcal * 0.045 + stepLoad)
 
-        let totalCardioLoad = round1(workoutTRIMP + dailyBaselineLoad)
+        return round1(workoutTRIMP + dailyBaselineLoad)
+    }
+
+    /// Williams et al. (2017) Exponentially Weighted Moving Average ACWR (`λ_A = 0.25`, `λ_C = 2/29`).
+    public func computeEWMAACWR(
+        summariesThroughTarget: [DailyHealthSummary],
+        workoutsByDay: [String: [WorkoutDeltaRecord]],
+        restingHRBaseline: Double
+    ) -> EWMAACWRAssessment? {
+        let ascending = summariesThroughTarget.sorted { $0.day < $1.day }
+        guard !ascending.isEmpty else { return nil }
+
+        let lambdaAcute = 2.0 / (7.0 + 1.0)     // 0.25
+        let lambdaChronic = 2.0 / (28.0 + 1.0)  // ~0.0689655
+
+        var acuteEWMA: Double?
+        var chronicEWMA: Double?
+
+        for summary in ascending {
+            let load = computeDailyInternalLoad(
+                daySummary: summary,
+                dayWorkouts: workoutsByDay[summary.day] ?? [],
+                restingHRBaseline: restingHRBaseline
+            )
+            if let prevA = acuteEWMA, let prevC = chronicEWMA {
+                acuteEWMA = lambdaAcute * load + (1.0 - lambdaAcute) * prevA
+                chronicEWMA = lambdaChronic * load + (1.0 - lambdaChronic) * prevC
+            } else {
+                acuteEWMA = load
+                chronicEWMA = load
+            }
+        }
+
+        guard let finalAcute = acuteEWMA, let finalChronic = chronicEWMA else { return nil }
+        let ratio = round2(finalAcute / max(finalChronic, 20.0))
+        let count = ascending.count
+
+        let status: ACWRStatus
+        let guidance: String
+        if count < 14 {
+            status = .calibrating
+            guidance = "Calibrating chronic training load (\(count)/14d)"
+        } else if ratio < 0.80 {
+            status = .taper
+            guidance = "Acute load below chronic baseline — taper or freshness window"
+        } else if ratio <= 1.30 {
+            status = .sweetSpot
+            guidance = "Optimal workload sweet spot (0.80–1.30)"
+        } else if ratio <= 1.50 {
+            status = .overreaching
+            guidance = "Overreaching load ratio (1.30–1.50) — monitor soreness and sleep"
+        } else {
+            status = .spike
+            guidance = "Workload spike (> 1.50) — elevated overuse risk; dial back intensity"
+        }
+
+        return EWMAACWRAssessment(
+            acuteLoadEWMA: round1(finalAcute),
+            chronicLoadEWMA: round1(finalChronic),
+            ratio: ratio,
+            status: status,
+            calibratedDays: count,
+            guidance: guidance
+        )
+    }
+
+    private func evaluateStrain(
+        daySummary: DailyHealthSummary?,
+        dayWorkouts: [WorkoutDeltaRecord],
+        recoveryScore: Int?,
+        restingHRBaseline: Double,
+        acwr: EWMAACWRAssessment?
+    ) -> StrainAssessment {
+        let totalCardioLoad = computeDailyInternalLoad(
+            daySummary: daySummary,
+            dayWorkouts: dayWorkouts,
+            restingHRBaseline: restingHRBaseline
+        )
         let compressed = 100.0 * (1.0 - exp(-totalCardioLoad / 145.0))
         let score = max(0, min(100, Int(compressed.rounded())))
         let whoopScale = round1(compressed * 0.21)
 
+        let acwrCalibrated = (acwr?.calibratedDays ?? 0) >= 14
+        let acwrRatio = acwr?.ratio ?? 1.0
+
         let target: StrainTargetRange
-        if let rec = recoveryScore {
+        if acwrCalibrated && acwrRatio > 1.40 {
+            target = StrainTargetRange(
+                minScore: 10, maxScore: 35,
+                minWhoopScale: 2.1, maxWhoopScale: 7.4,
+                guidance: String(format: "ACWR %.2f workload spike — cap at Zone 1–2 recovery", acwrRatio)
+            )
+        } else if let rec = recoveryScore {
             if rec >= 67 {
-                target = StrainTargetRange(
-                    minScore: 55, maxScore: 85,
-                    minWhoopScale: 11.6, maxWhoopScale: 17.9,
-                    guidance: "Green readiness — primed for high-output or peak training"
-                )
+                if acwrCalibrated && acwrRatio > 1.25 {
+                    target = StrainTargetRange(
+                        minScore: 35, maxScore: 60,
+                        minWhoopScale: 7.4, maxWhoopScale: 12.6,
+                        guidance: String(format: "Green readiness tempered by ACWR %.2f — build steadily", acwrRatio)
+                    )
+                } else {
+                    target = StrainTargetRange(
+                        minScore: 55, maxScore: 85,
+                        minWhoopScale: 11.6, maxWhoopScale: 17.9,
+                        guidance: "Green readiness — primed for high-output or peak training"
+                    )
+                }
             } else if rec >= 34 {
                 target = StrainTargetRange(
                     minScore: 35, maxScore: 60,
@@ -1361,7 +1605,8 @@ public struct BallastPhysiologyEngine: Sendable {
             cardiovascularLoad: totalCardioLoad,
             muscularLoad: 0,
             workoutCount: dayWorkouts.count,
-            targetRange: target
+            targetRange: target,
+            acwr: acwr
         )
     }
 

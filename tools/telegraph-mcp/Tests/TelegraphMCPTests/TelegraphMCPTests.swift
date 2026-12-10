@@ -32,6 +32,7 @@ private func callMCP(_ server: TelegraphMCPServer, _ payload: String) async thro
         "get_trends",
         "get_workouts",
         "get_daily_summary",
+        "get_medications",
         "get_sync_status",
         "get_ballast_config",
         "set_ballast_config",
@@ -426,4 +427,20 @@ private func callMCP(_ server: TelegraphMCPServer, _ payload: String) async thro
     ))
     #expect(cancelMacroResp.result?.objectValue?["isError"]?.boolValue == false)
     #expect(try store.loadDietaryEntry(id: entryID) == nil)
+
+    // 5. get_medications (Slice 3 iOS 26 read-only clinical confounder context)
+    try store.saveMedicationsSnapshot(MedicationsSnapshot(
+        updatedAt: Date(),
+        medications: [MedicationRecord(displayName: "Vitamin D3", generalForm: "capsule", isArchived: false, hasSchedule: true)],
+        recentDoses: [MedicationDoseRecord(medicationName: "Vitamin D3", loggedAt: Date(), scheduleType: "scheduled", status: "taken", doseQuantity: 2000, scheduledDoseQuantity: 2000, unit: "IU")]
+    ))
+    let medsResp = try #require(await callMCP(
+        server,
+        #"{"jsonrpc":"2.0","id":47,"method":"tools/call","params":{"name":"get_medications","arguments":{"include_archived":false,"dose_days":30}}}"#
+    ))
+    #expect(medsResp.result?.objectValue?["isError"]?.boolValue == false)
+    let medsText = try #require(medsResp.result?.objectValue?["content"]?.arrayValue?.first?.objectValue?["text"]?.stringValue)
+    let meds = try BulkheadHealthCodec.makeDecoder().decode(MedicationsSnapshot.self, from: Data(medsText.utf8))
+    #expect(meds.medications.count == 1)
+    #expect(meds.recentDoses.count == 1)
 }

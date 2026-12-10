@@ -32,6 +32,8 @@ public enum BulkheadContainerLayout: Sendable {
     public static let configDirectory = "config"
     public static let configFilename = "ballast-config.json"
     public static let gramContextDirectory = "siblings/gram"
+    public static let medicationsDirectory = "medications"
+    public static let medicationsSnapshotFilename = "snapshot.json"
     public static let syncStateDirectory = "sync"
     public static let syncStatusFilename = "status.json"
     public static let routinesDirectory = "strength/routines"

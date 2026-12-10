@@ -43,12 +43,37 @@ public struct WorkoutDeltaBatch: Equatable, Sendable {
     }
 }
 
+public struct HealthKitTelemetryMetadata: Equatable, Sendable {
+    public let earliestAuthorizedSampleDate: Date?
+    public let limitedAccessTruncatedDays: Int?
+    public let watchConfiguredMaxHeartRateBPM: Double?
+
+    public init(
+        earliestAuthorizedSampleDate: Date? = nil,
+        limitedAccessTruncatedDays: Int? = nil,
+        watchConfiguredMaxHeartRateBPM: Double? = nil
+    ) {
+        self.earliestAuthorizedSampleDate = earliestAuthorizedSampleDate
+        self.limitedAccessTruncatedDays = limitedAccessTruncatedDays
+        self.watchConfiguredMaxHeartRateBPM = watchConfiguredMaxHeartRateBPM
+    }
+}
+
 public protocol HealthKitDataSource: Sendable {
     func isHealthDataAvailable() -> Bool
     func requestReadAuthorization() async throws
     func enableBackgroundObservers(onChange: @escaping @Sendable () -> Void) async throws -> Bool
     func fetchWorkoutDeltas(anchorData: Data?) async throws -> WorkoutDeltaBatch
     func fetchDailySummaries(days: Int, referenceDate: Date) async throws -> [DailyHealthSummary]
+    func fetchMedications(doseLookbackDays: Int, referenceDate: Date) async throws -> MedicationsSnapshot?
+    func fetchTelemetryMetadata(referenceDate: Date) async -> HealthKitTelemetryMetadata
+    func requestMedicationPerObjectAuthorization() async throws
+}
+
+public extension HealthKitDataSource {
+    func fetchMedications(doseLookbackDays: Int, referenceDate: Date) async throws -> MedicationsSnapshot? { nil }
+    func fetchTelemetryMetadata(referenceDate: Date) async -> HealthKitTelemetryMetadata { HealthKitTelemetryMetadata() }
+    func requestMedicationPerObjectAuthorization() async throws {}
 }
 
 public struct SyncRunOutcome: Equatable, Sendable {
@@ -128,6 +153,13 @@ public actor HealthDeltaSyncEngine {
         return enabled
     }
 
+    public func requestMedicationPerObjectAuthorization() async throws {
+        guard dataSource.isHealthDataAvailable() else {
+            throw HealthSyncError.healthKitUnavailable
+        }
+        try await dataSource.requestMedicationPerObjectAuthorization()
+    }
+
     public func retryIfNeededOnUnlock(dailyLookbackDays: Int? = nil) async -> SyncRunOutcome? {
         guard pendingUnlockRetry else { return nil }
         return await syncNow(dailyLookbackDays: dailyLookbackDays, preferBackgroundWebhook: false)
@@ -200,6 +232,11 @@ public actor HealthDeltaSyncEngine {
                 try containerStore.saveDailySummary(summary)
             }
 
+            if let meds = try? await dataSource.fetchMedications(doseLookbackDays: 30, referenceDate: now) {
+                try? containerStore.saveMedicationsSnapshot(meds)
+            }
+            let telemetryMetadata = await dataSource.fetchTelemetryMetadata(referenceDate: now)
+
             pendingUnlockRetry = false
 
             if let webhookDispatcher {
@@ -220,7 +257,8 @@ public actor HealthDeltaSyncEngine {
                 completedAt: Date(),
                 successAt: Date(),
                 error: nil,
-                wasDatabaseInaccessible: false
+                wasDatabaseInaccessible: false,
+                telemetryMetadata: telemetryMetadata
             )
             try? containerStore.saveSyncStatus(status)
             return SyncRunOutcome(
@@ -270,7 +308,8 @@ public actor HealthDeltaSyncEngine {
         completedAt: Date,
         successAt: Date?,
         error: String?,
-        wasDatabaseInaccessible: Bool
+        wasDatabaseInaccessible: Bool,
+        telemetryMetadata: HealthKitTelemetryMetadata? = nil
     ) -> SyncStatusRecord {
         let workoutsCount = (try? containerStore.loadWorkouts(since: nil, activityType: nil, limit: nil).count)
             ?? previous.workoutsSyncedCount
@@ -292,7 +331,10 @@ public actor HealthDeltaSyncEngine {
             pendingInboxPlansCount: pendingCount,
             backgroundDeliveryEnabled: backgroundDeliveryEnabled,
             cloudKitSubscriptionActive: cloudKitSubscriptionActive,
-            deviceName: deviceName
+            deviceName: deviceName,
+            earliestAuthorizedSampleDate: telemetryMetadata?.earliestAuthorizedSampleDate ?? previous.earliestAuthorizedSampleDate,
+            limitedAccessTruncatedDays: telemetryMetadata?.limitedAccessTruncatedDays ?? previous.limitedAccessTruncatedDays,
+            watchConfiguredMaxHeartRateBPM: telemetryMetadata?.watchConfiguredMaxHeartRateBPM ?? previous.watchConfiguredMaxHeartRateBPM
         )
     }
 }
@@ -317,6 +359,19 @@ public final class LiveHealthKitDataSource: HealthKitDataSource, @unchecked Send
             throw HealthSyncError.healthKitUnavailable
         }
         try await store.requestAuthorization(toShare: [], read: BallastHealthKitPermissions.readTypes())
+    }
+
+    public func requestMedicationPerObjectAuthorization() async throws {
+        guard HKHealthStore.isHealthDataAvailable() else {
+            throw HealthSyncError.healthKitUnavailable
+        }
+        guard #available(iOS 26.0, macOS 26.0, watchOS 26.0, *) else { return }
+        #if !os(watchOS)
+        try await store.requestPerObjectReadAuthorization(
+            for: BallastHealthKitPermissions.perObjectMedicationType(),
+            predicate: nil
+        )
+        #endif
     }
 
     public func enableBackgroundObservers(onChange: @escaping @Sendable () -> Void) async throws -> Bool {
@@ -368,13 +423,127 @@ public final class LiveHealthKitDataSource: HealthKitDataSource, @unchecked Send
         }
 
         let (workouts, deleted, nextAnchor) = try await executeAnchoredWorkoutQuery(anchor: startingAnchor)
-        let records = workouts.map { mapWorkout($0) }
+        let effortOverrides = await queryMostRelevantWorkoutEfforts(for: workouts)
+        let records = workouts.map { mapWorkout($0, effortOverride: effortOverrides[$0.uuid]) }
         let archivedAnchor = try NSKeyedArchiver.archivedData(withRootObject: nextAnchor, requiringSecureCoding: true)
         return WorkoutDeltaBatch(
             workouts: records,
             deletedExternalIDs: deleted.map(\.uuid),
             nextAnchorData: archivedAnchor
         )
+    }
+
+    public func fetchMedications(doseLookbackDays: Int, referenceDate: Date) async throws -> MedicationsSnapshot? {
+        guard HKHealthStore.isHealthDataAvailable() else { return nil }
+        guard #available(iOS 26.0, macOS 26.0, watchOS 26.0, *) else { return nil }
+
+        let annotatedDescriptor = HKUserAnnotatedMedicationQueryDescriptor()
+        let annotated = (try? await annotatedDescriptor.result(for: store)) ?? []
+        var nameByConcept: [HKHealthConceptIdentifier: String] = [:]
+        let medRecords: [MedicationRecord] = annotated.map { item in
+            let display = item.medication.displayText
+            let label = (item.nickname?.isEmpty == false) ? item.nickname! : display
+            nameByConcept[item.medication.identifier] = label
+            let codes = item.medication.relatedCodings.map { "\($0.system):\($0.code)" }.sorted()
+            return MedicationRecord(
+                displayName: display,
+                nickname: item.nickname,
+                generalForm: item.medication.generalForm.rawValue,
+                isArchived: item.isArchived,
+                hasSchedule: item.hasSchedule,
+                clinicalCodes: codes
+            )
+        }
+
+        let startWindow = Calendar.current.date(byAdding: .day, value: -max(1, doseLookbackDays), to: referenceDate)
+            ?? referenceDate.addingTimeInterval(-30 * 86400)
+        let predicate = HKQuery.predicateForSamples(withStart: startWindow, end: referenceDate, options: .strictStartDate)
+        let doseDescriptor = HKSampleQueryDescriptor(
+            predicates: [.sample(type: HKObjectType.medicationDoseEventType(), predicate: predicate)],
+            sortDescriptors: [SortDescriptor(\.startDate, order: .reverse)],
+            limit: 250
+        )
+        let rawDoses = ((try? await doseDescriptor.result(for: store)) ?? []).compactMap { $0 as? HKMedicationDoseEvent }
+        let doseRecords: [MedicationDoseRecord] = rawDoses.map { dose in
+            let medName = nameByConcept[dose.medicationConceptIdentifier] ?? "Medication"
+            return MedicationDoseRecord(
+                medicationName: medName,
+                loggedAt: dose.startDate,
+                scheduledAt: dose.scheduledDate,
+                scheduleType: dose.scheduleType == .schedule ? "scheduled" : "as_needed",
+                status: Self.medicationDoseStatusName(dose.logStatus),
+                doseQuantity: dose.doseQuantity,
+                scheduledDoseQuantity: dose.scheduledDoseQuantity,
+                unit: dose.unit.unitString
+            )
+        }
+
+        guard !medRecords.isEmpty || !doseRecords.isEmpty else { return nil }
+        return MedicationsSnapshot(
+            updatedAt: referenceDate,
+            medications: medRecords,
+            recentDoses: doseRecords
+        )
+    }
+
+    public func fetchTelemetryMetadata(referenceDate: Date) async -> HealthKitTelemetryMetadata {
+        guard HKHealthStore.isHealthDataAvailable() else { return HealthKitTelemetryMetadata() }
+
+        var earliestCap: Date?
+        var truncatedDays: Int?
+        var watchMaxHR: Double?
+
+        if #available(iOS 27.0, macOS 27.0, watchOS 27.0, *) {
+            var coreTypes: Set<HKObjectType> = [HKObjectType.workoutType()]
+            if let sleep = HKObjectType.categoryType(forIdentifier: .sleepAnalysis) { coreTypes.insert(sleep) }
+            if let rhr = HealthMetricKind.restingHeartRate.quantityType { coreTypes.insert(rhr) }
+            if let sdnn = HealthMetricKind.hrv.quantityType { coreTypes.insert(sdnn) }
+            if let rmssd = HKQuantityType.quantityType(forIdentifier: .heartRateVariabilityRMSSD) { coreTypes.insert(rmssd) }
+
+            if let earliestMap = try? await store.earliestAuthorizedSampleDate(for: coreTypes) {
+                let fiveYearsAgo = referenceDate.addingTimeInterval(-5 * 365 * 86400)
+                let restrictiveDates = earliestMap.values.filter { $0 > fiveYearsAgo && $0 <= referenceDate }
+                if let latestBound = restrictiveDates.max() {
+                    let availableDays = max(0, Int(referenceDate.timeIntervalSince(latestBound) / 86400.0))
+                    if availableDays < HealthDeltaSyncEngine.defaultInitialBackfillDays {
+                        earliestCap = latestBound
+                        truncatedDays = availableDays
+                    }
+                }
+            }
+
+            if let hrType = HealthMetricKind.heartRate.quantityType,
+               let zoneConfig = try? await store.preferredWorkoutZoneConfiguration(for: hrType) {
+                let hrUnit = HealthMetricKind.heartRate.unit
+                let upperBounds = zoneConfig.zones.compactMap { $0.maximum?.doubleValue(for: hrUnit) }
+                let lowerBounds = zoneConfig.zones.compactMap { $0.minimum?.doubleValue(for: hrUnit) }
+                if let topMax = upperBounds.max(), topMax >= 130 && topMax <= 230 {
+                    watchMaxHR = topMax.rounded()
+                } else if let topMin = lowerBounds.max(), topMin >= 120 && topMin <= 215 {
+                    // Zone 5 lower bound is ~90% of Max HR when upper bound is open-ended.
+                    watchMaxHR = min(225, (topMin / 0.90).rounded())
+                }
+            }
+        }
+
+        return HealthKitTelemetryMetadata(
+            earliestAuthorizedSampleDate: earliestCap,
+            limitedAccessTruncatedDays: truncatedDays,
+            watchConfiguredMaxHeartRateBPM: watchMaxHR
+        )
+    }
+
+    @available(iOS 26.0, macOS 26.0, watchOS 26.0, *)
+    private static func medicationDoseStatusName(_ status: HKMedicationDoseEvent.LogStatus) -> String {
+        switch status {
+        case .taken: return "taken"
+        case .skipped: return "skipped"
+        case .snoozed: return "snoozed"
+        case .notInteracted: return "not_interacted"
+        case .notificationNotSent: return "notification_not_sent"
+        case .notLogged: return "not_logged"
+        @unknown default: return "unknown"
+        }
     }
 
     public func fetchDailySummaries(days: Int, referenceDate: Date) async throws -> [DailyHealthSummary] {
@@ -417,6 +586,8 @@ public final class LiveHealthKitDataSource: HealthKitDataSource, @unchecked Send
             async let spo2 = queryDiscreteAverage(.spo2, start: dayStart, end: dayEnd)
             async let temp = queryLatestSample(.wristTemperature, start: dayStart, end: dayEnd)
             async let daytimeHR = queryDaytimeNonSleepHeartRate(dayStart: dayStart, dayEnd: dayEnd, sleepWindow: sleepWindow)
+            async let breathingDisturbance = querySleepingBreathingDisturbances(start: dayStart, end: dayEnd)
+            async let hypertensionEvent = queryHypertensionEvent(start: dayStart, end: dayEnd)
 
             async let steps = queryCumulativeSum(.steps, start: dayStart, end: dayEnd)
             async let activeKcal = queryCumulativeSum(.activeEnergy, start: dayStart, end: dayEnd)
@@ -439,6 +610,11 @@ public final class LiveHealthKitDataSource: HealthKitDataSource, @unchecked Send
 
             let hrvSelection = await nocturnalHRV
             let cycleHint = Self.inferCyclePhaseHint(forDayStart: dayStart, menstrualDayStarts: menstrualDays, calendar: calendar)
+            let breathing = await breathingDisturbance
+            let enrichedSleep = nightSleep?.withBreathingDisturbances(
+                value: breathing?.value,
+                elevated: breathing?.elevated
+            )
 
             let recovery = RecoverySummary(
                 hrvSDNNMs: hrvSelection.sdnnMs,
@@ -450,7 +626,8 @@ public final class LiveHealthKitDataSource: HealthKitDataSource, @unchecked Send
                 oxygenSaturationPercent: (await spo2).map { $0 * 100.0 },
                 wristTemperatureCelsius: await temp,
                 daytimeAverageHeartRateBPM: await daytimeHR,
-                cyclePhaseHint: cycleHint
+                cyclePhaseHint: cycleHint,
+                hypertensionEventDetected: await hypertensionEvent ? true : nil
             )
 
             let activity = DailyActivitySummary(
@@ -485,7 +662,7 @@ public final class LiveHealthKitDataSource: HealthKitDataSource, @unchecked Send
             let summary = DailyHealthSummary(
                 day: dayKey,
                 updatedAt: referenceDate,
-                sleep: nightSleep,
+                sleep: enrichedSleep,
                 recovery: recovery.isEmpty ? nil : recovery,
                 activity: activity.isEmpty ? nil : activity,
                 bodyComposition: bodyComp.isEmpty ? nil : bodyComp,
@@ -525,7 +702,40 @@ public final class LiveHealthKitDataSource: HealthKitDataSource, @unchecked Send
         }
     }
 
-    private func mapWorkout(_ workout: HKWorkout) -> WorkoutDeltaRecord {
+    private func queryMostRelevantWorkoutEfforts(
+        for workouts: [HKWorkout]
+    ) async -> [UUID: (score: Double, source: String)] {
+        guard !workouts.isEmpty else { return [:] }
+        let workoutIDs = Set(workouts.map(\.uuid))
+        let predicate = HKQuery.predicateForObjects(with: workoutIDs)
+        let descriptor = HKWorkoutEffortRelationshipQueryDescriptor(
+            predicate: predicate,
+            anchor: nil,
+            option: .mostRelevant
+        )
+        guard let result = try? await descriptor.result(for: store) else { return [:] }
+
+        let userEffortType = HealthMetricKind.workoutEffortScore.quantityType
+        let estEffortType = HealthMetricKind.estimatedWorkoutEffortScore.quantityType
+        var map: [UUID: (score: Double, source: String)] = [:]
+
+        for rel in result.relationships where rel.activity == nil {
+            let quantitySamples = (rel.samples ?? []).compactMap { $0 as? HKQuantitySample }
+            if let userEffortType,
+               let userSample = quantitySamples.first(where: { $0.quantityType == userEffortType }) {
+                map[rel.workout.uuid] = (userSample.quantity.doubleValue(for: .appleEffortScore()), "user_rated")
+            } else if let estEffortType,
+                      let estSample = quantitySamples.first(where: { $0.quantityType == estEffortType }) {
+                map[rel.workout.uuid] = (estSample.quantity.doubleValue(for: .appleEffortScore()), "estimated")
+            }
+        }
+        return map
+    }
+
+    private func mapWorkout(
+        _ workout: HKWorkout,
+        effortOverride: (score: Double, source: String)? = nil
+    ) -> WorkoutDeltaRecord {
         let metadata = workout.metadata ?? [:]
         let externalUUID: UUID
         if let rawExt = metadata[HKMetadataKeyExternalUUID] as? String, let parsed = UUID(uuidString: rawExt) {
@@ -559,8 +769,42 @@ public final class LiveHealthKitDataSource: HealthKitDataSource, @unchecked Send
         let strideLength = strideType.flatMap { workout.statistics(for: $0)?.averageQuantity()?.doubleValue(for: .meter()) }
         let groundContact = gctType.flatMap { workout.statistics(for: $0)?.averageQuantity()?.doubleValue(for: HealthMetricKind.runningGroundContact.unit) }
         let vertOsc = voType.flatMap { workout.statistics(for: $0)?.averageQuantity()?.doubleValue(for: HealthMetricKind.runningVerticalOscillation.unit) }
-        let effort = effortType.flatMap { workout.statistics(for: $0)?.averageQuantity()?.doubleValue(for: .appleEffortScore()) }
-            ?? estEffortType.flatMap { workout.statistics(for: $0)?.averageQuantity()?.doubleValue(for: .appleEffortScore()) }
+        let effort: Double?
+        let effortSource: String?
+        if let effortOverride {
+            effort = effortOverride.score
+            effortSource = effortOverride.source
+        } else if let statUser = effortType.flatMap({ workout.statistics(for: $0)?.averageQuantity()?.doubleValue(for: .appleEffortScore()) }) {
+            effort = statUser
+            effortSource = "statistics"
+        } else if let statEst = estEffortType.flatMap({ workout.statistics(for: $0)?.averageQuantity()?.doubleValue(for: .appleEffortScore()) }) {
+            effort = statEst
+            effortSource = "estimated"
+        } else {
+            effort = nil
+            effortSource = nil
+        }
+
+        // iOS 27 native Workout HR Zones (zero extra HR sample queries).
+        var heartRateZones: [WorkoutHeartRateZoneDuration] = []
+        if #available(iOS 27.0, macOS 27.0, watchOS 27.0, *),
+           let hrType,
+           let group = workout.zoneGroup(for: hrType),
+           !group.zoneDurations.isEmpty {
+            let hrUnit = HealthMetricKind.heartRate.unit
+            let minIndex = group.zoneDurations.map(\.zone.index).min() ?? 0
+            let indexOffset = minIndex == 0 ? 1 : 0
+            heartRateZones = group.zoneDurations
+                .sorted { $0.zone.index < $1.zone.index }
+                .map { zd in
+                    WorkoutHeartRateZoneDuration(
+                        zoneIndex: zd.zone.index + indexOffset,
+                        lowerBoundBPM: zd.zone.minimum?.doubleValue(for: hrUnit),
+                        upperBoundBPM: zd.zone.maximum?.doubleValue(for: hrUnit),
+                        durationSeconds: zd.duration
+                    )
+                }
+        }
 
         // Extract true per-lap / per-interval workoutActivities splits.
         let segments: [WorkoutSegmentRecord] = workout.workoutActivities.map { activity in
@@ -609,6 +853,8 @@ public final class LiveHealthKitDataSource: HealthKitDataSource, @unchecked Send
             activeEnergyKcal: activeEnergy,
             averageHeartRateBPM: avgHR,
             effortScore: effort,
+            effortSource: effortSource,
+            heartRateZones: heartRateZones,
             runningPowerAvgWatts: runningPower,
             runningSpeedAvgMetersPerSecond: runningSpeed,
             runningStrideLengthMeters: strideLength,
@@ -671,6 +917,25 @@ public final class LiveHealthKitDataSource: HealthKitDataSource, @unchecked Send
         includeHeartbeatSeriesRMSSD: Bool
     ) async -> NocturnalHRVSelection {
         let queryStart = min(dayStart, sleepWindow?.bedtime ?? dayStart)
+
+        // 1. Primary (iOS 27 / watchOS 27+): Native HKQuantityTypeIdentifierHeartRateVariabilityRMSSD.
+        var nativeRMSSDReadings: [TimedHRVReading] = []
+        if #available(iOS 27.0, macOS 27.0, watchOS 27.0, *),
+           let rmssdType = HKQuantityType.quantityType(forIdentifier: .heartRateVariabilityRMSSD) {
+            let predicate = HKQuery.predicateForSamples(withStart: queryStart, end: dayEnd, options: .strictStartDate)
+            let descriptor = HKSampleQueryDescriptor(
+                predicates: [.quantitySample(type: rmssdType, predicate: predicate)],
+                sortDescriptors: [SortDescriptor(\.startDate, order: .forward)],
+                limit: 200
+            )
+            if let samples = try? await descriptor.result(for: store) {
+                nativeRMSSDReadings = samples.map {
+                    TimedHRVReading(date: $0.startDate, valueMs: $0.quantity.doubleValue(for: .secondUnit(with: .milli)))
+                }
+            }
+        }
+
+        // 2. Always query SDNN as fallback baseline series.
         var sdnnReadings: [TimedHRVReading] = []
         if let hrvType = HealthMetricKind.hrv.quantityType {
             let predicate = HKQuery.predicateForSamples(withStart: queryStart, end: dayEnd, options: .strictStartDate)
@@ -686,8 +951,9 @@ public final class LiveHealthKitDataSource: HealthKitDataSource, @unchecked Send
             }
         }
 
+        // 3. Fallback A (pre-watchOS 27): Walk HKHeartbeatSeries only when native RMSSD has no samples.
         var rmssds: [Double] = []
-        if includeHeartbeatSeriesRMSSD {
+        if includeHeartbeatSeriesRMSSD && nativeRMSSDReadings.isEmpty {
             let windowStart = sleepWindow?.bedtime ?? dayStart
             let windowEnd = sleepWindow?.wakeTime ?? dayStart.addingTimeInterval(8 * 3600)
             let predicate = HKQuery.predicateForSamples(withStart: windowStart, end: windowEnd, options: .strictStartDate)
@@ -720,9 +986,41 @@ public final class LiveHealthKitDataSource: HealthKitDataSource, @unchecked Send
         return NocturnalHRVCalculator.selectNocturnalHRV(
             dayStart: dayStart,
             sleepWindow: sleepWindow,
+            nativeRMSSDSamples: nativeRMSSDReadings,
             sleepSeriesRMSSDs: rmssds,
             sdnnSamples: sdnnReadings
         )
+    }
+
+    private func querySleepingBreathingDisturbances(
+        start: Date,
+        end: Date
+    ) async -> (value: Double, elevated: Bool)? {
+        guard let qt = HealthMetricKind.sleepingBreathingDisturbances.quantityType else { return nil }
+        let predicate = HKQuery.predicateForSamples(withStart: start, end: end, options: .strictStartDate)
+        let descriptor = HKSampleQueryDescriptor(
+            predicates: [.quantitySample(type: qt, predicate: predicate)],
+            sortDescriptors: [SortDescriptor(\.startDate, order: .reverse)],
+            limit: 1
+        )
+        guard let sample = try? await descriptor.result(for: store).first else { return nil }
+        let val = sample.quantity.doubleValue(for: HealthMetricKind.sleepingBreathingDisturbances.unit)
+        let classification = HKAppleSleepingBreathingDisturbancesClassification(classifying: sample.quantity)
+        return (val, classification == .elevated)
+    }
+
+    private func queryHypertensionEvent(start: Date, end: Date) async -> Bool {
+        guard #available(iOS 26.2, macOS 26.2, watchOS 26.2, *),
+              let htnType = HKCategoryType.categoryType(forIdentifier: .hypertensionEvent) else {
+            return false
+        }
+        let predicate = HKQuery.predicateForSamples(withStart: start, end: end, options: .strictStartDate)
+        let descriptor = HKSampleQueryDescriptor(
+            predicates: [.categorySample(type: htnType, predicate: predicate)],
+            sortDescriptors: [SortDescriptor(\.startDate, order: .reverse)],
+            limit: 1
+        )
+        return ((try? await descriptor.result(for: store).isEmpty) == false)
     }
 
     private func queryDaytimeNonSleepHeartRate(
