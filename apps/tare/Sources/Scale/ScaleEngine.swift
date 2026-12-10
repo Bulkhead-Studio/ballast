@@ -33,6 +33,7 @@ final class ScaleEngine: NSObject {
         static let driverID = "tare.driverID.v2"
         static let lastSaveEpoch = "tare.lastSaveEpoch.v1"
         static let lastSaveWeightKg = "tare.lastSaveWeightKg.v1"
+        static let lastSaveImpedanceOhm = "tare.lastSaveImpedanceOhm.v1"
         static let pendingTargetFat = "tare.pendingTargetFat.v2"
     }
 
@@ -49,6 +50,7 @@ final class ScaleEngine: NSObject {
     private(set) var syncCount: Int = 0
     private(set) var holdCount: Int = 0
     private(set) var lastImpedanceDiagnostic: (weightKg: Double, impedanceOhm: Int)?
+    private(set) var lastRSSIDbm: Int?
     private(set) var guardSettings: WeighInGuardSettings
     private(set) var heldWeighIns: [HeldWeighIn]
     private(set) var baselineHistory: [BaselineWeightPoint]
@@ -74,7 +76,11 @@ final class ScaleEngine: NSObject {
     private var activeSession: (any ScaleSession)?
     private var discoveredChars: [String: CBCharacteristic] = [:]
     private var sessionCommitted = false
+    private var sessionRSSISamples: [Int] = []
+    private var lastRSSIRequestEpoch: TimeInterval = 0
     private var inFlightApprovalIDs: Set<UUID> = []
+    private var inFlightUndoIDs: Set<UUID> = []
+    private var protectedDataObserver: NSObjectProtocol?
     private var bgTask: UIBackgroundTaskIdentifier = .invalid
     private var activeBgCommitCount = 0
     private var resetTransientPhaseWorkItem: DispatchWorkItem?
@@ -205,11 +211,14 @@ final class ScaleEngine: NSObject {
     override init() {
         self.profile = health.loadCachedProfile()
         self.lastImpedanceDiagnostic = health.loadLastImpedance()
+        self.lastRSSIDbm = health.loadLastRSSI()
         self.guardSettings = health.loadGuardSettings()
         self.heldWeighIns = health.loadHeldWeighIns()
         self.baselineHistory = health.loadBaselineHistory()
         self.weightGoal = health.loadWeightGoal()
         super.init()
+
+        pruneExpiredHeldWeighIns()
 
         let savedDriver = ScaleDriverRegistry.driver(id: UserDefaults.standard.string(forKey: Keys.driverID))
         self.activeDriver = savedDriver
@@ -227,6 +236,20 @@ final class ScaleEngine: NSObject {
                 CBCentralManagerOptionShowPowerAlertKey: true
             ]
         )
+
+        self.protectedDataObserver = NotificationCenter.default.addObserver(
+            forName: UIApplication.protectedDataDidBecomeAvailableNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            Task { @MainActor [weak self] in
+                guard let self else { return }
+                let drained = await self.health.drainPendingHealthDeletes()
+                if drained && UIApplication.shared.applicationState == .active {
+                    await self.reloadFromHealth()
+                }
+            }
+        }
     }
 
     // MARK: - HealthKit & Profile Actions
@@ -256,8 +279,11 @@ final class ScaleEngine: NSObject {
             lastBootstrapCompletedAt = .now
         }
 
+        pruneExpiredHeldWeighIns()
+
         let granted = await health.requestAuthorization()
         if granted {
+            _ = await health.drainPendingHealthDeletes()
             profile = await health.refreshProfileFromHealth(current: profile)
             await reloadFromHealth()
             health.startObservingBodyMass {
@@ -309,7 +335,10 @@ final class ScaleEngine: NSObject {
             )
 
             if health.isAvailable && !entries.isEmpty {
-                let refreshed = WeighInGuard.baselinePoints(from: entries)
+                let refreshed = WeighInGuard.baselinePoints(
+                    from: entries,
+                    preservingMetadataFrom: baselineHistory
+                )
                 baselineHistory = refreshed
                 health.saveBaselineHistory(refreshed)
             }
@@ -365,8 +394,8 @@ final class ScaleEngine: NSObject {
             waistCm: waistCm,
             capturedInBackground: false
         )
-        let ok = await health.saveLockedSafe(pending, userEntered: true)
-        if ok {
+        let result = await health.saveLockedSafe(pending, userEntered: true)
+        if result.saved {
             recordBaselinePoint(date: date, weightKg: weightKg)
             if let waistCm, profile.smartBodyFatEnabled {
                 applySmartBodyFatAnchor(waistCm: waistCm, date: date)
@@ -374,7 +403,7 @@ final class ScaleEngine: NSObject {
             syncCount += 1
             await reloadFromHealth()
         }
-        return ok
+        return result.saved
     }
 
     func updateProfile(_ updated: UserProfile) {
@@ -447,10 +476,32 @@ final class ScaleEngine: NSObject {
         let normalized = WeighInGuardSettings(
             isEnabled: updated.isEnabled,
             sensitivity: updated.sensitivity,
-            customThresholdKg: updated.customThresholdKg
+            customThresholdKg: updated.customThresholdKg,
+            ignoreExtremeOutliers: updated.ignoreExtremeOutliers,
+            confirmAllInBackground: updated.confirmAllInBackground,
+            impedanceGuardEnabled: updated.impedanceGuardEnabled,
+            proximityGuardEnabled: updated.proximityGuardEnabled,
+            holdExpiryHours: updated.holdExpiryHours
         )
         guardSettings = normalized
         health.saveGuardSettings(normalized)
+        pruneExpiredHeldWeighIns()
+    }
+
+    func pruneExpiredHeldWeighIns(now: Date = Date()) {
+        guard !heldWeighIns.isEmpty else { return }
+        let pruned = WeighInGuard.pruningExpired(
+            heldWeighIns,
+            now: now,
+            expiryHours: guardSettings.holdExpiryHours
+        )
+        guard !pruned.expiredIDs.isEmpty else { return }
+        heldWeighIns = pruned.active
+        health.saveHeldWeighIns(pruned.active)
+        health.clearHeldNotifications(ids: pruned.expiredIDs)
+        if phase == .heldForReview && heldWeighIns.isEmpty {
+            phase = isPaired ? .armed : .unpaired
+        }
     }
 
     @discardableResult
@@ -480,20 +531,29 @@ final class ScaleEngine: NSObject {
             capturedInBackground: current.capturedInBackground
         )
 
-        let saved = await health.saveLockedSafe(pending)
-        guard saved else {
+        let result = await health.saveLockedSafe(pending)
+        guard result.saved else {
             if UIApplication.shared.applicationState == .active {
                 phase = .syncFailed
             }
             return false
         }
 
-        if let z = current.impedanceOhm, (200...1200).contains(z) {
+        if let z = current.impedanceOhm, WeighInGuard.isValidImpedance(z) {
             health.saveLastImpedance(weightKg: current.weightKg, impedanceOhm: z)
             lastImpedanceDiagnostic = (current.weightKg, z)
         }
+        if let rssi = current.rssiDbm, WeighInGuard.isValidRSSI(rssi) {
+            health.saveLastRSSI(rssi)
+            lastRSSIDbm = rssi
+        }
 
-        recordBaselinePoint(date: current.date, weightKg: current.weightKg)
+        recordBaselinePoint(
+            date: current.date,
+            weightKg: current.weightKg,
+            impedanceOhm: current.impedanceOhm,
+            rssiDbm: current.rssiDbm
+        )
         heldWeighIns.removeAll { $0.id == current.id }
         health.saveHeldWeighIns(heldWeighIns)
         health.clearHeldNotifications(ids: [current.id])
@@ -506,6 +566,61 @@ final class ScaleEngine: NSObject {
         if phase == .heldForReview && heldWeighIns.isEmpty {
             phase = .synced
             scheduleTransientPhaseReset(expectedPhase: .synced)
+        }
+        return true
+    }
+
+    /// Atomically rolls back an auto-synced weigh-in triggered from the "Not Me · Remove" notification action.
+    /// If HealthKit is locked (Code=6, e.g. Watch tap while iPhone stays locked), local caches revert immediately
+    /// and sample UUIDs are queued to purge automatically on protectedDataDidBecomeAvailable.
+    @discardableResult
+    func undoAutoSyncedWeighIn(id: UUID) async -> Bool {
+        guard !inFlightUndoIDs.contains(id) else { return false }
+        var receipts = health.loadAutoSyncedReceipts()
+        guard let idx = receipts.firstIndex(where: { $0.id == id }) else {
+            health.clearSyncedNotifications(ids: [id])
+            return false
+        }
+
+        inFlightUndoIDs.insert(id)
+        defer { inFlightUndoIDs.remove(id) }
+
+        let receipt = receipts.remove(at: idx)
+        health.saveAutoSyncedReceipts(receipts)
+        health.clearSyncedNotifications(ids: [id])
+        health.removePendingWrite(externalUUID: receipt.externalUUID)
+
+        baselineHistory = WeighInGuard.removingBaselinePoint(
+            date: receipt.date,
+            weightKg: receipt.weightKg,
+            from: baselineHistory
+        )
+        health.saveBaselineHistory(baselineHistory)
+
+        if let prevW = receipt.previousImpedanceWeightKg, let prevZ = receipt.previousImpedanceOhm {
+            health.saveLastImpedance(weightKg: prevW, impedanceOhm: prevZ)
+            lastImpedanceDiagnostic = (prevW, prevZ)
+        } else if let cur = lastImpedanceDiagnostic, abs(cur.weightKg - receipt.weightKg) < 0.02 {
+            health.clearLastImpedance()
+            lastImpedanceDiagnostic = nil
+        }
+
+        if let prevRSSI = receipt.previousRSSIDbm {
+            health.saveLastRSSI(prevRSSI)
+            lastRSSIDbm = prevRSSI
+        } else {
+            let fallbackRSSI = baselineHistory.compactMap(\.rssiDbm).first
+            health.saveLastRSSI(fallbackRSSI)
+            lastRSSIDbm = fallbackRSSI
+        }
+
+        let deletedNow = await health.deleteSamples(uuids: receipt.sampleUUIDs)
+        if !deletedNow {
+            health.enqueuePendingHealthDeletes(receipt.sampleUUIDs)
+        }
+
+        if UIApplication.shared.applicationState == .active {
+            await reloadFromHealth()
         }
         return true
     }
@@ -542,9 +657,21 @@ final class ScaleEngine: NSObject {
         }
     }
 
-    private func recordBaselinePoint(date: Date, weightKg: Double) {
+    private func recordBaselinePoint(
+        date: Date,
+        weightKg: Double,
+        impedanceOhm: Int? = nil,
+        rssiDbm: Int? = nil
+    ) {
+        let validZ = WeighInGuard.isValidImpedance(impedanceOhm) ? impedanceOhm : nil
+        let validRSSI = WeighInGuard.isValidRSSI(rssiDbm) ? rssiDbm : nil
         baselineHistory = WeighInGuard.appendingBaselinePoint(
-            BaselineWeightPoint(date: date, weightKg: weightKg),
+            BaselineWeightPoint(
+                date: date,
+                weightKg: weightKg,
+                impedanceOhm: validZ,
+                rssiDbm: validRSSI
+            ),
             to: baselineHistory
         )
         health.saveBaselineHistory(baselineHistory)
@@ -671,6 +798,8 @@ final class ScaleEngine: NSObject {
         activeSession = nil
         discoveredChars = [:]
         sessionCommitted = false
+        sessionRSSISamples = []
+        lastRSSIRequestEpoch = 0
     }
 
     private func beginBgTaskIfNeeded() {
@@ -690,48 +819,78 @@ final class ScaleEngine: NSObject {
 
     private func commitStableSample(_ sample: ScaleSample) {
         // Accept readings >= 2.0 kg so lightweight test objects, pets, or luggage hit WeighInGuard
-        // and surface in Held for Review instead of being silently dropped before evaluation.
+        // (Zone 3 silently ignores in background; Zone 2 holds in foreground so testing remains visible).
         guard !sessionCommitted, sample.weightKg >= WeighInGuard.minimumDetectableWeightKg else { return }
 
-        // Local-only same-weight 25s dedup avoids double-saving repeated lock frames AND avoids locked HKQuery reads,
-        // while letting the primary user weigh in right after a held guest reading.
         let now = Date()
+        pruneExpiredHeldWeighIns(now: now)
+
+        // Local-only 2D dedup (weight < 0.5 kg AND impedance < 40 Ω) avoids double-saving repeated lock frames
+        // while letting a same-weight owner with different body composition weigh in right after a guest.
         let nowEpoch = now.timeIntervalSince1970
         let lastEpoch = UserDefaults.standard.double(forKey: Keys.lastSaveEpoch)
         let lastWeight = UserDefaults.standard.double(forKey: Keys.lastSaveWeightKg)
+        let rawLastZ = UserDefaults.standard.integer(forKey: Keys.lastSaveImpedanceOhm)
+        let lastImpedance: Int? = WeighInGuard.isValidImpedance(rawLastZ) ? rawLastZ : nil
         if WeighInDeduplicator.shouldSuppress(
             weightKg: sample.weightKg,
+            impedanceOhm: sample.impedanceOhm,
             now: nowEpoch,
             lastCommitEpoch: lastEpoch,
-            lastCommitWeightKg: lastWeight
+            lastCommitWeightKg: lastWeight,
+            lastCommitImpedanceOhm: lastImpedance
         ) {
             sessionCommitted = true
+            return
+        }
+
+        let inBg = UIApplication.shared.applicationState != .active
+        let sessionRSSI = WeighInGuard.representativeRSSI(sessionRSSISamples)
+
+        // INVARIANT: Evaluate 3-zone guard BEFORE mutating lastImpedanceDiagnostic, lastRSSIDbm,
+        // auto-calibration, baseline cache, dedup markers, or Apple Health so outliers never corrupt owner state.
+        let verdict = WeighInGuard.evaluate(
+            weightKg: sample.weightKg,
+            impedanceOhm: sample.impedanceOhm,
+            rssiDbm: sessionRSSI,
+            sampleDate: now,
+            capturedInBackground: inBg,
+            baselineHistory: baselineHistory,
+            settings: guardSettings
+        )
+
+        // Zone 3: silently ignore physically impossible background outliers without polluting dedup or notifications.
+        if case .ignore = verdict {
+            sessionCommitted = true
+            liveWeightKg = nil
+            liveImpedanceOhm = nil
+            phase = isPaired ? .armed : .unpaired
             return
         }
 
         sessionCommitted = true
         UserDefaults.standard.set(nowEpoch, forKey: Keys.lastSaveEpoch)
         UserDefaults.standard.set(sample.weightKg, forKey: Keys.lastSaveWeightKg)
+        if let z = sample.impedanceOhm, WeighInGuard.isValidImpedance(z) {
+            UserDefaults.standard.set(z, forKey: Keys.lastSaveImpedanceOhm)
+        } else {
+            UserDefaults.standard.removeObject(forKey: Keys.lastSaveImpedanceOhm)
+        }
 
-        let inBg = UIApplication.shared.applicationState != .active
-
-        // INVARIANT: Evaluate Wrong-Person Guard BEFORE mutating lastImpedanceDiagnostic,
-        // auto-calibration, baseline cache, or Apple Health so a guest can never corrupt owner state.
-        let verdict = WeighInGuard.evaluate(
-            weightKg: sample.weightKg,
-            sampleDate: now,
-            baselineHistory: baselineHistory,
-            settings: guardSettings
-        )
-        if case let .hold(baselineKg, deltaKg, thresholdKg) = verdict {
+        // Zone 2: ambiguous reading -> hold locally with auto-expiry and Watch/Lock Screen confirmation.
+        if case let .hold(reason, baselineKg, deltaKg, thresholdKg, baselineZ, baselineRSSI) = verdict {
             let held = HeldWeighIn(
                 id: UUID(),
                 date: now,
                 weightKg: sample.weightKg,
                 impedanceOhm: sample.impedanceOhm,
+                rssiDbm: sessionRSSI,
+                reason: reason,
                 baselineKg: baselineKg,
                 deltaKg: deltaKg,
                 thresholdKg: thresholdKg,
+                baselineImpedanceOhm: baselineZ,
+                baselineRSSIDbm: baselineRSSI,
                 capturedInBackground: inBg
             )
             heldWeighIns.insert(held, at: 0)
@@ -760,7 +919,11 @@ final class ScaleEngine: NSObject {
             return
         }
 
-        if let z = sample.impedanceOhm {
+        // Zone 1: Auto-Accept (capture prior signal state first so "Not Me · Remove" rolls back cleanly).
+        let previousImpedance = lastImpedanceDiagnostic
+        let previousRSSI = lastRSSIDbm
+
+        if let z = sample.impedanceOhm, WeighInGuard.isValidImpedance(z) {
             health.saveLastImpedance(weightKg: sample.weightKg, impedanceOhm: z)
             lastImpedanceDiagnostic = (sample.weightKg, z)
 
@@ -792,6 +955,10 @@ final class ScaleEngine: NSObject {
                 updated.hasCalibratedBaseline = true
                 updateProfile(updated)
             }
+        }
+        if let sessionRSSI {
+            health.saveLastRSSI(sessionRSSI)
+            lastRSSIDbm = sessionRSSI
         }
 
         let metrics = BodyComposition.compute(
@@ -827,12 +994,30 @@ final class ScaleEngine: NSObject {
                     self.endBgTask()
                 }
             }
-            let saved = await self.health.saveLockedSafe(pending)
-            if saved {
-                self.recordBaselinePoint(date: now, weightKg: sample.weightKg)
+            let result = await self.health.saveLockedSafe(pending)
+            if result.saved {
+                self.recordBaselinePoint(
+                    date: now,
+                    weightKg: sample.weightKg,
+                    impedanceOhm: sample.impedanceOhm,
+                    rssiDbm: sessionRSSI
+                )
+                let receipt = AutoSyncedReceipt(
+                    id: pending.id,
+                    externalUUID: pending.externalUUID,
+                    date: now,
+                    weightKg: sample.weightKg,
+                    sampleUUIDs: result.sampleUUIDs,
+                    previousImpedanceWeightKg: previousImpedance?.weightKg,
+                    previousImpedanceOhm: previousImpedance?.impedanceOhm,
+                    previousRSSIDbm: previousRSSI
+                )
+                var receipts = self.health.loadAutoSyncedReceipts()
+                receipts.insert(receipt, at: 0)
+                self.health.saveAutoSyncedReceipts(receipts)
             }
-            self.phase = saved ? .synced : .syncFailed
-            self.health.notifySynced(pending, healthOK: saved)
+            self.phase = result.saved ? .synced : .syncFailed
+            self.health.notifySynced(pending, healthOK: result.saved)
 
             if UIApplication.shared.applicationState == .active {
                 await self.reloadFromHealth()
@@ -907,6 +1092,8 @@ extension ScaleEngine: CBCentralManagerDelegate {
             activeSession = activeDriver.makeSession()
             phase = .connecting
             peripheral.delegate = self
+            lastRSSIRequestEpoch = Date().timeIntervalSince1970
+            peripheral.readRSSI()
             let gattUUIDs = activeDriver.gattServiceUUIDs.map { CBUUID(string: $0) }
             peripheral.discoverServices(gattUUIDs)
         }
@@ -998,11 +1185,24 @@ extension ScaleEngine: CBPeripheralDelegate {
                     liveWeightKg = sample.weightKg
                     if let z = sample.impedanceOhm { liveImpedanceOhm = z }
                     phase = .measuring
+                    let nowEpoch = Date().timeIntervalSince1970
+                    if nowEpoch - lastRSSIRequestEpoch >= 1.2 {
+                        lastRSSIRequestEpoch = nowEpoch
+                        peripheral.readRSSI()
+                    }
                 }
                 if sample.isStable {
                     commitStableSample(sample)
                 }
             }
+        }
+    }
+
+    nonisolated func peripheral(_ peripheral: CBPeripheral, didReadRSSI RSSI: NSNumber, error: Error?) {
+        let rssiValue = RSSI.intValue
+        MainActor.assumeIsolated {
+            guard error == nil, WeighInGuard.isValidRSSI(rssiValue) else { return }
+            sessionRSSISamples.append(rssiValue)
         }
     }
 }
@@ -1080,21 +1280,29 @@ extension ScaleEngine {
             HeldWeighIn(
                 id: UUID(),
                 date: now.addingTimeInterval(-360),
-                weightKg: 4.20,
-                impedanceOhm: nil,
+                weightKg: 78.30,
+                impedanceOhm: 615,
+                rssiDbm: -81,
+                reason: .impedanceMismatch,
                 baselineKg: baseKg,
-                deltaKg: 4.20 - baseKg,
+                deltaKg: 78.30 - baseKg,
                 thresholdKg: threshKg,
-                capturedInBackground: false
+                baselineImpedanceOhm: 465,
+                baselineRSSIDbm: -54,
+                capturedInBackground: true
             ),
             HeldWeighIn(
                 id: UUID(),
                 date: now.addingTimeInterval(-1200),
-                weightKg: 61.40,
+                weightKg: 73.60,
                 impedanceOhm: 515,
+                rssiDbm: -79,
+                reason: .weightOutOfBand,
                 baselineKg: baseKg,
-                deltaKg: 61.40 - baseKg,
+                deltaKg: 73.60 - baseKg,
                 thresholdKg: threshKg,
+                baselineImpedanceOhm: 465,
+                baselineRSSIDbm: -54,
                 capturedInBackground: true
             )
         ]

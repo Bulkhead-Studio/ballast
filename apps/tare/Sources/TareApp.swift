@@ -43,7 +43,20 @@ final class TareAppDelegate: NSObject, UIApplicationDelegate, UNUserNotification
         withCompletionHandler completionHandler: @escaping () -> Void
     ) {
         let actionID = response.actionIdentifier
-        let heldIDString = response.notification.request.content.userInfo[TareNotification.heldWeighInIDKey] as? String
+        let userInfo = response.notification.request.content.userInfo
+
+        if actionID == TareNotification.undoSyncActionID,
+           let syncIDString = userInfo[TareNotification.syncedWeighInIDKey] as? String,
+           let syncID = UUID(uuidString: syncIDString) {
+            nonisolated(unsafe) let finish = completionHandler
+            Task { @MainActor in
+                defer { finish() }
+                _ = await ScaleEngine.shared.undoAutoSyncedWeighIn(id: syncID)
+            }
+            return
+        }
+
+        let heldIDString = userInfo[TareNotification.heldWeighInIDKey] as? String
         guard let heldIDString, let heldID = UUID(uuidString: heldIDString) else {
             completionHandler()
             return

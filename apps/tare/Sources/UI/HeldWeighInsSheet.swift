@@ -105,7 +105,7 @@ struct HeldWeighInsSheet: View {
                 Text("\(engine.heldWeighIns.count) Held for Review")
                     .font(.system(size: 14, weight: .semibold, design: .rounded))
                     .foregroundStyle(.primary)
-                Text("Not synced to Apple Health until approved.")
+                Text("Not synced to Apple Health · Expires after \(engine.guardSettings.holdExpiryHours) h.")
                     .font(.system(size: 12, design: .rounded))
                     .foregroundStyle(.secondary)
             }
@@ -166,7 +166,7 @@ struct HeldWeighInsSheet: View {
                         .foregroundStyle(.secondary)
                 }
 
-                Text(String(format: "%+.1f kg", held.deltaKg))
+                Text(held.reasonBadgeText)
                     .font(.system(size: 11.5, weight: .semibold, design: .rounded))
                     .monospacedDigit()
                     .foregroundStyle(BulkheadPalette.marineBrass)
@@ -189,7 +189,7 @@ struct HeldWeighInsSheet: View {
             }
 
             HStack(spacing: 6) {
-                Text(String(format: "vs %.1f kg baseline (±%.1f kg)", held.baselineKg, held.thresholdKg))
+                Text(held.reasonDetailText)
                     .font(.system(size: 12, design: .rounded))
                     .monospacedDigit()
                     .foregroundStyle(.secondary)

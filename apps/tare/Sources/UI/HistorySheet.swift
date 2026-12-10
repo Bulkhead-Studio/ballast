@@ -67,7 +67,7 @@ struct HistorySheet: View {
                                             .font(.system(size: 12, weight: .medium, design: .rounded))
                                             .foregroundStyle(.secondary)
 
-                                        Text(String(format: "%+.1f kg", held.deltaKg))
+                                        Text(held.reasonBadgeText)
                                             .font(.system(size: 11, weight: .semibold, design: .rounded))
                                             .monospacedDigit()
                                             .foregroundStyle(BulkheadPalette.marineBrass)

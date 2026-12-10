@@ -14,9 +14,22 @@ enum TareNotification {
     static let dismissActionID = "tare.heldWeighIn.dismiss"
     static let heldWeighInIDKey = "heldWeighInID"
 
+    static let syncedWeighInCategoryID = "tare.syncedWeighIn"
+    static let undoSyncActionID = "tare.syncedWeighIn.undo"
+    static let syncedWeighInIDKey = "syncedWeighInID"
+
     static func heldIdentifier(for id: UUID) -> String {
         "\(BulkheadVessel.tare.rawValue)-held-\(id.uuidString)"
     }
+
+    static func syncedIdentifier(for id: UUID) -> String {
+        "\(BulkheadVessel.tare.rawValue)-\(id.uuidString)"
+    }
+}
+
+struct SavedWeighInResult: Sendable {
+    let saved: Bool
+    let sampleUUIDs: [UUID]
 }
 
 struct HealthWeighIn: Identifiable, Equatable, Sendable {
@@ -95,10 +108,13 @@ final class HealthRepository: @unchecked Sendable {
         static let pending = "tare.pendingWrites.v2"
         static let lastImpedance = "tare.lastImpedanceOhm.v2"
         static let lastImpedanceWeight = "tare.lastImpedanceWeightKg.v2"
+        static let lastRSSI = "tare.lastRSSIDbm.v1"
         static let cachedExternalFat = "tare.cachedExternalFat.v2"
         static let guardSettings = "tare.guardSettings.v1"
         static let heldWeighIns = "tare.heldWeighIns.v1"
         static let baselineHistory = "tare.baselineHistory.v1"
+        static let autoSyncedReceipts = "tare.autoSyncedReceipts.v1"
+        static let pendingHealthDeletes = "tare.pendingHealthDeletes.v1"
         static let weightGoal = "tare.weightGoal.v1"
     }
 
@@ -170,11 +186,30 @@ final class HealthRepository: @unchecked Sendable {
         UserDefaults.standard.set(weightKg, forKey: Keys.lastImpedanceWeight)
     }
 
+    func clearLastImpedance() {
+        UserDefaults.standard.removeObject(forKey: Keys.lastImpedance)
+        UserDefaults.standard.removeObject(forKey: Keys.lastImpedanceWeight)
+    }
+
     func loadLastImpedance() -> (weightKg: Double, impedanceOhm: Int)? {
         let z = UserDefaults.standard.integer(forKey: Keys.lastImpedance)
         let w = UserDefaults.standard.double(forKey: Keys.lastImpedanceWeight)
         guard z >= 200, w > 15 else { return nil }
         return (w, z)
+    }
+
+    func saveLastRSSI(_ rssiDbm: Int?) {
+        if let rssiDbm, WeighInGuard.isValidRSSI(rssiDbm) {
+            UserDefaults.standard.set(rssiDbm, forKey: Keys.lastRSSI)
+        } else {
+            UserDefaults.standard.removeObject(forKey: Keys.lastRSSI)
+        }
+    }
+
+    func loadLastRSSI() -> Int? {
+        guard UserDefaults.standard.object(forKey: Keys.lastRSSI) != nil else { return nil }
+        let val = UserDefaults.standard.integer(forKey: Keys.lastRSSI)
+        return WeighInGuard.isValidRSSI(val) ? val : nil
     }
 
     func saveCachedExternalFat(_ ref: ExternalFatReference?) {
@@ -237,6 +272,40 @@ final class HealthRepository: @unchecked Sendable {
         }
     }
 
+    func loadAutoSyncedReceipts() -> [AutoSyncedReceipt] {
+        guard let data = UserDefaults.standard.data(forKey: Keys.autoSyncedReceipts),
+              let receipts = try? JSONDecoder().decode([AutoSyncedReceipt].self, from: data) else {
+            return []
+        }
+        return Array(receipts.prefix(WeighInGuard.maxAutoSyncedReceiptsCount))
+    }
+
+    func saveAutoSyncedReceipts(_ receipts: [AutoSyncedReceipt]) {
+        let bounded = Array(receipts.prefix(WeighInGuard.maxAutoSyncedReceiptsCount))
+        if let data = try? JSONEncoder().encode(bounded) {
+            UserDefaults.standard.set(data, forKey: Keys.autoSyncedReceipts)
+        }
+    }
+
+    func loadPendingHealthDeleteUUIDs() -> [UUID] {
+        guard let strings = UserDefaults.standard.stringArray(forKey: Keys.pendingHealthDeletes) else {
+            return []
+        }
+        return strings.compactMap(UUID.init(uuidString:))
+    }
+
+    func savePendingHealthDeleteUUIDs(_ uuids: [UUID]) {
+        let unique = Array(Set(uuids)).prefix(200)
+        UserDefaults.standard.set(unique.map(\.uuidString), forKey: Keys.pendingHealthDeletes)
+    }
+
+    func enqueuePendingHealthDeletes(_ uuids: [UUID]) {
+        guard !uuids.isEmpty else { return }
+        var combined = Set(loadPendingHealthDeleteUUIDs())
+        combined.formUnion(uuids)
+        savePendingHealthDeleteUUIDs(Array(combined))
+    }
+
     func loadWeightGoal() -> WeightGoal {
         guard let data = UserDefaults.standard.data(forKey: Keys.weightGoal),
               let goal = try? JSONDecoder().decode(WeightGoal.self, from: data) else {
@@ -284,8 +353,8 @@ final class HealthRepository: @unchecked Sendable {
 
     // MARK: - Locked-Screen Write Path (Zero HKQuery)
 
-    func saveLockedSafe(_ pending: PendingWeighIn, userEntered: Bool = false) async -> Bool {
-        guard isAvailable else { return false }
+    func saveLockedSafe(_ pending: PendingWeighIn, userEntered: Bool = false) async -> SavedWeighInResult {
+        guard isAvailable else { return SavedWeighInResult(saved: false, sampleUUIDs: []) }
 
         if pending.capturedInBackground {
             rememberBackgroundExternalUUID(pending.externalUUID)
@@ -336,12 +405,14 @@ final class HealthRepository: @unchecked Sendable {
             ))
         }
 
-        guard !samples.isEmpty else { return false }
+        guard !samples.isEmpty else { return SavedWeighInResult(saved: false, sampleUUIDs: []) }
+        let sampleUUIDs = samples.map(\.uuid)
         do {
             try await store.save(samples)
-            return true
+            return SavedWeighInResult(saved: true, sampleUUIDs: sampleUUIDs)
         } catch {
-            return false
+            removePending(externalUUID: pending.externalUUID)
+            return SavedWeighInResult(saved: false, sampleUUIDs: [])
         }
     }
 
@@ -534,9 +605,11 @@ final class HealthRepository: @unchecked Sendable {
         let ownBundleID = Bundle.main.bundleIdentifier ?? "studio.bulkhead.dev.tare"
         let bgSet = loadBackgroundExternalUUIDs()
         let pending = loadPending()
+        let pendingDeletes = Set(loadPendingHealthDeleteUUIDs())
         let heightCm = profile.heightCm
 
         let computed = await Task.detached(priority: .userInitiated) { () -> (rows: [HealthWeighIn], audit: HealthArchiveAudit, stillPending: [PendingWeighIn], latestExtFat: ExternalFatReference?) in
+            let activeWeights = pendingDeletes.isEmpty ? weights : weights.filter { !pendingDeletes.contains($0.uuid) }
             let fatIdx = Self.buildIndex(fats)
             let bmiIdx = Self.buildIndex(bmis)
             let leanIdx = Self.buildIndex(leans)
@@ -550,8 +623,8 @@ final class HealthRepository: @unchecked Sendable {
 
             var weightsByExt: [String: RawQuantitySample] = [:]
             var weightsByDay: [Date: [RawQuantitySample]] = [:]
-            weightsByDay.reserveCapacity(weights.count)
-            for w in weights {
+            weightsByDay.reserveCapacity(activeWeights.count)
+            for w in activeWeights {
                 if let ext = w.externalUUID, weightsByExt[ext] == nil {
                     weightsByExt[ext] = w
                 }
@@ -575,13 +648,13 @@ final class HealthRepository: @unchecked Sendable {
             }
 
             var rows: [HealthWeighIn] = []
-            rows.reserveCapacity(weights.count + pending.count)
+            rows.reserveCapacity(activeWeights.count + pending.count)
             var seenExtIDs: Set<String> = []
             var sourceAccum: [String: (weights: Int, fats: Int, waists: Int, earliest: Date, latest: Date)] = [:]
             var externalFatPairsBySource: [String: [(weightKg: Double, fatPercent: Double)]] = [:]
             var latestExtFat: ExternalFatReference?
 
-            for w in weights {
+            for w in activeWeights {
                 let isOwn = w.sourceBundleID == ownBundleID
                 let extID = w.externalUUID
                 if let extID { seenExtIDs.insert(extID) }
@@ -725,6 +798,42 @@ final class HealthRepository: @unchecked Sendable {
         return deletedAny
     }
 
+    /// Deletes Tare-owned samples by exact sample UUIDs. Returns `false` if HealthKit is locked (Code=6) or any type fails.
+    func deleteSamples(uuids: [UUID]) async -> Bool {
+        guard isAvailable else { return false }
+        let uuidSet = Set(uuids)
+        guard !uuidSet.isEmpty else { return true }
+
+        let predicate = HKQuery.predicateForObjects(with: uuidSet)
+        var allSucceeded = true
+        for type in quantityWriteTypes {
+            let ok: Bool = await withCheckedContinuation { cont in
+                store.deleteObjects(of: type, predicate: predicate) { success, _, error in
+                    cont.resume(returning: success && error == nil)
+                }
+            }
+            if !ok { allSucceeded = false }
+        }
+        return allSucceeded
+    }
+
+    /// Retries any deferred "Not Me · Remove" HealthKit deletions queued while the iPhone was locked.
+    @discardableResult
+    func drainPendingHealthDeletes() async -> Bool {
+        let queued = loadPendingHealthDeleteUUIDs()
+        guard !queued.isEmpty else { return false }
+        let ok = await deleteSamples(uuids: queued)
+        if ok {
+            savePendingHealthDeleteUUIDs([])
+            return true
+        }
+        return false
+    }
+
+    func removePendingWrite(externalUUID: String) {
+        removePending(externalUUID: externalUUID)
+    }
+
     // MARK: - Notifications
 
     func registerNotificationCategories() {
@@ -735,16 +844,29 @@ final class HealthRepository: @unchecked Sendable {
         )
         let dismiss = UNNotificationAction(
             identifier: TareNotification.dismissActionID,
-            title: "Dismiss",
+            title: "Not Me",
             options: [.destructive]
         )
-        let category = UNNotificationCategory(
+        let heldCategory = UNNotificationCategory(
             identifier: TareNotification.heldWeighInCategoryID,
             actions: [approve, dismiss],
             intentIdentifiers: [],
             options: []
         )
-        UNUserNotificationCenter.current().setNotificationCategories([category])
+
+        let undoSync = UNNotificationAction(
+            identifier: TareNotification.undoSyncActionID,
+            title: "Not Me · Remove",
+            options: [.destructive, .authenticationRequired]
+        )
+        let syncedCategory = UNNotificationCategory(
+            identifier: TareNotification.syncedWeighInCategoryID,
+            actions: [undoSync],
+            intentIdentifiers: [],
+            options: []
+        )
+
+        UNUserNotificationCenter.current().setNotificationCategories([heldCategory, syncedCategory])
     }
 
     func requestNotifications() async {
@@ -761,9 +883,13 @@ final class HealthRepository: @unchecked Sendable {
         if !healthOK { parts.append("Health sync failed") }
         content.body = parts.isEmpty ? "Synced to Apple Health" : parts.joined(separator: " · ")
         content.sound = .default
+        if healthOK {
+            content.categoryIdentifier = TareNotification.syncedWeighInCategoryID
+            content.userInfo = [TareNotification.syncedWeighInIDKey: pending.id.uuidString]
+        }
 
         let req = UNNotificationRequest(
-            identifier: "\(BulkheadVessel.tare.rawValue)-\(pending.id.uuidString)",
+            identifier: TareNotification.syncedIdentifier(for: pending.id),
             content: content,
             trigger: nil
         )
@@ -772,12 +898,9 @@ final class HealthRepository: @unchecked Sendable {
 
     func notifyHeld(_ held: HeldWeighIn) async {
         let content = UNMutableNotificationContent()
-        content.title = String(format: "Held · %.2f kg", held.weightKg)
-        content.body = String(
-            format: "%+.1f kg vs %.1f kg baseline · Not synced to Apple Health",
-            held.deltaKg,
-            held.baselineKg
-        )
+        let prefix = held.reason == .backgroundConfirmRequired ? "Confirm" : "Held"
+        content.title = String(format: "%@ · %.2f kg", prefix, held.weightKg)
+        content.body = "\(held.reasonDetailText) · Not synced to Apple Health"
         content.sound = .default
         content.categoryIdentifier = TareNotification.heldWeighInCategoryID
         content.userInfo = [TareNotification.heldWeighInIDKey: held.id.uuidString]
@@ -793,6 +916,14 @@ final class HealthRepository: @unchecked Sendable {
     func clearHeldNotifications(ids: [UUID]) {
         guard !ids.isEmpty else { return }
         let identifiers = ids.map { TareNotification.heldIdentifier(for: $0) }
+        let center = UNUserNotificationCenter.current()
+        center.removeDeliveredNotifications(withIdentifiers: identifiers)
+        center.removePendingNotificationRequests(withIdentifiers: identifiers)
+    }
+
+    func clearSyncedNotifications(ids: [UUID]) {
+        guard !ids.isEmpty else { return }
+        let identifiers = ids.map { TareNotification.syncedIdentifier(for: $0) }
         let center = UNUserNotificationCenter.current()
         center.removeDeliveredNotifications(withIdentifiers: identifiers)
         center.removePendingNotificationRequests(withIdentifiers: identifiers)

@@ -70,6 +70,43 @@ struct SettingsSheet: View {
         return "Anchors scale consistency to Waist measures"
     }
 
+    private func guardFooterSummary(settings: WeighInGuardSettings, band: WeighInGuardBand?) -> String {
+        guard settings.isEnabled else {
+            return "Disabled. All stable scale readings sync directly to Apple Health."
+        }
+        guard let band else {
+            return "Activates automatically after your first weigh-in sets a baseline. Held readings expire after \(settings.holdExpiryHours) h."
+        }
+
+        var parts: [String] = []
+        if settings.confirmAllInBackground {
+            parts.append("Background weigh-ins ask on Watch & Lock Screen before syncing")
+        } else {
+            parts.append(String(
+                format: "Auto-syncs %.1f–%.1f kg (±%.1f kg)",
+                band.minAcceptedKg,
+                band.maxAcceptedKg,
+                band.thresholdKg
+            ))
+        }
+
+        if settings.impedanceGuardEnabled, let z = band.medianImpedanceOhm, let zTol = band.impedanceThresholdOhm {
+            parts.append("\(z) ± \(zTol) Ω")
+        }
+        if settings.proximityGuardEnabled, let rssi = band.medianNearRSSIDbm, let far = band.farRSSIThresholdDbm {
+            parts.append("Near \(rssi) dBm (holds < \(far) dBm)")
+        }
+        if settings.ignoreExtremeOutliers {
+            if band.allowsSilentIgnore {
+                parts.append(String(format: "Silently drops > ±%.1f kg in background", band.hardIgnoreThresholdKg))
+            } else {
+                parts.append("Silent drop paused after >30 d gap")
+            }
+        }
+        parts.append("Held suggestions expire after \(settings.holdExpiryHours) h.")
+        return parts.joined(separator: " · ")
+    }
+
     var body: some View {
         @Bindable var eng = engine
 
@@ -155,23 +192,55 @@ struct SettingsSheet: View {
                             )
                             .padding(.vertical, 4)
                         }
+
+                        Toggle(isOn: Binding(
+                            get: { eng.guardSettings.ignoreExtremeOutliers },
+                            set: {
+                                var s = eng.guardSettings
+                                s.ignoreExtremeOutliers = $0
+                                eng.updateGuardSettings(s)
+                            }
+                        )) {
+                            Label("Ignore >10% Outliers", systemImage: "eye.slash")
+                        }
+
+                        Toggle(isOn: Binding(
+                            get: { eng.guardSettings.impedanceGuardEnabled },
+                            set: {
+                                var s = eng.guardSettings
+                                s.impedanceGuardEnabled = $0
+                                eng.updateGuardSettings(s)
+                            }
+                        )) {
+                            Label("Impedance Guard (Ω)", systemImage: "waveform.path.ecg")
+                        }
+
+                        Toggle(isOn: Binding(
+                            get: { eng.guardSettings.proximityGuardEnabled },
+                            set: {
+                                var s = eng.guardSettings
+                                s.proximityGuardEnabled = $0
+                                eng.updateGuardSettings(s)
+                            }
+                        )) {
+                            Label("Adaptive BLE Proximity", systemImage: "dot.radiowaves.left.and.right")
+                        }
+
+                        Toggle(isOn: Binding(
+                            get: { eng.guardSettings.confirmAllInBackground },
+                            set: {
+                                var s = eng.guardSettings
+                                s.confirmAllInBackground = $0
+                                eng.updateGuardSettings(s)
+                            }
+                        )) {
+                            Label("Confirm All in Background", systemImage: "applewatch.radiowaves.left.and.right")
+                        }
                     }
                 } header: {
                     Label("Wrong-Person Guard", systemImage: "shield.lefthalf.filled")
                 } footer: {
-                    if !eng.guardSettings.isEnabled {
-                        Text("Disabled. All stable scale readings sync directly to Apple Health.")
-                    } else if let band = eng.currentGuardBand {
-                        Text(String(
-                            format: "Accepts %.1f–%.1f kg (±%.1f kg from your %.1f kg median). Readings outside this range—including lightweight objects down to 2 kg—are held locally until approved.",
-                            band.minAcceptedKg,
-                            band.maxAcceptedKg,
-                            band.thresholdKg,
-                            band.baselineKg
-                        ))
-                    } else {
-                        Text("Activates automatically after your first weigh-in sets a baseline. Held readings never sync to Apple Health until approved.")
-                    }
+                    Text(guardFooterSummary(settings: eng.guardSettings, band: eng.currentGuardBand))
                 }
 
                 // Body Fat & Smart Tape Calibration
@@ -241,6 +310,10 @@ struct SettingsSheet: View {
                     }
                     if let diag = eng.lastImpedanceDiagnostic {
                         LabeledContent("Last Impedance", value: "\(diag.impedanceOhm) Ω")
+                            .font(.system(.footnote, design: .monospaced))
+                    }
+                    if let rssi = eng.lastRSSIDbm {
+                        LabeledContent("Last Signal", value: "\(rssi) dBm")
                             .font(.system(.footnote, design: .monospaced))
                     }
                     if eng.isPaired {

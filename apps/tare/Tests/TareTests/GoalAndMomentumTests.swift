@@ -215,7 +215,7 @@ struct GoalAndMomentumTests {
         #expect(abs(blended - expectedBlended) <= 0.1)
     }
 
-    @Test func lightweight4KgReadingIsHeldBothWithBaselineAndOnColdStart() {
+    @Test func lightweight4KgReadingHoldsInForegroundAndSilentlyIgnoresInBackground() {
         let now = utcDate(2026, 12, 10)
         let history = [
             BaselineWeightPoint(date: utcDate(2026, 12, 9), weightKg: 77.8),
@@ -223,30 +223,48 @@ struct GoalAndMomentumTests {
             BaselineWeightPoint(date: utcDate(2026, 12, 7), weightKg: 77.9)
         ]
 
-        let withBaseline = WeighInGuard.evaluate(
+        // Foreground: holds visibly so testing with a 4 kg weight never vanishes silently.
+        let fgWithBaseline = WeighInGuard.evaluate(
             weightKg: 4.2,
             sampleDate: now,
+            capturedInBackground: false,
             baselineHistory: history,
             settings: .default
         )
-        if case let .hold(base, delta, _) = withBaseline {
+        if case let .hold(reason, base, delta, _, _, _) = fgWithBaseline {
+            #expect(reason == .lightweightObject)
             #expect(abs(base - 77.9) < 0.1)
             #expect(abs(delta - (4.2 - 77.9)) < 0.1)
         } else {
-            Issue.record("Expected 4.2 kg reading to be held against 77.9 kg baseline, got \(withBaseline)")
+            Issue.record("Expected 4.2 kg foreground reading to be held against 77.9 kg baseline, got \(fgWithBaseline)")
         }
 
-        // Cold start also holds sub-15 kg objects so a 4 kg test object never pollutes Apple Health.
-        let coldStart = WeighInGuard.evaluate(
+        // Background: Zone 3 silently ignores sub-15 kg objects (pets/bags) with zero notification clutter.
+        let bgWithBaseline = WeighInGuard.evaluate(
             weightKg: 4.2,
             sampleDate: now,
+            capturedInBackground: true,
+            baselineHistory: history,
+            settings: .default
+        )
+        if case let .ignore(reason, _, _, _) = bgWithBaseline {
+            #expect(reason == .lightweightObject)
+        } else {
+            Issue.record("Expected 4.2 kg background reading to be silently ignored, got \(bgWithBaseline)")
+        }
+
+        // Cold start in foreground also holds sub-15 kg objects so a 4 kg test object never pollutes Apple Health.
+        let coldStartFg = WeighInGuard.evaluate(
+            weightKg: 4.2,
+            sampleDate: now,
+            capturedInBackground: false,
             baselineHistory: [],
             settings: .default
         )
-        if case .hold = coldStart {
-            // Expected
+        if case let .hold(reason, _, _, _, _, _) = coldStartFg {
+            #expect(reason == .lightweightObject)
         } else {
-            Issue.record("Expected 4.2 kg reading to be held on cold start, got \(coldStart)")
+            Issue.record("Expected 4.2 kg foreground reading to be held on cold start, got \(coldStartFg)")
         }
     }
 }
