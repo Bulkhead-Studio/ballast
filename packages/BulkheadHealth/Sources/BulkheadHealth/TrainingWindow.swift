@@ -45,15 +45,16 @@ struct TrainingWindow {
     let scheduler: any WatchWorkoutScheduling
 
     func reconcile(_ original: TrainingCalendar, access: WatchSchedulerAuthState,
-                   rows: [ScheduledWatchPlanSummary], now: Date) async throws -> InboxSyncReport {
+                   rows: [ScheduledWatchPlanSummary], now: Date, runningEnabled: Bool) async throws -> InboxSyncReport {
         var calendar = original
         calendar.authorization = access.rawValue
         calendar.capacity = max(0, scheduler.capacity)
         calendar.externalCount = rows.filter { !original.manages($0) }.count
-        let desired = calendar.watchTargets(now: now)
+        // This projection only owns WorkoutKit. Disabling it retracts our occurrences, not the programme.
+        let desired = runningEnabled ? calendar.watchTargets(now: now) : [:]
         for i in calendar.entries.indices {
             let entry = calendar.entries[i]
-            guard entry.status == .planned, let plan = entry.slot.watchPlan else {
+            guard runningEnabled, entry.status == .planned, let plan = entry.slot.watchPlan else {
                 calendar.entries[i].delivery = .notApplicable
                 continue
             }

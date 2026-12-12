@@ -11,8 +11,17 @@ final class WatchState {
     private struct Snapshot: Codable {
         var journal = WatchJournal()
         var health = HealthState.off
+        var running: Bool?
+        var strength: Bool?
+        var runs: [WatchRunPlan]?
     }
     private var state = Snapshot()
+    let run = RunRecorder()
+    var running: Bool { state.running == true }
+    var strength: Bool { state.strength != false }
+    var runs: [WatchRunPlan] {
+        (state.runs ?? []).filter { $0.isCurrent() && !run.alreadyRecorded($0.id) }
+    }
     private let link = LiftLink()
     private let workout = WatchWorkout()
     private let url = URL.applicationSupportDirectory.appending(path: "Lift.json")
@@ -42,6 +51,7 @@ final class WatchState {
                 if let log = journal.log { try? await workout.recover(for: log.id); workout.discard() }
                 interrupted()
             }
+            if !recordingHealth { await run.recover() }
             ready = true
             link.activate { [weak self] data in self?.receive(data) }
         } catch { problem = "Couldn’t read the saved lift. Unlock your Watch and retry." }
@@ -64,6 +74,9 @@ final class WatchState {
         do {
             if let data, let reply = try? JSONDecoder().decode(PhoneReport.self, from: data) {
                 var next = state
+                next.running = reply.running
+                next.strength = reply.strength
+                next.runs = reply.running == true ? reply.runs : nil
                 if let id = reply.released, id == journal.offer?.execution, journal.complete {
                     try next.journal.release(id)
                     next.health = .off
@@ -84,8 +97,16 @@ final class WatchState {
         } catch { problem = "Saved here. Reconnect to iPhone to sync." }
     }
 
+    func startRun(plan: WatchRunPlan?, includeRoute: Bool) async {
+        guard ready, running, !busy, !run.active, !journal.started || journal.complete else { return }
+        if let plan, !runs.contains(plan) { problem = "This run changed. Choose it again."; return }
+        busy = true
+        defer { busy = false; link.refresh() }
+        await run.start(plan: plan, includeRoute: includeRoute)
+    }
+
     func start(health: Bool) async {
-        guard !busy, !journal.started else { return }
+        guard !busy, strength, !run.active, !journal.started else { return }
         busy = true
         defer { busy = false; link.refresh() }
         do {

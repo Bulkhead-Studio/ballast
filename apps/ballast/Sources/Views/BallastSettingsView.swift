@@ -1,8 +1,6 @@
-// BallastSettingsView — Synced scopes, bounded Apple AI mode, physiology calibration, sibling vessels,
-// Telegraph MCP / Webhooks, and Apple Health bridge diagnostics.
-// INVARIANT: Secrets stay write-only in KeychainStore; config mutations persist to iCloud config/ballast-config.json
-// through BallastCommandRouter so SwiftUI, AppIntents, and telegraph-mcp stay 100% in sync.
-// WHY: Gives users and their personal agents complete control over every Ballast scope and setting.
+// BallastSettingsView — Feature selection, assistant permissions, automation and Health access.
+// INVARIANT: Only explicit settings changes can enable a provider or an outbound data route.
+// WHY: Permissions belong with their corresponding feature, including single-feature setups.
 
 import SwiftUI
 import BulkheadUI
@@ -16,94 +14,77 @@ struct BallastSettingsView: View {
         NavigationStack {
             Form {
                 Section {
-                    Toggle("Journal", isOn: Binding(
-                        get: { state.config.scopes.journal },
-                        set: { v in Task { await state.updateConfig(BallastConfigPatch(journalScope: v)) } }
-                    ))
-                    Toggle("Healthspan", isOn: Binding(
-                        get: { state.config.scopes.healthspan },
-                        set: { v in Task { await state.updateConfig(BallastConfigPatch(healthspanScope: v)) } }
-                    ))
-                    Button("Show Welcome Guide", systemImage: "hand.wave") { state.sheet = .welcome }
-                } header: {
-                    Text("Features")
+                    NavigationLink {
+                        FeatureSelection(state: state, onboarding: false) { _ in dismiss() }
+                    } label: { Label("Features", systemImage: "slider.horizontal.3") }
+                    if state.features.recovery {
+                        Toggle("Journal", isOn: Binding(get: { state.config.scopes.journal },
+                            set: { v in Task { await state.updateConfig(.init(journalScope: v)) } }))
+                        Toggle("Healthspan", isOn: Binding(get: { state.config.scopes.healthspan },
+                            set: { v in Task { await state.updateConfig(.init(healthspanScope: v)) } }))
+                    }
                 }
-
-                Section {
-                    Picker("Mode", selection: Binding(
-                        get: { state.config.aiMode },
-                        set: { mode in Task { await state.updateConfig(BallastConfigPatch(aiMode: mode)) } }
-                    )) {
-                        ForEach(BallastAIMode.allCases, id: \.self) { mode in
-                            Text(mode.displayName).tag(mode)
+                IntelligenceSettings(state: state)
+                if state.features.training || state.config.aiEnabled {
+                    Section {
+                        NavigationLink {
+                            BridgeSettingsView(state: state)
+                        } label: {
+                            Label("Automations and diagnostics", systemImage: "bolt.horizontal.circle")
                         }
                     }
-
-                    LabeledContent("Availability") {
-                        Text(state.aiAvailability.detail)
-                            .font(.caption)
-                            .foregroundStyle(.secondary)
-                            .multilineTextAlignment(.trailing)
-                    }
-                } header: {
-                    Text("Apple Intelligence")
-                } footer: {
-                    Text("Optional for briefs, questions and habit logging. Ballast keeps no chat history.")
                 }
-
-                Section {
-                    Toggle("Body Measurements", isOn: Binding(
-                        get: { state.config.bodyOutlierDiscovery },
-                        set: { enabled in Task { await state.updateConfig(.init(bodyOutlierDiscovery: enabled)) } }
-                    ))
-                    Toggle("Overnight Vitals", isOn: Binding(
-                        get: { state.config.vitalsOutlierDiscovery },
-                        set: { enabled in Task { await state.updateConfig(.init(vitalsOutlierDiscovery: enabled)) } }
-                    ))
-                } header: {
-                    Text("Outlier Discovery")
-                } footer: {
-                    Text("Smooth unusual weigh-ins or keep short-lived changes out of your Recovery baseline. Today’s readings and alerts stay visible.")
-                }
-
-                Section("Calibration") {
-                    Stepper(
-                        value: Binding(
-                            get: { state.config.sleepGoalHours },
-                            set: { v in Task { await state.updateConfig(BallastConfigPatch(sleepGoalHours: v)) } }
-                        ),
-                        in: 5.0...10.5,
-                        step: 0.25
-                    ) {
-                        LabeledContent("Sleep Goal", value: String(format: "%.2f h", state.config.sleepGoalHours))
+                if state.features.recovery {
+                    Section {
+                        Toggle("Body Measurements", isOn: Binding(
+                            get: { state.config.bodyOutlierDiscovery },
+                            set: { enabled in Task { await state.updateConfig(.init(bodyOutlierDiscovery: enabled)) } }
+                        ))
+                        Toggle("Overnight Vitals", isOn: Binding(
+                            get: { state.config.vitalsOutlierDiscovery },
+                            set: { enabled in Task { await state.updateConfig(.init(vitalsOutlierDiscovery: enabled)) } }
+                        ))
+                    } header: {
+                        Text("Outlier Discovery")
+                    } footer: {
+                        Text("Smooth unusual weigh-ins or keep short-lived changes out of your Recovery baseline. Today’s readings and alerts stay visible.")
                     }
 
-                    Stepper(
-                        value: Binding(
-                            get: { state.config.maxHeartRateBPM ?? 190 },
-                            set: { v in Task { await state.updateConfig(BallastConfigPatch(maxHeartRateBPM: v)) } }
-                        ),
-                        in: 140...220,
-                        step: 1
-                    ) {
-                        LabeledContent("Max Heart Rate", value: "\(Int((state.config.maxHeartRateBPM ?? 190).rounded())) bpm")
+                    Section("Calibration") {
+                        Stepper(
+                            value: Binding(
+                                get: { state.config.sleepGoalHours },
+                                set: { v in Task { await state.updateConfig(BallastConfigPatch(sleepGoalHours: v)) } }
+                            ),
+                            in: 5.0...10.5,
+                            step: 0.25
+                        ) {
+                            LabeledContent("Sleep Goal", value: String(format: "%.2f h", state.config.sleepGoalHours))
+                        }
+
+                        Stepper(
+                            value: Binding(
+                                get: { state.config.maxHeartRateBPM ?? 190 },
+                                set: { v in Task { await state.updateConfig(BallastConfigPatch(maxHeartRateBPM: v)) } }
+                            ),
+                            in: 140...220,
+                            step: 1
+                        ) {
+                            LabeledContent("Max Heart Rate", value: "\(Int((state.config.maxHeartRateBPM ?? 190).rounded())) bpm")
+                        }
                     }
                 }
-
-                Section("Connected Apps") {
-                    Button("Reconnect Apple Health", systemImage: "heart.fill") {
-                        Task { await state.syncNow(requestAccess: true) }
-                    }
-                    .disabled(state.isSyncing)
-                    Button("Share Medications", systemImage: "pills.fill") {
-                        Task { await state.authorizeMedicationsContext() }
-                    }
-                    sibling("Tare", icon: "scalemass.fill", installed: state.isTareInstalled)
-                    sibling("Gram", icon: "fork.knife", installed: state.isGramInstalled)
-                    NavigationLink {
-                        BridgeSettingsView(state: state)
-                    } label: {
-                        Label("Agent Bridge & Diagnostics", systemImage: "gearshape.2")
+                if state.features.usesHealthSummary {
+                    Section("Apple Health") {
+                        Button("Reconnect Apple Health", systemImage: "heart.fill") {
+                            Task { await state.syncNow(requestAccess: true) }
+                        }
+                        .disabled(state.isSyncing)
+                        if state.features.recovery {
+                            Button("Share Medications", systemImage: "pills.fill") {
+                                Task { await state.authorizeMedicationsContext() }
+                            }
+                        }
                     }
                 }
             }
@@ -117,15 +98,55 @@ struct BallastSettingsView: View {
         }
     }
 
-    private func sibling(_ name: String, icon: String, installed: Bool) -> some View {
-        LabeledContent {
-            if installed {
-                Button("Open") { state.openSiblingVessel(name.lowercased()) }
-            } else {
-                Text("Via Apple Health")
+}
+
+private struct IntelligenceSettings: View {
+    let state: BallastAppState
+    var body: some View {
+        Section {
+            Toggle("AI", isOn: Binding(get: { state.config.aiEnabled }, set: { on in
+                Task { await state.updateConfig(.init(ballastMCPScope: false, aiMode: on ? .chatGPT : .off)) }
+            })).accessibilityIdentifier("ai.master")
+            if state.config.aiEnabled {
+                Picker("In-app assistant", selection: Binding(
+                    get: { state.config.aiMode }, set: { mode in Task { await state.updateConfig(.init(aiMode: mode)) } }
+                )) {
+                    ForEach(BallastAIMode.allCases, id: \.self) { mode in Text(mode.displayName).tag(mode) }
+                }
+                if state.inAppAgentEnabled && (state.config.aiMode != .chatGPT || state.chatGPT.isConfigured) {
+                    NavigationLink("Assistant permissions") {
+                        AgentEditor(state: state, grant: state.training.agentGrants?[AgentGrant.builtInID], builtIn: true)
+                    }
+                    Button("Ask Ballast", systemImage: "bubble.left") { state.sheet = .brief }
+                }
+                Toggle("External agents", isOn: Binding(
+                    get: { state.externalAgentsEnabled },
+                    set: { v in Task { await state.updateConfig(.init(ballastMCPScope: v)) } }
+                )).accessibilityIdentifier("ai.external")
+                if state.externalAgentsEnabled {
+                    NavigationLink("Agents") { AgentAccessView(state: state) }
+                    if state.features.training { NavigationLink("Change Status Access") { ChangeStatusAccessView(state: state) } }
+                }
+                if state.features.strength {
+                    Toggle("Share Strength Log & Gyms", isOn: Binding(
+                        get: { state.config.scopes.strength },
+                        set: { v in Task { await state.updateConfig(.init(strengthScope: v)) } }
+                    ))
+                }
             }
-        } label: {
-            Label(name, systemImage: icon)
+        } footer: {
+            if state.config.aiEnabled {
+                Text("Turn off AI to stop the assistant and external agents. Turning access back on restores unexpired permissions for the same provider. Mac changes take effect after sync.")
+            } else {
+                Text("All coaching and agent tools are off. Manual logging and calculations still work.")
+            }
+        }
+        if state.config.aiMode == .chatGPT {
+            ChatGPTSettingsSection(client: state.chatGPT)
+        } else if state.chatGPT.isSignedIn {
+            Section { Button("Disconnect ChatGPT", role: .destructive) {
+                do { try state.chatGPT.signOut() } catch { state.statusMessage = error.localizedDescription }
+            } }
         }
     }
 }
@@ -136,54 +157,38 @@ private struct BridgeSettingsView: View {
 
     var body: some View {
         Form {
-            Section {
-                Toggle("Telegraph MCP Bridge", isOn: Binding(
-                    get: { state.config.scopes.telegraphMCP },
-                    set: { v in Task { await state.updateConfig(BallastConfigPatch(telegraphMCPScope: v)) } }
-                ))
-                Toggle("Share Strength Log & Gyms", isOn: Binding(
-                    get: { state.config.scopes.strength },
-                    set: { v in Task { await state.updateConfig(BallastConfigPatch(strengthScope: v)) } }
-                ))
-                .disabled(!state.config.scopes.telegraphMCP)
-                NavigationLink {
-                    AgentAccessView(state: state)
-                } label: {
-                    Label("Agents", systemImage: "person.2.fill")
-                }
-                NavigationLink {
-                    ChangeStatusAccessView(state: state)
-                } label: {
-                    Label("Change Status Access", systemImage: "person.badge.clock")
-                }
-                Toggle("Private Delta Webhooks", isOn: Binding(
-                    get: { state.config.scopes.privateWebhooks },
-                    set: { v in Task { await state.updateConfig(BallastConfigPatch(privateWebhooksScope: v)) } }
-                ))
-                Toggle("MCP Nutrition Logging", isOn: Binding(
-                    get: { state.config.scopes.rawMacroMCPWrite },
-                    set: { v in Task { await state.updateConfig(BallastConfigPatch(rawMacroMCPWriteScope: v)) } }
-                ))
-                if state.config.scopes.rawMacroMCPWrite && state.isGramInstalled {
-                    Toggle("Allow Alongside Gram (Caution)", isOn: Binding(
-                        get: { state.config.allowRawMacroWriteAlongsideGram },
-                        set: { v in Task { await state.updateConfig(BallastConfigPatch(allowRawMacroWriteAlongsideGram: v)) } }
+            if state.features.training {
+                Section {
+                    Toggle("Send a webhook", isOn: Binding(
+                        get: { state.config.scopes.privateWebhooks },
+                        set: { v in Task { await state.updateConfig(.init(privateWebhooksScope: v)) } }
                     ))
-                }
-            } header: {
-                Text("Agent Bridge")
-            } footer: {
-                Text("Siri, Shortcuts and Telegraph use the same settings. Logging with both Gram and Ballast can duplicate nutrition entries.")
-            }
-
-            if state.config.scopes.privateWebhooks {
-                Section("Private Webhook") {
-                    Toggle("Enable Delta Webhooks", isOn: $state.webhookEnabled)
-                        .onChange(of: state.webhookEnabled) { _, _ in
-                            Task { await state.saveWebhookSettings() }
+                    if state.inAppAgentEnabled {
+                        Toggle("Review my programme", isOn: Binding(get: { state.reviewSince != nil },
+                            set: { enabled in Task { await state.setReviewEnabled(enabled) } }))
+                            .disabled(!state.canReview)
+                        if let review = state.lastReview { Text(review.answer).font(.subheadline) }
+                    }
+                } header: { Text("After a workout") } footer: {
+                    Text("Choose a private receiver to trigger a workflow after each completed lift or run.")
+                    if state.inAppAgentEnabled {
+                        if state.config.aiMode == .chatGPT && !state.chatGPT.isSignedIn {
+                            Text("Connect ChatGPT or choose an available provider to review workouts.")
+                        } else {
+                            Text(state.canReview ? "When Ballast is active, the assistant can review the session. It cannot edit the programme." : "Allow the assistant to read training to enable reviews.")
                         }
-
-                    TextField("https://hooks.example/api/hooks/ballast", text: $state.webhookURLText)
+                    }
+                }
+            }
+            if state.config.scopes.privateWebhooks && state.features.training {
+                Section("Private webhook") {
+                    Picker("Event", selection: $state.finishesOnly) {
+                        Text("Workout finished").tag(true)
+                        Text("Full Health deltas").tag(false)
+                    }
+                    Text(state.finishesOnly ? "Sends only the workout identifiers, type and time." : "Shares workout records and daily Health summaries with this endpoint.")
+                        .font(.footnote).foregroundStyle(.secondary)
+                    SecureField("Private HTTPS webhook URL", text: $state.webhookURLText)
                         .textInputAutocapitalization(.never)
                         .autocorrectionDisabled()
                         .keyboardType(.URL)
@@ -194,6 +199,13 @@ private struct BridgeSettingsView: View {
                         }
                     }
 
+                    Toggle("Delivery enabled", isOn: $state.webhookEnabled)
+                        .onChange(of: state.webhookEnabled) { _, enabled in
+                            if !enabled { Task { await state.saveWebhookSettings() } }
+                        }
+                    if let sent = state.lastFinish {
+                        LabeledContent("Last delivery", value: sent.formatted(date: .abbreviated, time: .shortened))
+                    }
                     Button("Save Endpoint") {
                         Task { await state.saveWebhookSettings() }
                     }
@@ -262,11 +274,15 @@ private struct BridgeSettingsView: View {
                     Text(state.isICloudContainer ? "Private iCloud" : "Local Fallback")
                         .foregroundStyle(state.isICloudContainer ? BulkheadPalette.gaugeEmerald : .secondary)
                 }
-                LabeledContent("CloudKit Push", value: state.cloudKitResult.state.rawValue)
-                LabeledContent("Watch Access", value: state.watchAuthState.rawValue)
-                LabeledContent("On Apple Watch", value: "\(state.scheduledWatchPlans.count)")
+                if state.externalAgentsEnabled {
+                    LabeledContent("CloudKit Push", value: state.cloudKitResult.state.rawValue)
+                }
+                if state.features.running {
+                    LabeledContent("Watch Access", value: state.watchAuthState.rawValue)
+                    LabeledContent("On Apple Watch", value: "\(state.scheduledWatchPlans.count)")
+                }
 
-                if let lastSync = state.syncStatus.lastSuccessAt {
+                if state.features.usesHealthSummary, let lastSync = state.syncStatus.lastSuccessAt {
                     LabeledContent("Last sync", value: lastSync.formatted(date: .abbreviated, time: .shortened))
                 }
                 if let status = state.statusMessage {
@@ -274,7 +290,7 @@ private struct BridgeSettingsView: View {
                 }
             }
         }
-        .navigationTitle("Agent Bridge & Diagnostics")
+        .navigationTitle("Automations")
         .navigationBarTitleDisplayMode(.inline)
     }
 }
@@ -295,7 +311,7 @@ private struct ChangeStatusAccessView: View {
                     .autocorrectionDisabled()
                 Button("Allow for 24 Hours") { confirming = true }
                     .disabled(!TrainingCalendar.validAgentID(agent) || active[agent] != nil ||
-                              state.training.agentGrants?[agent] != nil || !state.ownsCalendar || !state.config.scopes.telegraphMCP)
+                              state.training.agentGrants?[agent] != nil || !state.ownsCalendar || !state.config.scopes.ballastMCP)
                     .confirmationDialog("Allow \(agent) to check its own changes?", isPresented: $confirming,
                                         titleVisibility: .visible) {
                         Button("Allow Status Checks") { change(agent, allowed: true) }
@@ -303,12 +319,12 @@ private struct ChangeStatusAccessView: View {
                         Text("For 24 hours, this agent can check whether its existing changes are queued, accepted, revised or rejected. This gives it no editing rights.")
                     }
             } header: {
-                Text("Private Telegraph")
+                Text("Private Ballast MCP")
             } footer: {
                 if !state.ownsCalendar {
                     Text("Manage access on the iPhone that owns your training calendar.")
-                } else if !state.config.scopes.telegraphMCP {
-                    Text("Telegraph is off. Turning it back on restores unexpired access.")
+                } else if !state.config.scopes.ballastMCP {
+                    Text("Ballast MCP is off. Turning it back on restores unexpired access.")
                 } else if !state.isICloudContainer {
                     Text("Saved only on this device. Connect private iCloud to sync with your Mac.")
                 } else if state.training.agentGrants?[agent] != nil {

@@ -20,7 +20,7 @@ public actor WorkoutInboxProcessor {
         case undo(Int)
         case grant(TrainingGrant?)
         case statusAccess(String, Bool)
-        case agentGrant(String, TelegraphGrant?)
+        case agentGrant(String, AgentGrant?)
         case claim
     }
 
@@ -68,9 +68,9 @@ public actor WorkoutInboxProcessor {
 
     /// The managing iPhone issues a fresh ID on every save, even after revoking and reusing a draft.
     @discardableResult
-    public func setAgentGrant(agentID: String, grant: TelegraphGrant?, now: Date = Date()) async throws -> TelegraphGrant? {
+    public func setAgentGrant(agentID: String, grant: AgentGrant?, now: Date = Date()) async throws -> AgentGrant? {
         let issued = grant.map {
-            TelegraphGrant(agentID: $0.agentID, capabilities: $0.capabilities, expiresAt: $0.expiresAt)
+            AgentGrant(agentID: $0.agentID, capabilities: $0.capabilities, expiresAt: $0.expiresAt)
         }
         _ = try await perform(.agentGrant(agentID, issued), now: now)
         return issued
@@ -97,16 +97,16 @@ public actor WorkoutInboxProcessor {
 
     private func grantOwner(_ agentID: String, enabling: Bool) throws -> UUID {
         guard let deviceID, TrainingCalendar.validAgentID(agentID) else {
-            throw TrainingError.invalid("agentID", "Choose a valid Telegraph agent on the managing iPhone.")
+            throw TrainingError.invalid("agentID", "Choose a valid Ballast MCP agent on the managing iPhone.")
         }
         if enabling {
             if let config = try router.store.loadConfig() {
-                guard config.scopes.telegraphMCP else {
-                    throw TrainingError.invalid("access", "Enable Telegraph in Ballast Settings.")
+                guard config.permitsAgent(agentID) else {
+                    throw TrainingError.invalid("access", "Enable Ballast MCP in Ballast Settings.")
                 }
             } else {
                 // Persist the phone's initial switch value. A Mac without a synced config must deny access.
-                try router.store.saveConfig(BallastConfig())
+                try router.store.saveConfig(BallastConfig(scopes: .init(ballastMCP: true)))
             }
         }
         return deviceID
@@ -127,8 +127,13 @@ public actor WorkoutInboxProcessor {
         // A set confirmation has no Watch scheduling or inbox side effects.
         switch command {
         case .watch, .lift:
+            // A previous reservation is still owned by that wrist after a switch change.
+            // receive checks the original execution, device and contiguous event positions.
             if case .watch(let batch) = command { try calendar.receive(batch) }
-            if case .lift(let operation) = command { try calendar.performLift(operation, now: now) }
+            if case .lift(let operation) = command {
+                guard try router.getConfig().features?.strength != false else { throw TrainingError.sportDisabled }
+                try calendar.performLift(operation, now: now)
+            }
             try Task.checkCancellation()
             if calendar != initial {
                 calendar.ownerID = deviceID
@@ -151,6 +156,9 @@ public actor WorkoutInboxProcessor {
             calendar.ownerID = try grantOwner(agentID, enabling: grant != nil)
             var grants = calendar.agentGrants ?? [:]
             grants[agentID] = grant
+            if agentID == AgentGrant.builtInID, grant != nil {
+                grants[agentID]?.provider = try router.getConfig().aiMode
+            }
             calendar.agentGrants = grants.isEmpty ? nil : grants
             // A superseded status check or programme permission must never outlive a revocation.
             calendar.statusAccessGrantedAt?[agentID] = nil
@@ -181,20 +189,25 @@ public actor WorkoutInboxProcessor {
         if calendar.entries.count != initial.entries.count { calendar.revision += 1 }
         let access = await scheduler.authorizationState()
         let rows = access == .authorized ? await scheduler.scheduledPlans() : []
-        let workouts = calendar.entries.isEmpty ? [] : try router.store.loadWorkouts(since: nil, activityType: nil, limit: nil)
-        calendar.recordCompletions(rows: rows, workouts: workouts)
+        let agentConfig = try router.store.loadConfig()
+        let features = agentConfig?.features ?? BallastFeatures()
+        let workouts = calendar.entries.contains { features.allows($0.slot) }
+            ? try router.store.loadWorkouts(since: nil, activityType: nil, limit: nil) : []
+        calendar.recordCompletions(rows: rows, workouts: workouts, features: features)
         if calendar != initial {
             calendar.ownerID = deviceID
             try router.persist(calendar)
         }
         for plan in old { try router.store.deletePlannedWorkout(id: plan.id) }
 
-        let requests = try router.trainingRequests()
+        let requests = try router.trainingMailbox(in: calendar).requests
         var decision: (id: UUID, approve: Bool, proposal: TrainingProposal?)?
         switch command {
         case .save(let batch, let library, let pinNew):
+            try calendar.checkSports(batch, for: features)
             let previous = calendar.strengthLibrary
             if let library {
+                guard features.strength else { throw TrainingError.sportDisabled }
                 try library.validate(previous: previous)
                 calendar.library = library
             }
@@ -212,12 +225,13 @@ public actor WorkoutInboxProcessor {
             }
             decision = (id, approve, proposal)
         case .undo(let revision):
+            if calendar.canUndo && !calendar.canUndo(for: features) { throw TrainingError.sportDisabled }
             try calendar.revert(baseRevision: revision)
         case .grant(let grant):
             if let grant {
                 guard calendar.agentGrants?[grant.agentID] == nil,
                       !grant.agentID.isEmpty, grant.agentID.count <= 80, TrainingDay.date(grant.throughDay) != nil,
-                      calendar.programs.contains(where: { $0.id == grant.programID }),
+                      calendar.visiblePrograms(for: features).contains(where: { $0.id == grant.programID }),
                       !grant.actions.isEmpty, grant.actions.allSatisfy(TrainingCalendar.delegableActions.contains) else {
                     throw TrainingError.invalid("grant", "Choose an agent, programme, end date and actions.")
                 }
@@ -228,7 +242,7 @@ public actor WorkoutInboxProcessor {
 
         var resolved: [UUID] = []
         var reviewFailure: TrainingError?
-        let enabled = try router.store.loadConfig()?.scopes.telegraphMCP
+        let config = agentConfig ?? BallastConfig()
         for request in requests {
             let selected = request.id == decision?.id
             // A manual decision commits only the batch on screen. Normal sync handles the rest.
@@ -237,11 +251,11 @@ public actor WorkoutInboxProcessor {
             var appliedDigest: String?
             var failure: String?
             do {
-                guard !denied, enabled ?? (request.grantID == nil) else {
-                    throw TrainingError.invalid("request", denied ? "Declined in Train." : "Telegraph is disabled.")
+                guard !denied, agentConfig?.permitsAgent(request.agentID) ?? (request.grantID == nil) else {
+                    throw TrainingError.invalid("request", denied ? "Declined in Train." : "Ballast MCP is disabled.")
                 }
-                try router.checkStrengthAccess(request.batch, in: calendar, agentID: request.agentID,
-                                               grantID: request.grantID, now: now)
+                try calendar.checkTrainingAccess(request.batch, config: config, agentID: request.agentID,
+                                                 grantID: request.grantID, now: now)
                 let result = try calendar.applying(request.batch, agentID: request.agentID, now: now,
                                                    grantID: request.grantID)
                 guard result.preview.digest == request.digest else {
@@ -253,8 +267,8 @@ public actor WorkoutInboxProcessor {
                         throw TrainingError.conflict("digest", "Refresh the proposal before applying your version.")
                     }
                     let batch = proposal.batch
-                    try router.checkStrengthAccess(batch, in: calendar, agentID: request.agentID,
-                                                   grantID: request.grantID, now: now)
+                    try calendar.checkTrainingAccess(batch, config: config, agentID: request.agentID,
+                                                     grantID: request.grantID, now: now)
                     let revised = try calendar.applying(batch, agentID: request.agentID, now: now, grantID: request.grantID)
                     calendar = revised.calendar
                     for i in calendar.entries.indices where proposal.edits[calendar.entries[i].id] != nil {
@@ -280,21 +294,22 @@ public actor WorkoutInboxProcessor {
         if calendar != initial { try router.persist(calendar) }
         for id in resolved { try? router.removeRequest(id) }
         let report = try await TrainingWindow(router: router, scheduler: scheduler)
-            .reconcile(calendar, access: access, rows: rows, now: now)
+            .reconcile(calendar, access: access, rows: rows, now: now,
+                       runningEnabled: agentConfig?.features?.running ?? true)
         if let reviewFailure { throw reviewFailure }
         return report
     }
 }
 
 private extension TrainingCalendar {
-    mutating func recordCompletions(rows: [ScheduledWatchPlanSummary], workouts: [WorkoutDeltaRecord]) {
+    mutating func recordCompletions(rows: [ScheduledWatchPlanSummary], workouts: [WorkoutDeltaRecord], features: BallastFeatures) {
         let done = Set(rows.filter { $0.isComplete && manages($0) }.map(\.id))
         let recorded = Dictionary(grouping: workouts.filter { $0.trainingPlanID != nil }, by: \.trainingPlanID)
         var linked = Set(entries.compactMap(\.workoutID))
         var changed = false
-        for i in entries.indices {
+        for i in entries.indices where features.allows(entries[i].slot) {
             var entry = entries[i]
-            if let log = entry.lift, log.owner == .watch, log.finishedAt != nil,
+            if let log = entry.lift, (log.owner == .watch || log.recordsHealth == true), log.finishedAt != nil,
                !entry.suppressAutoLink, entry.workoutID == nil {
                 let identifier = StrengthWorkoutMetadataSeam(externalUUID: log.id).syncIdentifier
                 let matches = workouts.filter { $0.id == log.id && $0.syncIdentifier == identifier }
@@ -304,9 +319,11 @@ private extension TrainingCalendar {
                 }
             }
             guard entry.lift == nil, entry.status == .planned || entry.status == .completed else { continue }
-            if done.contains(entry.id) { entry.watchCompleted = true }
+            if !entry.slot.isStrength, done.contains(entry.id) { entry.watchCompleted = true }
             if !entry.suppressAutoLink, entry.workoutID == nil, let matches = recorded[entry.id],
-               matches.count == 1, let workout = matches.first, linked.insert(workout.id).inserted {
+               matches.count == 1, let workout = matches.first,
+               workout.activityType == entry.slot.activity || (entry.slot.isStrength && workout.activityType == "functional_strength"),
+               linked.insert(workout.id).inserted {
                 entry.workoutID = workout.id
             }
             if entry.watchCompleted || entry.workoutID != nil { entry.status = .completed }

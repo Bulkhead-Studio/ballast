@@ -15,6 +15,18 @@ struct WatchReport: Codable, Sendable {
 struct PhoneReport: Codable, Sendable {
     let offer: WatchOffer?
     let released: UUID?
+    let running: Bool?
+    let strength: Bool?
+    let runs: [WatchRunPlan]?
+
+    init(offer: WatchOffer?, released: UUID?, features: BallastFeatures = .init(running: false),
+         training: TrainingCalendar = .init()) {
+        self.offer = offer
+        self.released = released
+        running = features.running
+        strength = features.strength
+        runs = features.running ? WatchRunPlan.upcoming(in: training) : []
+    }
 }
 
 @MainActor

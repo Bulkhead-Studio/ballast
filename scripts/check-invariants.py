@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Executable repository invariants & negative-control self-tests for bulkhead-ios.
+"""Executable repository invariants & negative-control self-tests for Ballast.
 
 Owns: deterministic structural checks replacing prose guardrails in AGENTS.md.
 Excludes: heavy builds or integration suites (invoked separately via repo test commands).
@@ -140,8 +140,8 @@ def check_xcconfig_override_order(root: Path) -> tuple[str, str]:
     return "pass", f"xcconfig override order ok ({checked} .xcconfig files)"
 
 
-def check_offline_vessels_zero_network(root: Path) -> tuple[str, str]:
-    offline_apps = ("tare", "gram")
+def check_offline_features_zero_network(root: Path) -> tuple[str, str]:
+    offline_apps = ("ballast/Scale", "ballast/Nutrition", "ballast/NutritionWidget")
     forbidden = re.compile(r"\b(URLSession|AuthenticationServices|import\s+Network)\b")
     hits: list[str] = []
     swift_count = 0
@@ -167,10 +167,10 @@ def check_offline_vessels_zero_network(root: Path) -> tuple[str, str]:
     if hits:
         return (
             "fail",
-            f"Offline Bulkhead vessels (Tare, Gram) must stay 100% zero-network; found {', '.join(hits[:5])} -> "
+            f"Scale and nutrition modules must stay 100% zero-network; found {', '.join(hits[:5])} -> "
             "remove network/OAuth calls and keep reads/writes local to Apple Health / iCloud container",
         )
-    return "pass", f"apps/tare & apps/gram zero-network ok ({swift_count} .swift files)"
+    return "pass", f"Scale, Nutrition & NutritionWidget zero-network ok ({swift_count} .swift files)"
 
 
 def check_messanen_zero_network(root: Path) -> tuple[str, str]:
@@ -231,9 +231,12 @@ def check_messanen_no_classification_ui(root: Path) -> tuple[str, str]:
 
 
 # Exact product and import boundaries. Test targets do not ship in the app.
-TARE_MODULES = {
-    "apps/tare/Sources": {"BulkheadCore", "BulkheadSignals", "BulkheadUI", "Charts", "CoreBluetooth",
+OFFLINE_MODULES = {
+    "apps/ballast/Scale": {"BulkheadCore", "BulkheadSignals", "BulkheadUI", "Charts", "CoreBluetooth",
                           "Foundation", "HealthKit", "Observation", "SwiftUI", "UIKit", "UserNotifications"},
+    "apps/ballast/Nutrition": {"AppIntents", "BulkheadCore", "BulkheadUI", "BulkheadHealth", "Charts", "Foundation",
+                                "HealthKit", "Observation", "SwiftData", "SwiftUI", "UIKit", "UserNotifications", "WidgetKit"},
+    "apps/ballast/NutritionWidget": {"AppIntents", "BulkheadCore", "BulkheadUI", "Foundation", "SwiftUI", "WidgetKit"},
     "packages/BulkheadCore/Sources/BulkheadCore": {"Foundation", "Security"},
     "packages/BulkheadCore/Sources/BulkheadSignals": {"Foundation"},
     "packages/BulkheadUI/Sources/BulkheadUI": {"BulkheadCore", "Foundation", "SwiftUI"},
@@ -346,9 +349,9 @@ def swift_code(source: str, *, strip_strings: bool = True) -> str:
     return "".join(code)
 
 
-def check_tare_sources(root: Path) -> tuple[str, str]:
+def check_feature_sources(root: Path) -> tuple[str, str]:
     count = 0
-    for rel, allowed in TARE_MODULES.items():
+    for rel, allowed in OFFLINE_MODULES.items():
         directory = root / rel
         files = sorted(directory.rglob("*.swift"))
         if not files or directory.resolve() != directory:
@@ -368,7 +371,7 @@ def check_tare_sources(root: Path) -> tuple[str, str]:
                 forbidden = forbidden or SIGNALS_API.search(code)
             if forbidden:
                 return "fail", f"{path.relative_to(root)}: forbidden API {forbidden[0]}"
-    return "pass", f"Tare HealthKit only, verified product graphs and imports ({count} Swift files)"
+    return "pass", f"Offline feature imports and shared signals ({count} Swift files)"
 
 
 def resolved_json(command: list[str], directory: Path) -> Any:
@@ -378,24 +381,26 @@ def resolved_json(command: list[str], directory: Path) -> Any:
     return json.loads(result.stdout)
 
 
-def load_tare_project(app: Path) -> Any:
-    if shutil.which("xcodegen"):
-        return resolved_json(["xcodegen", "dump", "-t", "json", "-s", "project.yml"], app)
-    project = resolved_json(
-        ["ruby", "-ryaml", "-rjson", "-e", "puts JSON.generate(YAML.safe_load(ARGF.read))", "project.yml"],
-        app,
-    )
-    if not isinstance(project, dict):
-        raise ValueError("Tare project.yml must decode to a mapping")
-    if {"include", "targetTemplates"} & project.keys():
-        raise ValueError("Tare project.yml cannot use indirect include/targetTemplates")
-    for target in (project.get("targets") or {}).values():
-        if isinstance(target, dict) and "templates" in target:
-            raise ValueError("Tare target cannot use indirect templates")
+def load_feature_project(app: Path) -> Any:
+    def spec(name: str) -> dict[str, Any]:
+        return resolved_json(
+            ["ruby", "-ryaml", "-rjson", "-e", "puts JSON.generate(YAML.safe_load(ARGF.read))", name], app,
+        )
+    project = spec("project.yml")
+    if project.get("include") != [{"path": "NutritionWidget/target.yml", "relativePaths": False}]:
+        raise ValueError("Unexpected target include")
+    widget = spec("NutritionWidget/target.yml")
+    if set(widget) != {"targets"} or set(widget["targets"]) != {"NutritionWidget"}:
+        raise ValueError("Unexpected widget definition")
+    if {"NutritionWidget"} & project["targets"].keys():
+        raise ValueError("Duplicate widget definition")
+    project["targets"].update(widget["targets"])
+    if "targetTemplates" in project or any("templates" in t for t in project["targets"].values()):
+        raise ValueError("Unexpected target templates")
     return project
 
 
-def verify_tare_package_static(root: Path, name: str, graph: dict[str, list[str]]) -> None:
+def verify_feature_package_static(root: Path, name: str, graph: dict[str, list[str]]) -> None:
     pkg_dir = root / "packages" / name
     manifest = pkg_dir / "Package.swift"
     if pkg_dir.resolve() != pkg_dir or manifest.is_symlink() or not manifest.is_file():
@@ -453,9 +458,9 @@ let package = Package(
         raise ValueError(f"{name} manifest differs from allowed static closure")
 
 
-def verify_tare_package(root: Path, name: str, graph: dict[str, list[str]]) -> None:
+def verify_feature_package(root: Path, name: str, graph: dict[str, list[str]]) -> None:
     if not shutil.which("swift"):
-        verify_tare_package_static(root, name, graph)
+        verify_feature_package_static(root, name, graph)
         return
     package = resolved_json(["swift", "package", "dump-package"], root / "packages" / name)
     deps = package["dependencies"]
@@ -478,63 +483,76 @@ def verify_tare_package(root: Path, name: str, graph: dict[str, list[str]]) -> N
             raise ValueError(f"{target} target dependencies, source layout or build settings changed")
 
 
-def check_tare_closure(root: Path) -> tuple[str, str]:
+def check_feature_closure(root: Path) -> tuple[str, str]:
     """Use XcodeGen and SwiftPM when available, or fail-closed static YAML/manifest verification on non-macOS hosts."""
     try:
-        app = root / "apps/tare"
-        project = load_tare_project(app)
-        packages = {"BulkheadCore": ["BulkheadCore", "BulkheadSignals"], "BulkheadUI": ["BulkheadUI"]}
-        if project["packages"] != {p: {"path": f"../../packages/{p}"} for p in packages}:
-            raise ValueError("Tare must use only local BulkheadCore and BulkheadUI")
-        expected = [{"package": p, "product": product} for p, products in packages.items() for product in products]
+        app = root / "apps/ballast"
+        project = load_feature_project(app)
+        packages = {p: {"path": f"../../packages/{p}"} for p in ("BulkheadCore", "BulkheadUI", "BulkheadHealth")}
+        packages["BallastMCP"] = {"path": "../../tools/ballast-mcp"}
+        if project["packages"] != packages:
+            raise ValueError("Use only local Ballast packages")
         targets = project["targets"]
-        for name in ("Tare", "TareTests"):
-            required = expected if name == "Tare" else [{"target": "Tare"}, *expected]
-            deps = targets[name]["dependencies"]
-            if len(deps) != len(required) or any(dep not in deps for dep in required):
-                raise ValueError(f"{name} dependencies differ from allowed products")
-        tare = targets["Tare"]
-        if tare["sources"] != [{"path": "Sources"}, {"path": "Resources"}]:
-            raise ValueError("Tare source roots changed")
+        if set(targets) != {"Ballast", "BallastWatch", "BallastTests", "BallastUITests", "NutritionWidget"}:
+            raise ValueError("Unexpected Ballast target")
+        expected = [
+            {"package": "BulkheadCore", "product": "BulkheadCore"},
+            {"package": "BulkheadCore", "product": "BulkheadSignals"},
+            {"package": "BulkheadUI", "product": "BulkheadUI"},
+            {"package": "BulkheadHealth", "product": "BulkheadHealth"},
+            {"package": "BallastMCP", "product": "BallastMCPCore"},
+            {"target": "NutritionWidget", "embed": True}, {"target": "BallastWatch", "embed": True}
+        ]
+        deps = targets["Ballast"]["dependencies"]
+        if len(deps) != len(expected) or any(dep not in deps for dep in expected):
+            raise ValueError("Ballast dependencies changed")
+        if targets["NutritionWidget"]["dependencies"] != [expected[0], expected[2]]:
+            raise ValueError("Unexpected widget dependencies")
+        if re.search(r'"(?:OTHER_LDFLAGS|OTHER_SWIFT_FLAGS|preBuildScripts|postBuildScripts|buildToolPlugins)', json.dumps(project)):
+            raise ValueError("Unexpected linking or scripts")
+        if targets["Ballast"]["settings"]["base"]["CODE_SIGN_ENTITLEMENTS"] != "Ballast.entitlements":
+            raise ValueError("Unexpected project entitlements")
+        for name in ("Nutrition", "Scale", "Shared", "Sources"):
+            if {"path": name} not in targets["Ballast"]["sources"]:
+                raise ValueError(f"Missing {name} source root")
         if any((app / "Resources").rglob("*.swift")):
-            raise ValueError("Tare Swift must live under Sources")
-        if re.search(r'"(?:OTHER_LDFLAGS|OTHER_SWIFT_FLAGS|CODE_SIGN_ENTITLEMENTS|preBuildScripts|'
-                     r'postBuildScripts|buildToolPlugins)', json.dumps([project.get("settings"), tare])):
-            raise ValueError("Tare cannot override linking, scripts or entitlements")
-        expected_keys = {"com.apple.developer.healthkit": True, "com.apple.developer.healthkit.access": []}
-        if (tare["entitlements"] != {"path": "Tare.entitlements", "properties": expected_keys}
-                or tare["entitlements"]["properties"]["com.apple.developer.healthkit"] is not True):
-            raise ValueError("Tare project entitlements must be HealthKit only")
-        entitlements = plistlib.loads((app / "Tare.entitlements").read_bytes())
-        if entitlements != expected_keys or entitlements["com.apple.developer.healthkit"] is not True:
-            raise ValueError("Tare.entitlements must be HealthKit only")
-        verify_tare_package(root, "BulkheadCore", {"BulkheadCore": [], "BulkheadSignals": []})
-        verify_tare_package(root, "BulkheadUI", {"BulkheadUI": ["BulkheadCore"]})
-        return check_tare_sources(root)
+            raise ValueError("Ballast source inside resources")
+        group = ["group.$(BULKHEAD_BUNDLE_ID_PREFIX).gram"]
+        groups = "com.apple.security.application-groups"
+        health = "com.apple.developer.healthkit"
+        entitlements = plistlib.loads((app / "Ballast.entitlements").read_bytes())
+        if entitlements.get(health) is not True or entitlements.get(groups) != group:
+            raise ValueError("Ballast.entitlements must preserve the nutrition store and Health access")
+        if plistlib.loads((app / "NutritionWidget/NutritionWidget.entitlements").read_bytes()) != {groups: group}:
+            raise ValueError("Widget must only have the shared group")
+        verify_feature_package(root, "BulkheadCore", {"BulkheadCore": [], "BulkheadSignals": []})
+        verify_feature_package(root, "BulkheadUI", {"BulkheadUI": ["BulkheadCore"]})
+        return check_feature_sources(root)
     except (OSError, ValueError, KeyError, TypeError, AttributeError, IndexError, ExpatError, plistlib.InvalidFileException) as exc:
-        return "fail", f"invalid Tare dependency closure: {exc}"
+        return "fail", f"invalid Ballast dependency closure: {exc}"
 
 
-def tare_closure_controls(root: Path, fixture: Path) -> list[str]:
+def feature_closure_controls(root: Path, fixture: Path) -> list[str]:
     """One defect per probe. A missing input or broken parser cannot satisfy a control."""
     errors = []
-    for rel in ("apps/tare/project.yml", "apps/tare/Tare.entitlements", "packages/BulkheadCore/Package.swift",
+    for rel in ("apps/ballast/project.yml", "apps/ballast/Ballast.entitlements",
+                "apps/ballast/NutritionWidget/target.yml", "apps/ballast/NutritionWidget/NutritionWidget.entitlements", "packages/BulkheadCore/Package.swift",
                 "packages/BulkheadUI/Package.swift"):
         path = fixture / rel
         path.parent.mkdir(parents=True, exist_ok=True)
         path.write_bytes((root / rel).read_bytes())
-    for rel in TARE_MODULES:
+    for rel in OFFLINE_MODULES:
         directory = fixture / rel
-        directory.mkdir(parents=True)
+        directory.mkdir(parents=True, exist_ok=True)
         (directory / "Clean.swift").write_text("import Foundation\n")
-    status, detail = check_tare_closure(fixture)
+    status, detail = check_feature_closure(fixture)
     if status != "pass":
-        return [f"valid Tare fixture rejected: {detail}"]
+        return [f"valid Ballast fixture rejected: {detail}"]
 
     # Exercise the same source scanner without re-evaluating manifests for every token.
     probe = fixture / "packages/BulkheadCore/Sources/BulkheadSignals/Probe.swift"
     probe.write_text('let a = "/*"; import Security; let b = "*/"\n')
-    status, detail = check_tare_closure(fixture)
+    status, detail = check_feature_closure(fixture)
     if status != "fail" or "forbidden import Security" not in detail:
         errors.append(f"string delimiters hid a real import: {detail}")
 
@@ -555,7 +573,7 @@ let block = ##"""
 UserDefaults """# \#(Security)
 """##
 ''')
-    status, detail = check_tare_closure(fixture)
+    status, detail = check_feature_closure(fixture)
     if status != "pass":
         errors.append(f"valid Swift comments, literals or collection operations rejected: {detail}")
 
@@ -563,19 +581,19 @@ UserDefaults """# \#(Security)
                        r'#"value \#((1 + 2)) \#(UserDefaults.self)"#',
                        '##"""\n\\##("nested \\(UserDefaults.self)")\n"""##'):
         probe.write_text(f"import Foundation\nlet label = {expression}\n")
-        status, detail = check_tare_sources(fixture)
+        status, detail = check_feature_sources(fixture)
         if status != "fail" or "forbidden API UserDefaults" not in detail:
             errors.append(f"missed interpolated API in {expression}: {detail}")
     for name in ("Data", "String", "NSData", "NSString"):
         probe.write_text(f"import Foundation\nlet value = {name}(contentsOf: location)\n")
-        status, detail = check_tare_sources(fixture)
+        status, detail = check_feature_sources(fixture)
         if status != "fail" or "contentsOf" not in detail:
             errors.append(f"missed {name}(contentsOf:): {detail}")
 
     for module in ("Security", "URLSession", "FileManager", "UserDefaults", "Bundle", "ProcessInfo", "CloudKit", "Network", "AuthenticationServices", "HealthKit",
                    "WorkoutKit", "FoundationNetworking", "SwiftUI", "BulkheadCore"):
         probe.write_text(f"@preconcurrency import {module}\n")
-        status, detail = check_tare_sources(fixture)
+        status, detail = check_feature_sources(fixture)
         if status != "fail" or f"import {module}" not in detail:
             errors.append(f"missed Signals import {module}")
     for symbol in ("URLSession", "dlclose", "dladdr", "unsafeBitCast", "_typeByName", "CloudKit", "Network", "AuthenticationServices", "HealthKit", "WorkoutKit",
@@ -583,14 +601,14 @@ UserDefaults """# \#(Security)
                    "NSClassFromString", "NSSelectorFromString", "objc_getClass", "CFBundleLoadExecutable",
                    "NSUbiquitousKeyValueStore", "URLRequest", "NSURLConnection", "_silgen_name"):
         probe.write_text(f"import Foundation\nlet probe = {symbol}.self\n")
-        status, detail = check_tare_sources(fixture)
+        status, detail = check_feature_sources(fixture)
         if status != "fail" or symbol not in detail:
             errors.append(f"missed Signals symbol {symbol}")
     probe.unlink()
-    for rel in TARE_MODULES:
+    for rel in OFFLINE_MODULES:
         probe = fixture / rel / "Probe.swift"
         probe.write_text("import Foundation; import class Foundation.URLSession\n")
-        status, detail = check_tare_sources(fixture)
+        status, detail = check_feature_sources(fixture)
         if status != "fail" or "URLSession" not in detail:
             errors.append(f"missed scoped URLSession in {rel}")
         probe.unlink()
@@ -599,21 +617,19 @@ UserDefaults """# \#(Security)
         path = fixture / rel
         original = path.read_bytes()
         path.write_bytes(data)
-        status, detail = check_tare_closure(fixture)
+        status, detail = check_feature_closure(fixture)
         path.write_bytes(original)
         if status != "fail" or reason not in detail:
             errors.append(f"missed {reason} in {rel}: {detail}")
 
-    project = "apps/tare/project.yml"
+    project = "apps/ballast/project.yml"
     spec = (fixture / project).read_bytes()
-    reject(project, spec.replace(b"product: BulkheadSignals", b"product: BulkheadHealth", 1), "Tare dependencies")
-    cloud = "com.apple.developer.icloud-services"
-    reject(project, spec.replace(b"        com.apple.developer.healthkit: true",
-                                 f"        com.apple.developer.healthkit: true\n        {cloud}: [CloudKit]".encode()),
+    reject(project, spec.replace(b"product: BulkheadSignals", b"product: BulkheadHealth", 1), "Ballast dependencies")
+    reject(project, spec.replace(b"CODE_SIGN_ENTITLEMENTS: Ballast.", b"CODE_SIGN_ENTITLEMENTS: Other."),
            "project entitlements")
-    plist = "apps/tare/Tare.entitlements"
+    plist = "apps/ballast/Ballast.entitlements"
     original = plistlib.loads((fixture / plist).read_bytes())
-    reject(plist, plistlib.dumps({**original, cloud: ["CloudKit"]}), "Tare.entitlements")
+    reject(plist, plistlib.dumps({**original, "com.apple.security.application-groups": []}), "Ballast.entitlements")
     for package, target in (("BulkheadCore", "BulkheadSignals"), ("BulkheadUI", "BulkheadUI")):
         rel = f"packages/{package}/Package.swift"
         manifest = (fixture / rel).read_bytes()
@@ -627,7 +643,7 @@ UserDefaults """# \#(Security)
 def selftest_controls(root: Path) -> tuple[str, str]:
     errors: list[str] = []
     with tempfile.TemporaryDirectory() as td:
-        errors.extend(tare_closure_controls(root, Path(td).resolve()))
+        errors.extend(feature_closure_controls(root, Path(td).resolve()))
     # 1. Verify bundled check-docs & check-private negative controls
     for name in ("check-docs.sh", "check-private.sh"):
         gate = root / "scripts" / name
@@ -646,12 +662,12 @@ def selftest_controls(root: Path) -> tuple[str, str]:
         st_mk, _ = check_makefile_fail_closed(p)
         if st_mk != "fail":
             errors.append("check_makefile_fail_closed missed silent Skipping")
-        bad_tare_swift = p / "apps" / "tare" / "Sources" / "BadNet.swift"
-        bad_tare_swift.parent.mkdir(parents=True, exist_ok=True)
-        bad_tare_swift.write_text("import Network\nlet s = URLSession.shared\n", encoding="utf-8")
-        st_tare_net, _ = check_offline_vessels_zero_network(p)
-        if st_tare_net != "fail":
-            errors.append("check_offline_vessels_zero_network missed apps/tare URLSession/Network")
+        bad_feature_swift = p / "apps" / "ballast" / "Scale" / "BadNet.swift"
+        bad_feature_swift.parent.mkdir(parents=True, exist_ok=True)
+        bad_feature_swift.write_text("import Network\nlet s = URLSession.shared\n", encoding="utf-8")
+        st_feature_net, _ = check_offline_features_zero_network(p)
+        if st_feature_net != "fail":
+            errors.append("check_offline_features_zero_network missed Scale URLSession/Network")
         bad_swift = p / "apps" / "messanen" / "App" / "BadNet.swift"
         bad_swift.parent.mkdir(parents=True, exist_ok=True)
         bad_swift.write_text("import Foundation\nlet s = URLSession.shared\n", encoding="utf-8")
@@ -682,11 +698,11 @@ def selftest_controls(root: Path) -> tuple[str, str]:
             errors.append("check_xcconfig_override_order false-failed valid include-last xcconfig")
     if errors:
         return "fail", "; ".join(errors)
-    return "pass", "self-tests ok (docs, private, syntax, makefile, xcconfig-override-order, offline-vessels-zero-network, messanen-zero-network, messanen-no-classification-ui, tare-dependency-closure positive and negative controls)"
+    return "pass", "self-tests ok (docs, private, syntax, makefile, xcconfig-override-order, offline-features-zero-network, messanen-zero-network, messanen-no-classification-ui, feature-dependency-closure positive and negative controls)"
 
 
 def main() -> int:
-    ap = argparse.ArgumentParser(description="Verify bulkhead-ios executable invariants.")
+    ap = argparse.ArgumentParser(description="Verify Ballast executable invariants.")
     ap.add_argument("--root", default="", help="Repository root")
     ap.add_argument("--json", action="store_true", help="Emit JSON scorecard")
     ap.add_argument("--self-test", action="store_true", help="Run negative-control self-tests")
@@ -700,8 +716,8 @@ def main() -> int:
         ("check-private", check_private),
         ("makefile-fail-closed", check_makefile_fail_closed),
         ("xcconfig-override-order", check_xcconfig_override_order),
-        ("tare-dependency-closure", check_tare_closure),
-        ("offline-vessels-zero-network", check_offline_vessels_zero_network),
+        ("feature-dependency-closure", check_feature_closure),
+        ("offline-features-zero-network", check_offline_features_zero_network),
         ("messanen-zero-network", check_messanen_zero_network),
         ("messanen-no-classification-ui", check_messanen_no_classification_ui),
     ]

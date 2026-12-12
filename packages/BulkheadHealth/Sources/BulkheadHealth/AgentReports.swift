@@ -4,7 +4,7 @@
 
 import Foundation
 
-extension TelegraphGrant {
+extension AgentGrant {
     public func cockpit(_ original: BallastCockpitSnapshot) -> BallastCockpitSnapshot {
         let records = allows(.workoutsRead)
         let body = allows(.bodyRead)

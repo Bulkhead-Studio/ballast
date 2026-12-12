@@ -25,7 +25,7 @@ struct TrainingReviewButton: View {
                     VStack(alignment: .leading, spacing: 3) {
                         Text(title).font(.headline)
                         if state.ownsCalendar, let first = state.trainingRequests.first {
-                            Text(state.trainingRequests.count > 1 ? "\(state.trainingRequests.count) proposals" : "\(first.agentID) · via Telegraph")
+                            Text(state.trainingRequests.count > 1 ? "\(state.trainingRequests.count) proposals" : "\(first.agentID) · via Ballast MCP")
                                 .font(.footnote).foregroundStyle(.secondary)
                         }
                     }
@@ -64,9 +64,9 @@ struct TrainingReviewSheet: View {
                             Button("Transfer") { perform { try await state.claimTraining() } }
                         }
                 } else {
-                    requests
-                    permissions
-                    if state.training.canUndo {
+                    if state.config.aiEnabled { requests }
+                    if state.externalAgentsEnabled { permissions }
+                    if state.training.canUndo(for: state.features) {
                         Button("Undo Last Calendar Edit", systemImage: "arrow.uturn.backward") {
                             undoRevision = state.training.revision
                         }
@@ -77,7 +77,7 @@ struct TrainingReviewSheet: View {
                         }
                     }
                 }
-                if !state.training.receipts.isEmpty {
+                if state.config.aiEnabled && !state.training.receipts.isEmpty {
                     Section("Recent Decisions") {
                         ForEach(state.training.receipts.suffix(8).reversed()) { receipt in
                             VStack(alignment: .leading) {
@@ -87,15 +87,17 @@ struct TrainingReviewSheet: View {
                         }
                     }
                 }
-                Section("Apple Watch") {
-                    if let capacity = state.training.capacity {
-                        LabeledContent("Scheduled", value: "\(state.scheduledWatchPlans.count) / \(capacity)")
+                if state.features.running {
+                    Section("Apple Watch") {
+                        if let capacity = state.training.capacity {
+                            LabeledContent("Scheduled", value: "\(state.scheduledWatchPlans.count) / \(capacity)")
+                        }
+                        if let date = state.training.lastReconciledAt {
+                            LabeledContent("Last checked", value: date.formatted(date: .abbreviated, time: .shortened))
+                        }
+                        Text("Timed cardio sessions sync for the next seven days. Your full calendar stays in Ballast.")
+                            .font(.footnote).foregroundStyle(.secondary)
                     }
-                    if let date = state.training.lastReconciledAt {
-                        LabeledContent("Last checked", value: date.formatted(date: .abbreviated, time: .shortened))
-                    }
-                    Text("Timed cardio sessions sync for the next seven days. Your full calendar stays in Ballast.")
-                        .font(.footnote).foregroundStyle(.secondary)
                 }
             }
             .disabled(busy)
@@ -135,7 +137,7 @@ struct TrainingReviewSheet: View {
         Section {
             NavigationLink("Agents") { AgentAccessView(state: state) }
             if let grant = state.training.grant {
-                let name = state.training.programs.first { $0.id == grant.programID }?.name ?? "this programme"
+                let name = state.training.visiblePrograms(for: state.features).first { $0.id == grant.programID }?.name ?? "this programme"
                 Text("\(grant.agentID) can apply existing queued edits in \(name) through \(grant.throughDay).")
                 Button("Revoke Access", role: .destructive) { perform { try await state.changeDelegation(nil) } }
             }

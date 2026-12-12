@@ -30,22 +30,27 @@ public struct WebhookConfiguration: Codable, Equatable, Sendable {
     public var isEnabled: Bool
     public var authMode: WebhookAuthMode
     public var customHeaderName: String?
+    /// When set, only emit minimal completion events after this opt-in. Never backfill.
+    public var finishesSince: Date?
 
     public init(
         endpointURL: URL? = nil,
         isEnabled: Bool = false,
         authMode: WebhookAuthMode = .bearerAndHMAC,
-        customHeaderName: String? = nil
+        customHeaderName: String? = nil,
+        finishesSince: Date? = nil
     ) {
         self.endpointURL = endpointURL
         self.isEnabled = isEnabled
         self.authMode = authMode
         self.customHeaderName = customHeaderName
+        self.finishesSince = finishesSince
     }
 }
 
 public struct WebhookEventPayload: Codable, Equatable, Sendable {
     public enum EventKind: String, Codable, Sendable {
+        case workoutFinished = "workout.finished"
         case workoutSynced = "workout.synced"
         case dailyUpdated = "daily.updated"
         case ping = "ballast.ping"
@@ -56,6 +61,7 @@ public struct WebhookEventPayload: Codable, Equatable, Sendable {
     public let event: EventKind
     public let vessel: String
     public let timestamp: Date
+    public let finish: WorkoutFinish?
     public let workout: WorkoutDeltaRecord?
     public let dailySummary: DailyHealthSummary?
 
@@ -65,6 +71,7 @@ public struct WebhookEventPayload: Codable, Equatable, Sendable {
         event: EventKind,
         vessel: String = BulkheadVessel.ballast.rawValue,
         timestamp: Date = Date(),
+        finish: WorkoutFinish? = nil,
         workout: WorkoutDeltaRecord? = nil,
         dailySummary: DailyHealthSummary? = nil
     ) {
@@ -73,6 +80,7 @@ public struct WebhookEventPayload: Codable, Equatable, Sendable {
         self.event = event
         self.vessel = vessel
         self.timestamp = timestamp
+        self.finish = finish
         self.workout = workout
         self.dailySummary = dailySummary
     }
@@ -81,7 +89,9 @@ public struct WebhookEventPayload: Codable, Equatable, Sendable {
 public struct PendingWebhookDelivery: Codable, Equatable, Identifiable, Sendable {
     public var id: UUID { payload.deliveryID }
     public let payload: WebhookEventPayload
-    public let endpointURL: URL
+    // Webhook URLs can themselves carry a private trigger key. Never persist one in the queue.
+    let receiver: Data
+    static func fingerprint(_ url: URL) -> Data { Data(SHA256.hash(data: Data(url.absoluteString.utf8))) }
     public var attempts: Int
     public var nextRetryAt: Date
     public var lastError: String?
@@ -94,10 +104,27 @@ public struct PendingWebhookDelivery: Codable, Equatable, Identifiable, Sendable
         lastError: String? = nil
     ) {
         self.payload = payload
-        self.endpointURL = endpointURL
+        self.receiver = Self.fingerprint(endpointURL)
         self.attempts = attempts
         self.nextRetryAt = nextRetryAt
         self.lastError = lastError
+    }
+
+    private enum CodingKeys: String, CodingKey { case payload, receiver, attempts, nextRetryAt, lastError }
+    private enum Legacy: String, CodingKey { case endpointURL }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        payload = try c.decode(WebhookEventPayload.self, forKey: .payload)
+        attempts = try c.decode(Int.self, forKey: .attempts)
+        nextRetryAt = try c.decode(Date.self, forKey: .nextRetryAt)
+        lastError = nil
+        if let hash = try c.decodeIfPresent(Data.self, forKey: .receiver) {
+            receiver = hash
+        } else {
+            let legacy = try decoder.container(keyedBy: Legacy.self)
+            receiver = Self.fingerprint(try legacy.decode(URL.self, forKey: .endpointURL))
+        }
     }
 }
 
@@ -137,67 +164,67 @@ public protocol WebhookTransport: Sendable {
     func send(_ request: URLRequest, body: Data, preferBackground: Bool) async throws -> Int
 }
 
-/// Production transport using `URLSessionConfiguration.background` for OS-managed background uploads
-/// on iOS (with `waitsForConnectivity = true`) and interactive `URLSession` for live ping/foreground checks.
-public final class URLSessionWebhookTransport: NSObject, WebhookTransport, @unchecked Sendable {
+/// The durable queue owns retries, including after suspension. A scheduled upload isn't an HTTP receipt.
+public final class URLSessionWebhookTransport: NSObject, WebhookTransport, URLSessionTaskDelegate, Sendable {
     private let foregroundSession: URLSession
-    private let backgroundIdentifier: String
-    private let tempDirectory: URL
 
-    public init(
-        backgroundIdentifier: String = "studio.bulkhead.ballast.webhook.background",
-        foregroundConfiguration: URLSessionConfiguration = .ephemeral,
-        tempDirectory: URL = FileManager.default.temporaryDirectory
-    ) {
-        foregroundConfiguration.timeoutIntervalForRequest = 20
+    public init(foregroundConfiguration: URLSessionConfiguration = .ephemeral) {
+        foregroundConfiguration.timeoutIntervalForRequest = 15
         foregroundConfiguration.waitsForConnectivity = false
         self.foregroundSession = URLSession(configuration: foregroundConfiguration)
-        self.backgroundIdentifier = backgroundIdentifier
-        self.tempDirectory = tempDirectory
         super.init()
     }
 
+    public func urlSession(_ session: URLSession, task: URLSessionTask,
+                           willPerformHTTPRedirection response: HTTPURLResponse, newRequest request: URLRequest,
+                           completionHandler: @escaping @Sendable (URLRequest?) -> Void) {
+        completionHandler(nil)
+    }
+
     public func send(_ request: URLRequest, body: Data, preferBackground: Bool) async throws -> Int {
-        #if os(iOS)
-        if preferBackground {
-            try enqueueBackgroundUpload(request: request, body: body)
-            return 202
-        }
-        #endif
-        let (_, response) = try await foregroundSession.upload(for: request, from: body)
-        guard let http = response as? HTTPURLResponse else {
-            throw WebhookError.transportFailure("Missing HTTPURLResponse")
-        }
+        let (_, response) = try await foregroundSession.upload(for: request, from: body, delegate: self)
+        guard let http = response as? HTTPURLResponse else { throw WebhookError.transportFailure("No HTTP response") }
         return http.statusCode
     }
-
-    #if os(iOS)
-    private func enqueueBackgroundUpload(request: URLRequest, body: Data) throws {
-        let config = URLSessionConfiguration.background(withIdentifier: backgroundIdentifier)
-        config.isDiscretionary = false
-        config.waitsForConnectivity = true
-        config.sessionSendsLaunchEvents = true
-        let session = URLSession(configuration: config)
-
-        let uploadDir = tempDirectory.appendingPathComponent("ballast-webhook-uploads", isDirectory: true)
-        try FileManager.default.createDirectory(at: uploadDir, withIntermediateDirectories: true)
-        let payloadFile = uploadDir.appendingPathComponent("\(UUID().uuidString.lowercased()).json")
-        try body.write(to: payloadFile, options: [.atomic, .completeFileProtectionUntilFirstUserAuthentication])
-
-        let task = session.uploadTask(with: request, fromFile: payloadFile)
-        task.resume()
-    }
-    #endif
 }
 
 public actor WebhookDispatcher {
+    private let permissions: (any HealthContainerStore)?
     private let keychain: any KeychainStore
     private let transport: any WebhookTransport
     private let queueFileURL: URL?
     private let maxAttempts: Int
     private let maxQueueSize: Int
     private var configuration: WebhookConfiguration
-    private var pendingQueue: [PendingWebhookDelivery] = []
+    private var state = WorkoutDeliveryState()
+    private var draining = false
+    private var reviewSince: Date?
+    private var features: BallastFeatures?
+    private var lastReceipt: Date?
+    public func lastSent() -> Date? { lastReceipt }
+
+    public func selectFeatures(_ selection: BallastFeatures) {
+        if let features, features != selection { revision += 1 }
+        features = selection
+        state.reviews.removeAll { !selection.allows($0) }
+        state.pending.removeAll { !selection.permits($0.payload) }
+        persistQueue()
+    }
+
+    // Shortcuts can withdraw consent while Ballast is open. Check just before each attempt,
+    // including retry, and again after any suspension before retaining a failed payload.
+    private func allowed(_ payload: WebhookEventPayload) -> Bool {
+        guard features?.permits(payload) != false else { return false }
+        guard let permissions else { return true }
+        guard let saved = try? permissions.loadConfig(), saved.scopes.privateWebhooks else { return false }
+        return saved.features?.permits(payload) != false
+    }
+
+    private var revision = 0
+    private var pendingQueue: [PendingWebhookDelivery] {
+        get { state.pending }
+        set { state.pending = newValue }
+    }
 
     public init(
         configuration: WebhookConfiguration = WebhookConfiguration(),
@@ -205,19 +232,82 @@ public actor WebhookDispatcher {
         transport: any WebhookTransport = URLSessionWebhookTransport(),
         queueFileURL: URL? = nil,
         maxAttempts: Int = 8,
-        maxQueueSize: Int = 200
+        maxQueueSize: Int = 200,
+        permissions: (any HealthContainerStore)? = nil
     ) {
+        self.permissions = permissions
         self.configuration = configuration
         self.keychain = keychain
         self.transport = transport
         self.queueFileURL = queueFileURL
         self.maxAttempts = max(1, maxAttempts)
         self.maxQueueSize = max(1, maxQueueSize)
-        if let queueFileURL,
-           let data = try? Data(contentsOf: queueFileURL),
-           let loaded = try? BulkheadHealthCodec.makeDecoder().decode([PendingWebhookDelivery].self, from: data) {
-            self.pendingQueue = loaded
+        if let queueFileURL, let data = try? Data(contentsOf: queueFileURL) {
+            let decoder = BulkheadHealthCodec.makeDecoder()
+            if let loaded = (try? JSONDecoder().decode(WorkoutDeliveryState.self, from: data))
+                ?? (try? decoder.decode(WorkoutDeliveryState.self, from: data)) {
+                state = loaded
+            } else if let pending = try? decoder.decode([PendingWebhookDelivery].self, from: data) {
+                state.pending = pending
+            }
+            state.pending.removeAll {
+                !configuration.isEnabled || $0.receiver != configuration.endpointURL.map(PendingWebhookDelivery.fingerprint) ||
+                    ($0.payload.event == .workoutFinished) != (configuration.finishesSince != nil)
+            }
         }
+    }
+
+    public func setReviewSince(_ date: Date?) {
+        reviewSince = date
+        state.reviews.removeAll { $0.finishedAt <= (date ?? Date.distantFuture) }
+        persistQueue()
+    }
+
+    public func nextReview() -> WorkoutFinish? {
+        guard reviewSince != nil, !state.reviews.isEmpty else { return nil }
+        guard let permissions else { return state.reviews.first }
+        guard let calendar = try? BallastCommandRouter(store: permissions).trainingCalendar() else { return nil }
+        // Health often arrives before the last Watch batch. Only the finished log can
+        // release that lift for review. Other sessions may proceed while it catches up.
+        for candidate in state.reviews {
+            guard let entry = calendar.entries.first(where: { $0.lift?.id == candidate.id }) else { return candidate }
+            if let completed = WorkoutFinish(entry) { return completed }
+        }
+        return nil
+    }
+
+    public func completeReview(_ id: UUID) {
+        state.reviews.removeAll { $0.id == id }
+        persistQueue()
+    }
+
+    /// False means the caller must replay the event before advancing its Health anchor.
+    @discardableResult public func receive(_ event: WorkoutFinish, now: Date = Date()) async -> Bool {
+        guard features?.allows(event) != false else { return true }
+        let send = configuration.isEnabled && configuration.endpointURL != nil &&
+            event.finishedAt > (configuration.finishesSince ?? .distantFuture)
+        let review = event.finishedAt > (reviewSince ?? .distantFuture)
+        let before = state
+        guard (send || review), event.finishedAt <= now.addingTimeInterval(120), state.remember(event) else { return true }
+        if review {
+            state.reviews.append(event)
+            if state.reviews.count > maxQueueSize { state.reviews.removeFirst() }
+        }
+        if send, let url = configuration.endpointURL {
+            let payload = WebhookEventPayload(deliveryID: event.id, event: .workoutFinished,
+                                              timestamp: event.finishedAt, finish: event)
+            if allowed(payload) {
+                pendingQueue.append(.init(payload: payload, endpointURL: url, attempts: 0, nextRetryAt: now, lastError: nil))
+                if pendingQueue.count > maxQueueSize { pendingQueue.removeFirst() }
+            }
+        }
+        // The seen marker and both queues commit together, before the first network attempt.
+        guard persistQueue() else {
+            state = before
+            return false
+        }
+        if send { _ = await flushQueue(now: now) }
+        return true
     }
 
     public func currentConfiguration() -> WebhookConfiguration {
@@ -225,7 +315,11 @@ public actor WebhookDispatcher {
     }
 
     public func updateConfiguration(_ newConfiguration: WebhookConfiguration) {
+        guard configuration != newConfiguration else { return }
+        revision += 1
+        pendingQueue.removeAll()
         configuration = newConfiguration
+        persistQueue()
     }
 
     public func setSecret(_ secret: String) throws {
@@ -265,13 +359,15 @@ public actor WebhookDispatcher {
         preferBackground: Bool = false,
         now: Date = Date()
     ) async -> WebhookDeliveryReceipt? {
-        guard configuration.isEnabled, let url = configuration.endpointURL else {
+        guard configuration.isEnabled, configuration.finishesSince == nil, let url = configuration.endpointURL, allowed(payload) else {
             return nil
         }
+        let startRevision = revision
         do {
             let receipt = try await deliverNow(payload: payload, endpointURL: url, preferBackground: preferBackground)
             return receipt
         } catch {
+            guard startRevision == revision, allowed(payload) else { return nil }
             enqueueRetry(payload: payload, endpointURL: url, error: error, now: now)
             return nil
         }
@@ -280,32 +376,37 @@ public actor WebhookDispatcher {
     /// Attempts to drain due offline/failed deliveries using exponential backoff.
     @discardableResult
     public func flushQueue(now: Date = Date(), preferBackground: Bool = false) async -> Int {
-        guard !pendingQueue.isEmpty else { return 0 }
-        var deliveredCount = 0
-        var remaining: [PendingWebhookDelivery] = []
-
-        for var item in pendingQueue {
-            if item.nextRetryAt > now {
-                remaining.append(item)
+        guard !draining, configuration.isEnabled, let url = configuration.endpointURL, !pendingQueue.isEmpty else { return 0 }
+        draining = true
+        defer { draining = false }
+        var count = 0
+        let startRevision = revision
+        while startRevision == revision, !Task.isCancelled,
+              var item = pendingQueue.first(where: { $0.nextRetryAt <= now && $0.receiver == PendingWebhookDelivery.fingerprint(url) }) {
+            guard allowed(item.payload) else {
+                pendingQueue.removeAll { $0.id == item.id }
+                persistQueue()
                 continue
             }
             do {
-                _ = try await deliverNow(payload: item.payload, endpointURL: item.endpointURL, preferBackground: preferBackground)
-                deliveredCount += 1
+                _ = try await deliverNow(payload: item.payload, endpointURL: url, preferBackground: preferBackground)
+                guard startRevision == revision else { break }
+                pendingQueue.removeAll { $0.id == item.id }
+                if item.payload.event == .workoutFinished { lastReceipt = Date() }
+                count += 1
             } catch {
+                guard startRevision == revision else { break }
+                pendingQueue.removeAll { $0.id == item.id }
                 item.attempts += 1
-                item.lastError = error.localizedDescription
-                if item.attempts < maxAttempts {
-                    let backoffSeconds = min(3600.0, pow(2.0, Double(item.attempts)) * 15.0)
-                    item.nextRetryAt = now.addingTimeInterval(backoffSeconds)
-                    remaining.append(item)
+                if item.attempts < maxAttempts, allowed(item.payload) {
+                    item.lastError = "Delivery failed"
+                    item.nextRetryAt = now.addingTimeInterval(min(3600, pow(2.0, Double(item.attempts)) * 15))
+                    pendingQueue.append(item)
                 }
             }
+            persistQueue()
         }
-
-        pendingQueue = remaining
-        persistQueue()
-        return deliveredCount
+        return count
     }
 
     // MARK: - Request Construction & Signing
@@ -313,6 +414,7 @@ public actor WebhookDispatcher {
     public static func validateEndpointURL(_ url: URL) throws {
         let scheme = (url.scheme ?? "").lowercased()
         let host = (url.host ?? "").lowercased()
+        guard !host.isEmpty, url.user == nil, url.password == nil, url.fragment == nil else { throw WebhookError.notConfigured }
         if scheme == "https" {
             return
         }
@@ -336,15 +438,17 @@ public actor WebhookDispatcher {
         endpointURL: URL,
         preferBackground: Bool
     ) async throws -> WebhookDeliveryReceipt {
+        guard allowed(payload) else { throw WebhookError.notConfigured }
         try Self.validateEndpointURL(endpointURL)
 
         let body = try BulkheadHealthCodec.makeEncoder().encode(payload)
-        let timestamp = String(Int(payload.timestamp.timeIntervalSince1970))
+        let timestamp = String(Int(Date().timeIntervalSince1970))
         var request = URLRequest(url: endpointURL)
         request.httpMethod = "POST"
         request.setValue("application/json; charset=utf-8", forHTTPHeaderField: "Content-Type")
         request.setValue("BulkheadBallast/1.0", forHTTPHeaderField: "User-Agent")
         request.setValue(payload.deliveryID.uuidString.lowercased(), forHTTPHeaderField: "X-Ballast-Delivery-ID")
+        request.setValue(payload.deliveryID.uuidString.lowercased(), forHTTPHeaderField: "Idempotency-Key")
         request.setValue(payload.event.rawValue, forHTTPHeaderField: "X-Ballast-Event")
         request.setValue(timestamp, forHTTPHeaderField: "X-Ballast-Timestamp")
 
@@ -404,7 +508,7 @@ public actor WebhookDispatcher {
             endpointURL: endpointURL,
             attempts: 1,
             nextRetryAt: now.addingTimeInterval(30),
-            lastError: error.localizedDescription
+            lastError: "Delivery failed"
         )
         pendingQueue.append(item)
         if pendingQueue.count > maxQueueSize {
@@ -413,21 +517,37 @@ public actor WebhookDispatcher {
         persistQueue()
     }
 
-    private func persistQueue() {
-        guard let queueFileURL else { return }
+    @discardableResult private func persistQueue() -> Bool {
+        guard let queueFileURL else { return true }
         do {
             try FileManager.default.createDirectory(
                 at: queueFileURL.deletingLastPathComponent(),
                 withIntermediateDirectories: true
             )
-            let data = try BulkheadHealthCodec.makeEncoder().encode(pendingQueue)
+            let data = try JSONEncoder().encode(state)
             #if os(iOS) || os(watchOS)
             try data.write(to: queueFileURL, options: [.atomic, .completeFileProtectionUntilFirstUserAuthentication])
             #else
             try data.write(to: queueFileURL, options: [.atomic])
             #endif
+            return true
         } catch {
-            // Queue remains in memory; next mutation retries persistence.
+            return false
         }
+    }
+}
+
+private extension BallastFeatures {
+    func permits(_ payload: WebhookEventPayload) -> Bool {
+        guard training else { return false }
+        if let finish = payload.finish, !allows(finish) { return false }
+        if let workout = payload.workout, !includes(workout) { return false }
+        if let day = payload.dailySummary {
+            if !recovery && (day.sleep != nil || day.recovery != nil || day.activity != nil || day.bodyComposition != nil) {
+                return false
+            }
+            if nutrition == .off && day.nutrition != nil { return false }
+        }
+        return true
     }
 }

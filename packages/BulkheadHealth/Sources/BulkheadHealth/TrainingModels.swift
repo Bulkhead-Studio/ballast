@@ -360,7 +360,7 @@ public struct TrainingCalendar: Codable, Equatable, Sendable {
     public internal(set) var authorization: String?
     public internal(set) var receipts: [TrainingReceipt] = []
     public internal(set) var grant: TrainingGrant?
-    public internal(set) var agentGrants: [String: TelegraphGrant]?
+    public internal(set) var agentGrants: [String: AgentGrant]?
     // An absent field in older calendars grants no HTTP access.
     var statusAccessGrantedAt: [String: Date]?
 
@@ -368,7 +368,7 @@ public struct TrainingCalendar: Codable, Equatable, Sendable {
         id.wholeMatch(of: /[a-zA-Z0-9._-]{1,64}/) != nil
     }
 
-    func activeAgentGrant(_ agentID: String, now: Date) -> TelegraphGrant? {
+    func activeAgentGrant(_ agentID: String, now: Date) -> AgentGrant? {
         guard ownerID != nil, Self.validAgentID(agentID),
               let grant = agentGrants?[agentID], grant.agentID == agentID,
               grant.expiresAt.map({ now < $0 }) ?? true else { return nil }

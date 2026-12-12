@@ -1,9 +1,7 @@
-// HealthDeltaSyncEngine — Anchored HealthKit observer & delta sync engine for Ballast.
-// INVARIANT: Persists HKQueryAnchor ONLY after atomic container writes succeed; treats
-// HKError.errorDatabaseInaccessible (locked phone) as a clean deferred retry without anchor loss.
-// Automatically backfills 60 days on thin history, deduplicates multi-source sleep, and isolates nocturnal HRV.
-// WHY: Replaces fragile Shortcuts exports with full HKWorkout.workoutActivities laps, nocturnal RMSSD/SDNN,
-// deduped sleep stages, Tare body comp, and Gram nutrition deltas at 0% idle CPU.
+// HealthDeltaSyncEngine — HealthKit observers, workout imports and daily summaries for Ballast.
+// INVARIANT: Each anchor follows its durable workout writes. Locked reads retry on unlock.
+// INVARIANT: A disabled feature keeps its cache private and never overwrites it with an empty read.
+// WHY: The same HealthKit wake can include a new Watch finish and an unavailable daily history.
 
 import Foundation
 import BulkheadCore
@@ -64,9 +62,10 @@ public struct HealthKitTelemetryMetadata: Equatable, Sendable {
 /// Keep the two streams separate. Only the latest measured daily values may reach webhooks.
 public struct DailyHealthBatch: Sendable {
     public let summaries: [DailyHealthSummary]
-    public let bodyTrends: BodyTrendSnapshot
+    /// nil means skipped. A snapshot with no samples means an authorized read found no measurements.
+    public let bodyTrends: BodyTrendSnapshot?
 
-    public init(summaries: [DailyHealthSummary], bodyTrends: BodyTrendSnapshot) {
+    public init(summaries: [DailyHealthSummary], bodyTrends: BodyTrendSnapshot? = nil) {
         self.summaries = summaries
         self.bodyTrends = bodyTrends
     }
@@ -120,6 +119,8 @@ public enum HealthSetup: Equatable, Sendable {
 }
 
 public protocol HealthKitDataSource: Sendable {
+    /// Local selection wins over an older copy of the config from another device.
+    var configuredFeatures: BallastFeatures? { get }
     func readRequestStatus() async throws -> HKAuthorizationRequestStatus
     func isHealthDataAvailable() -> Bool
     func requestReadAuthorization() async throws
@@ -132,6 +133,7 @@ public protocol HealthKitDataSource: Sendable {
 }
 
 public extension HealthKitDataSource {
+    var configuredFeatures: BallastFeatures? { nil }
     func readRequestStatus() async throws -> HKAuthorizationRequestStatus { .unknown }
     func fetchMedications(doseLookbackDays: Int, referenceDate: Date) async throws -> MedicationsSnapshot? { nil }
     func fetchTelemetryMetadata(referenceDate: Date) async -> HealthKitTelemetryMetadata { HealthKitTelemetryMetadata() }
@@ -157,10 +159,68 @@ public struct SyncRunOutcome: Equatable, Sendable {
     }
 }
 
+extension NutritionSummary {
+    // A day belongs to one writer. Prefer a calorie log, then broader nutrient coverage.
+    static func select(writers: [String: [HealthMetricKind: Double]], local: String,
+                       mode: BallastFeatures.Nutrition) -> Self? {
+        let selected: [HealthMetricKind: Double]?
+        switch mode {
+        case .off: return nil
+        case .points: selected = writers[local]
+        case .health:
+            selected = writers.filter { $0.key != local }.min { lhs, rhs in
+                (lhs.value[.dietaryEnergy] == nil ? 1 : 0, -lhs.value.count, lhs.key) <
+                    (rhs.value[.dietaryEnergy] == nil ? 1 : 0, -rhs.value.count, rhs.key)
+            }?.value
+        }
+        guard let values = selected else { return nil }
+        let nutrition = Self(energyKcal: values[.dietaryEnergy], proteinGrams: values[.dietaryProtein],
+                             carbohydratesGrams: values[.dietaryCarbohydrates], fatGrams: values[.dietaryFatTotal],
+                             fiberGrams: values[.dietaryFiber], waterMilliliters: values[.dietaryWater])
+        return nutrition.isEmpty ? nil : nutrition
+    }
+}
+
 private extension DailyHealthSummary {
     var hasReadings: Bool {
         sleep != nil || recovery?.isEmpty == false || activity?.isEmpty == false ||
             bodyComposition?.isEmpty == false || nutrition?.isEmpty == false
+    }
+
+    // The cache preserves disabled fields. A returned summary or webhook never includes them.
+    func scoped(to features: BallastFeatures, preserving previous: Self? = nil) -> Self {
+        Self(day: day, updatedAt: updatedAt,
+             sleep: features.recovery ? sleep : previous?.sleep,
+             recovery: features.recovery ? recovery : previous?.recovery,
+             activity: features.recovery ? activity : previous?.activity,
+             bodyComposition: features.recovery ? bodyComposition : previous?.bodyComposition,
+             nutrition: features.nutrition != .off ? nutrition : previous?.nutrition)
+    }
+}
+
+private extension BallastFeatures {
+    var readsDailyHistory: Bool { recovery || (usesHealthSummary && nutrition != .off) }
+
+    // Recovery uses workouts from every activity for strain. Training alone reads its sports only.
+    var workoutActivities: [HKWorkoutActivityType]? {
+        if recovery { return nil }
+        var types: [HKWorkoutActivityType] = running ? [.running] : []
+        if strength { types += [.traditionalStrengthTraining, .functionalStrengthTraining] }
+        return types
+    }
+
+    var workoutPredicate: NSPredicate? {
+        guard let workoutActivities else { return nil }
+        return NSCompoundPredicate(orPredicateWithSubpredicates: workoutActivities.map {
+            HKQuery.predicateForWorkouts(with: $0)
+        })
+    }
+
+    var workoutAnchor: String {
+        // HealthKit anchors belong to a specific query. Newly enabled sports need their own initial read.
+        let key = HealthDeltaSyncEngine.workoutAnchorKey
+        guard let workoutActivities else { return key }
+        return key + "." + workoutActivities.map { String($0.rawValue) }.joined(separator: "-")
     }
 }
 
@@ -210,8 +270,17 @@ public actor HealthDeltaSyncEngine {
         pendingUnlockRetry
     }
 
+    private func selection(_ config: BallastConfig?) -> BallastFeatures {
+        dataSource.configuredFeatures ?? config?.features ?? BallastFeatures(nutrition: .health)
+    }
+
+    private func checkSelection(_ features: BallastFeatures) throws {
+        try Task.checkCancellation()
+        if let current = dataSource.configuredFeatures, current != features { throw CancellationError() }
+    }
+
     public func connect() async throws -> SyncRunOutcome {
-        guard dataSource.isHealthDataAvailable() else {
+        guard try selection(containerStore.loadConfig()).usesHealthSummary, dataSource.isHealthDataAvailable() else {
             throw HealthSyncError.healthKitUnavailable
         }
         try await dataSource.requestReadAuthorization()
@@ -233,11 +302,14 @@ public actor HealthDeltaSyncEngine {
         guard dataSource.isHealthDataAvailable() else { return .unavailable }
         let setup: HealthSetup
         do {
+            let features = try selection(containerStore.loadConfig())
+            guard features.usesHealthSummary else { return .unavailable }
             let request = try await dataSource.readRequestStatus()
+            try checkSelection(features)
             switch request {
             case .unnecessary: setup = .reviewed
             case .shouldRequest:
-                let prior = try anchorStore.loadAnchorData(forKey: Self.workoutAnchorKey) != nil
+                let prior = try anchorStore.loadAnchorData(forKey: features.workoutAnchor) != nil
                 setup = prior ? .reviewChanges : .firstRequest
             default: setup = .unavailable
             }
@@ -300,6 +372,7 @@ public actor HealthDeltaSyncEngine {
     }
 
     public func requestMedicationPerObjectAuthorization() async throws {
+        guard try selection(containerStore.loadConfig()).recovery else { return }
         guard dataSource.isHealthDataAvailable() else {
             throw HealthSyncError.healthKitUnavailable
         }
@@ -335,91 +408,121 @@ public actor HealthDeltaSyncEngine {
     public func recoverDailyReadings() async throws {
         try await reserveRead()
         defer { finishSync() }
+        let config = try containerStore.loadConfig()
+        let features = selection(config)
+        guard features.readsDailyHistory else { return }
         let history = try await dataSource.fetchDailyHistory(
             days: Self.defaultIncrementalForegroundDays, referenceDate: Date(),
-            bodyOutlierDiscovery: try containerStore.loadConfig()?.bodyOutlierDiscovery ?? false
+            bodyOutlierDiscovery: features.recovery && config?.bodyOutlierDiscovery == true
         )
-        try Task.checkCancellation()
-        for day in history.summaries where day.hasReadings {
+        try checkSelection(features)
+        for day in history.summaries where day.scoped(to: features).hasReadings {
             let previous = try containerStore.loadDailySummaries(days: 1, exactDay: day.day).first
-            if previous?.hasReadings != true { try containerStore.saveDailySummary(day) }
+            if previous?.scoped(to: features).hasReadings != true {
+                try containerStore.saveDailySummary(day.scoped(to: features, preserving: previous))
+            }
         }
+    }
+
+    private func importWorkouts(features: BallastFeatures, now: Date) async throws -> [WorkoutDeltaRecord] {
+        guard features.training || features.recovery else { return [] }
+        let key = features.workoutAnchor
+        let batch = try await dataSource.fetchWorkoutDeltas(anchorData: anchorStore.loadAnchorData(forKey: key))
+        try checkSelection(features)
+        let workouts = batch.workouts.filter { workout in
+            features.recovery || WorkoutFinish(workout).map(features.allows) == true
+        }
+        for workout in workouts {
+            try checkSelection(features)
+            try containerStore.saveWorkout(workout)
+            // The dispatcher applies the opt-in date and deduplicates replays by execution UUID.
+            // A later failure reading daily data must never strand a finish behind the anchor.
+            if let webhookDispatcher, let finish = WorkoutFinish(workout), features.allows(finish) {
+                guard await webhookDispatcher.receive(finish, now: now) else {
+                    throw WebhookError.transportFailure("Could not save workout automations. Retry sync after checking storage.")
+                }
+            }
+        }
+        try checkSelection(features)
+        if let next = batch.nextAnchorData {
+            // INVARIANT: Commit the anchor only after every workout delta is atomically written.
+            try anchorStore.saveAnchorData(next, forKey: key)
+        }
+        if features.training && workouts.contains(where: { $0.trainingPlanID != nil }) {
+            // A secondary phone still owns its local Health anchor.
+            _ = try? await inboxProcessor?.processInbox(now: now)
+        }
+        return workouts
+    }
+
+    private func importDaily(features: BallastFeatures, config: BallastConfig?, days: Int?,
+                             background: Bool, now: Date) async throws -> [DailyHealthSummary] {
+        guard features.readsDailyHistory else { return [] }
+        let lookback: Int
+        if let days {
+            lookback = max(1, days)
+        } else if background {
+            lookback = Self.defaultIncrementalBackgroundDays
+        } else {
+            let count = (try? containerStore.loadDailySummaries(days: nil, exactDay: nil).count) ?? 0
+            lookback = count < Self.backfillThresholdDays ? Self.defaultInitialBackfillDays : Self.defaultIncrementalForegroundDays
+        }
+
+        let history = try await dataSource.fetchDailyHistory(
+            days: lookback, referenceDate: now, bodyOutlierDiscovery: features.recovery && config?.bodyOutlierDiscovery == true
+        )
+        try checkSelection(features)
+        var fresh = [DailyHealthSummary]()
+        for day in history.summaries {
+            try checkSelection(features)
+            let current = day.scoped(to: features)
+            let prior = features.recovery && features.nutrition != .off ? nil
+                : try containerStore.loadDailySummaries(days: 1, exactDay: day.day).first
+            guard features.recovery || current.hasReadings || prior?.nutrition != nil else { continue }
+            try containerStore.saveDailySummary(day.scoped(to: features, preserving: prior))
+            fresh.append(current)
+        }
+        // An authorized, empty body read replaces a deleted archive. A skipped read leaves it alone.
+        if features.recovery, let body = history.bodyTrends { try containerStore.saveBodyTrends(body) }
+        return fresh
     }
 
     private func performSync(dailyLookbackDays: Int?, preferBackgroundWebhook: Bool, now: Date) async -> SyncRunOutcome {
         let existingStatus = (try? containerStore.loadSyncStatus()) ?? SyncStatusRecord()
-
-        // Always process pending Watch inbox plans even if HealthKit is unavailable or locked.
-        _ = try? await inboxProcessor?.processInbox(now: now)
-
-        guard dataSource.isHealthDataAvailable() else {
-            let status = buildStatus(
-                previous: existingStatus,
-                startedAt: now,
-                completedAt: now,
-                successAt: existingStatus.lastSuccessAt,
-                error: HealthSyncError.healthKitUnavailable.localizedDescription,
-                wasDatabaseInaccessible: false
-            )
-            try? containerStore.saveSyncStatus(status)
-            return SyncRunOutcome(status: status, syncedWorkouts: [], syncedDailySummaries: [], deferredUntilUnlock: false)
-        }
-
         do {
-            let previousAnchor = try anchorStore.loadAnchorData(forKey: Self.workoutAnchorKey)
-            let batch = try await dataSource.fetchWorkoutDeltas(anchorData: previousAnchor)
-
-            for workout in batch.workouts {
-                try containerStore.saveWorkout(workout)
+            let config = try containerStore.loadConfig()
+            let features = selection(config)
+            guard features.usesHealthSummary else {
+                pendingUnlockRetry = false
+                return SyncRunOutcome(status: existingStatus, syncedWorkouts: [], syncedDailySummaries: [], deferredUntilUnlock: false)
             }
-            if let nextAnchorData = batch.nextAnchorData {
-                // INVARIANT: Commit anchor ONLY after every workout delta is atomically written.
-                try anchorStore.saveAnchorData(nextAnchorData, forKey: Self.workoutAnchorKey)
-            }
-            if batch.workouts.contains(where: { $0.trainingPlanID != nil }) {
-                // A secondary phone still owns its local Health anchor.
-                _ = try? await inboxProcessor?.processInbox(now: now)
-            }
-
-            let resolvedLookbackDays: Int
-            if let explicit = dailyLookbackDays {
-                resolvedLookbackDays = max(1, explicit)
-            } else {
-                let existingDailyCount = (try? containerStore.loadDailySummaries(days: nil, exactDay: nil).count) ?? 0
-                if existingDailyCount < Self.backfillThresholdDays && !preferBackgroundWebhook {
-                    resolvedLookbackDays = Self.defaultInitialBackfillDays
-                } else {
-                    resolvedLookbackDays = preferBackgroundWebhook
-                        ? Self.defaultIncrementalBackgroundDays
-                        : Self.defaultIncrementalForegroundDays
+            // Watch plans can still be reconciled while HealthKit is locked.
+            if features.training { _ = try? await inboxProcessor?.processInbox(now: now) }
+            try checkSelection(features)
+            guard dataSource.isHealthDataAvailable() else { throw HealthSyncError.healthKitUnavailable }
+            let workouts = try await importWorkouts(features: features, now: now)
+            try checkSelection(features)
+            let dailySummaries = try await importDaily(features: features, config: config, days: dailyLookbackDays,
+                                                       background: preferBackgroundWebhook, now: now)
+            var telemetryMetadata: HealthKitTelemetryMetadata?
+            if features.recovery {
+                if let meds = try? await dataSource.fetchMedications(doseLookbackDays: 30, referenceDate: now) {
+                    try checkSelection(features)
+                    try? containerStore.saveMedicationsSnapshot(meds)
                 }
+                telemetryMetadata = await dataSource.fetchTelemetryMetadata(referenceDate: now)
             }
-
-            let history = try await dataSource.fetchDailyHistory(
-                days: resolvedLookbackDays, referenceDate: now,
-                bodyOutlierDiscovery: try containerStore.loadConfig()?.bodyOutlierDiscovery ?? false
-            )
-            try Task.checkCancellation()
-            let dailySummaries = history.summaries
-            for summary in dailySummaries {
-                try containerStore.saveDailySummary(summary)
-            }
-            // An empty authorized result must also replace the previous archive after deletion.
-            try containerStore.saveBodyTrends(history.bodyTrends)
-
-            if let meds = try? await dataSource.fetchMedications(doseLookbackDays: 30, referenceDate: now) {
-                try? containerStore.saveMedicationsSnapshot(meds)
-            }
-            let telemetryMetadata = await dataSource.fetchTelemetryMetadata(referenceDate: now)
-
+            try checkSelection(features)
             pendingUnlockRetry = false
 
             if let webhookDispatcher {
                 _ = await webhookDispatcher.flushQueue(now: now, preferBackground: preferBackgroundWebhook)
-                for workout in batch.workouts {
+                for workout in workouts {
+                    try checkSelection(features)
                     let event = WebhookEventPayload(event: .workoutSynced, timestamp: now, workout: workout)
                     _ = await webhookDispatcher.dispatch(event, preferBackground: preferBackgroundWebhook, now: now)
                 }
+                try checkSelection(features)
                 if let latestDay = dailySummaries.first {
                     let event = WebhookEventPayload(event: .dailyUpdated, timestamp: now, dailySummary: latestDay)
                     _ = await webhookDispatcher.dispatch(event, preferBackground: preferBackgroundWebhook, now: now)
@@ -438,10 +541,12 @@ public actor HealthDeltaSyncEngine {
             try? containerStore.saveSyncStatus(status)
             return SyncRunOutcome(
                 status: status,
-                syncedWorkouts: batch.workouts,
+                syncedWorkouts: workouts,
                 syncedDailySummaries: dailySummaries,
                 deferredUntilUnlock: false
             )
+        } catch is CancellationError {
+            return SyncRunOutcome(status: existingStatus, syncedWorkouts: [], syncedDailySummaries: [], deferredUntilUnlock: false)
         } catch let syncErr as HealthSyncError where syncErr == .databaseInaccessible {
             pendingUnlockRetry = true
             let status = buildStatus(
@@ -520,6 +625,38 @@ public final class LiveHealthKitDataSource: HealthKitDataSource, @unchecked Send
     private let store: HKHealthStore
     private let lock = NSLock()
     private var observerQueries: [HKObserverQuery] = []
+    private var observerGeneration = UUID()
+    private var selection = BallastFeatures(recovery: false, strength: false, running: false)
+    private var features: BallastFeatures { lock.withLock { selection } }
+    public var configuredFeatures: BallastFeatures? { features }
+
+    private func stopObservers(selecting next: BallastFeatures? = nil) -> (UUID, BallastFeatures) {
+        let (generation, selected, previous) = lock.withLock {
+            if let next { selection = next }
+            observerGeneration = UUID()
+            defer { observerQueries.removeAll() }
+            return (observerGeneration, selection, observerQueries)
+        }
+        for query in previous { store.stop(query) }
+        return (generation, selected)
+    }
+
+    private func isCurrent(_ generation: UUID) -> Bool {
+        lock.withLock { observerGeneration == generation }
+    }
+
+    public func configure(features next: BallastFeatures) async {
+        let (generation, _) = stopObservers(selecting: next)
+        #if os(iOS)
+        // HealthKit background subscriptions survive termination, even with no live observer.
+        guard isHealthDataAvailable() else { return }
+        let allowed = BallastHealthKitPermissions.readTypes(for: next)
+        for (type, _) in BallastHealthKitPermissions.observedSampleTypes() where !allowed.contains(type) {
+            guard isCurrent(generation) else { return }
+            try? await store.disableBackgroundDelivery(for: type)
+        }
+        #endif
+    }
 
     public init(store: HKHealthStore = HKHealthStore()) {
         self.store = store
@@ -530,17 +667,22 @@ public final class LiveHealthKitDataSource: HealthKitDataSource, @unchecked Send
     }
 
     public func readRequestStatus() async throws -> HKAuthorizationRequestStatus {
-        try await store.statusForAuthorizationRequest(toShare: [], read: BallastHealthKitPermissions.readTypes())
+        let read = BallastHealthKitPermissions.readTypes(for: features)
+        guard !read.isEmpty else { return .unknown }
+        return try await store.statusForAuthorizationRequest(toShare: [], read: read)
     }
 
     public func requestReadAuthorization() async throws {
         guard HKHealthStore.isHealthDataAvailable() else {
             throw HealthSyncError.healthKitUnavailable
         }
-        try await store.requestAuthorization(toShare: [], read: BallastHealthKitPermissions.readTypes())
+        let read = BallastHealthKitPermissions.readTypes(for: features)
+        guard !read.isEmpty else { return }
+        try await store.requestAuthorization(toShare: [], read: read)
     }
 
     public func requestMedicationPerObjectAuthorization() async throws {
+        guard features.recovery else { return }
         guard HKHealthStore.isHealthDataAvailable() else {
             throw HealthSyncError.healthKitUnavailable
         }
@@ -558,32 +700,37 @@ public final class LiveHealthKitDataSource: HealthKitDataSource, @unchecked Send
             throw HealthSyncError.healthKitUnavailable
         }
 
-        let existing = lock.withLock { () -> [HKObserverQuery] in
-            let current = observerQueries
-            observerQueries.removeAll()
-            return current
-        }
-        for query in existing {
-            store.stop(query)
-        }
-
+        let (generation, selected) = stopObservers()
         var enabledAny = false
-        for (sampleType, frequency) in BallastHealthKitPermissions.observedSampleTypes() {
-            let query = HKObserverQuery(sampleType: sampleType, predicate: nil) { _, completionHandler, error in
-                guard error == nil else { completionHandler(); return }
+        let allowed = BallastHealthKitPermissions.readTypes(for: selected)
+        for (sampleType, frequency) in BallastHealthKitPermissions.observedSampleTypes() where allowed.contains(sampleType) {
+            let predicate = sampleType == HKObjectType.workoutType() ? selected.workoutPredicate : nil
+            let query = HKObserverQuery(sampleType: sampleType, predicate: predicate) { [weak self] _, completionHandler, error in
+                guard let self, error == nil else { completionHandler(); return }
                 // HealthKit supplies an escaping, unannotated block. Only this task owns it.
                 nonisolated(unsafe) let finish = completionHandler
                 Task {
-                    await onChange()
+                    if isCurrent(generation) { await onChange() }
                     finish()
                 }
             }
-            store.execute(query)
-            lock.withLock { observerQueries.append(query) }
+            let started = lock.withLock {
+                guard observerGeneration == generation else { return false }
+                observerQueries.append(query)
+                store.execute(query)
+                return true
+            }
+            guard started else { return false }
 
             #if os(iOS)
             do {
                 try await store.enableBackgroundDelivery(for: sampleType, frequency: frequency)
+                guard isCurrent(generation) else {
+                    if !BallastHealthKitPermissions.readTypes(for: features).contains(sampleType) {
+                        try? await store.disableBackgroundDelivery(for: sampleType)
+                    }
+                    return false
+                }
                 enabledAny = true
             } catch {
                 // Keep observer active in foreground even if one type declines background delivery.
@@ -598,6 +745,8 @@ public final class LiveHealthKitDataSource: HealthKitDataSource, @unchecked Send
             throw HealthSyncError.healthKitUnavailable
         }
 
+        let selected = features
+        guard selected.training || selected.recovery else { return WorkoutDeltaBatch(workouts: [], nextAnchorData: anchorData) }
         let startingAnchor: HKQueryAnchor?
         if let anchorData {
             startingAnchor = try NSKeyedUnarchiver.unarchivedObject(ofClass: HKQueryAnchor.self, from: anchorData)
@@ -605,13 +754,15 @@ public final class LiveHealthKitDataSource: HealthKitDataSource, @unchecked Send
             startingAnchor = nil
         }
 
-        let (workouts, deleted, nextAnchor) = try await executeAnchoredWorkoutQuery(anchor: startingAnchor)
+        let (workouts, deleted, nextAnchor) = try await executeAnchoredWorkoutQuery(anchor: startingAnchor, predicate: selected.workoutPredicate)
+        guard features == selected else { throw CancellationError() }
         let effortOverrides = await queryMostRelevantWorkoutEfforts(for: workouts)
         var records: [WorkoutDeltaRecord] = []
         for workout in workouts {
             try Task.checkCancellation()
-            let planID = try? await workout.workoutPlan?.id
-            records.append(mapWorkout(workout, effortOverride: effortOverrides[workout.uuid], trainingPlanID: planID))
+            guard features == selected else { throw CancellationError() }
+            let planID = (try? await workout.workoutPlan?.id) ?? WatchRunPlan.planID(in: workout)
+            records.append(mapWorkout(workout, features: selected, effortOverride: effortOverrides[workout.uuid], trainingPlanID: planID))
         }
         let archivedAnchor = try NSKeyedArchiver.archivedData(withRootObject: nextAnchor, requiringSecureCoding: true)
         return WorkoutDeltaBatch(
@@ -625,6 +776,7 @@ public final class LiveHealthKitDataSource: HealthKitDataSource, @unchecked Send
         guard HKHealthStore.isHealthDataAvailable() else { return nil }
         guard #available(iOS 26.0, macOS 26.0, watchOS 26.0, *) else { return nil }
 
+        guard features.recovery else { return nil }
         let annotatedDescriptor = HKUserAnnotatedMedicationQueryDescriptor()
         let annotated = (try? await annotatedDescriptor.result(for: store)) ?? []
         var nameByConcept: [HKHealthConceptIdentifier: String] = [:]
@@ -677,6 +829,7 @@ public final class LiveHealthKitDataSource: HealthKitDataSource, @unchecked Send
     public func fetchTelemetryMetadata(referenceDate: Date) async -> HealthKitTelemetryMetadata {
         guard HKHealthStore.isHealthDataAvailable() else { return HealthKitTelemetryMetadata() }
 
+        guard features.recovery else { return HealthKitTelemetryMetadata() }
         var earliestCap: Date?
         var truncatedDays: Int?
         var watchMaxHR: Double?
@@ -744,6 +897,23 @@ public final class LiveHealthKitDataSource: HealthKitDataSource, @unchecked Send
         let startWindow = calendar.date(byAdding: .day, value: -(max(1, days) - 1), to: todayStart) ?? todayStart
         let endWindow = calendar.date(byAdding: .day, value: 1, to: todayStart) ?? referenceDate
 
+        let selected = features
+        guard selected.recovery else {
+            var summaries: [DailyHealthSummary] = []
+            if selected.readsDailyHistory {
+                for offset in 0..<max(1, days) {
+                    try Task.checkCancellation()
+                    guard features == selected else { throw CancellationError() }
+                    guard let start = calendar.date(byAdding: .day, value: -offset, to: todayStart),
+                          let end = calendar.date(byAdding: .day, value: 1, to: start) else { continue }
+                    let food = try await queryNutrition(mode: selected.nutrition, start: start, end: end)
+                    summaries.append(DailyHealthSummary(day: BulkheadHealthCodec.dayString(from: start),
+                                                        updatedAt: referenceDate, nutrition: food))
+                }
+            }
+            return DailyHealthBatch(summaries: summaries)
+        }
+
         // The body filter needs the entire authorized archive, even on a three-day observer wake.
         async let weights = queryBodySamples(.weight)
         async let fats = queryBodySamples(.bodyFatPercentage)
@@ -755,12 +925,14 @@ public final class LiveHealthKitDataSource: HealthKitDataSource, @unchecked Send
             dailyStart: startWindow, generatedAt: referenceDate, enabled: bodyOutlierDiscovery
         )
 
+        guard features == selected else { throw CancellationError() }
         let sleepByNight = (try? await querySleepByNight(from: startWindow.addingTimeInterval(-12 * 3600), to: endWindow)) ?? [:]
         let menstrualDays = (try? await queryMenstrualFlowDays(from: startWindow.addingTimeInterval(-21 * 86400), to: endWindow)) ?? []
 
         var summaries: [DailyHealthSummary] = []
         for offset in 0..<max(1, days) {
             try Task.checkCancellation()
+            guard features == selected else { throw CancellationError() }
             guard let dayStart = calendar.date(byAdding: .day, value: -offset, to: todayStart),
                   let dayEnd = calendar.date(byAdding: .day, value: 1, to: dayStart) else {
                 continue
@@ -795,12 +967,7 @@ public final class LiveHealthKitDataSource: HealthKitDataSource, @unchecked Send
             async let exerciseMin = queryCumulativeSum(.exerciseTime, start: dayStart, end: dayEnd)
             async let distanceM = queryCumulativeSum(.distance, start: dayStart, end: dayEnd)
 
-            async let dietEnergy = queryCumulativeSum(.dietaryEnergy, start: dayStart, end: dayEnd)
-            async let dietProtein = queryCumulativeSum(.dietaryProtein, start: dayStart, end: dayEnd)
-            async let dietCarbs = queryCumulativeSum(.dietaryCarbohydrates, start: dayStart, end: dayEnd)
-            async let dietFat = queryCumulativeSum(.dietaryFatTotal, start: dayStart, end: dayEnd)
-            async let dietFiber = queryCumulativeSum(.dietaryFiber, start: dayStart, end: dayEnd)
-            async let dietWater = queryCumulativeSum(.dietaryWater, start: dayStart, end: dayEnd)
+            async let nutrition = queryNutrition(mode: selected.nutrition, start: dayStart, end: dayEnd)
 
             let hrvSelection = await nocturnalHRV
             let cycleHint = Self.inferCyclePhaseHint(forDayStart: dayStart, menstrualDayStarts: menstrualDays, calendar: calendar)
@@ -833,15 +1000,6 @@ public final class LiveHealthKitDataSource: HealthKitDataSource, @unchecked Send
                 standHours: nil
             )
 
-            let nutrition = NutritionSummary(
-                energyKcal: await dietEnergy,
-                proteinGrams: await dietProtein,
-                carbohydratesGrams: await dietCarbs,
-                fatGrams: await dietFat,
-                fiberGrams: await dietFiber,
-                waterMilliliters: await dietWater
-            )
-
             let summary = DailyHealthSummary(
                 day: dayKey,
                 updatedAt: referenceDate,
@@ -849,7 +1007,7 @@ public final class LiveHealthKitDataSource: HealthKitDataSource, @unchecked Send
                 recovery: recovery.isEmpty ? nil : recovery,
                 activity: activity.isEmpty ? nil : activity,
                 bodyComposition: body.measured(on: dayStart),
-                nutrition: nutrition.isEmpty ? nil : nutrition
+                nutrition: try await nutrition
             )
             summaries.append(summary)
         }
@@ -860,12 +1018,12 @@ public final class LiveHealthKitDataSource: HealthKitDataSource, @unchecked Send
     // MARK: - Anchored Workout Extraction (HKWorkout.workoutActivities + Events + Running Dynamics)
 
     private func executeAnchoredWorkoutQuery(
-        anchor: HKQueryAnchor?
+        anchor: HKQueryAnchor?, predicate: NSPredicate?
     ) async throws -> ([HKWorkout], [HKDeletedObject], HKQueryAnchor) {
         try await withCheckedThrowingContinuation { continuation in
             let query = HKAnchoredObjectQuery(
                 type: HKObjectType.workoutType(),
-                predicate: nil,
+                predicate: predicate,
                 anchor: anchor,
                 limit: HKObjectQueryNoLimit
             ) { _, samples, deletedObjects, newAnchor, error in
@@ -917,6 +1075,7 @@ public final class LiveHealthKitDataSource: HealthKitDataSource, @unchecked Send
 
     private func mapWorkout(
         _ workout: HKWorkout,
+        features: BallastFeatures,
         effortOverride: (score: Double, source: String)? = nil,
         trainingPlanID: UUID? = nil
     ) -> WorkoutDeltaRecord {
@@ -936,12 +1095,13 @@ public final class LiveHealthKitDataSource: HealthKitDataSource, @unchecked Send
 
         let hrType = HealthMetricKind.heartRate.quantityType
         let energyType = HealthMetricKind.activeEnergy.quantityType
-        let distanceType = HealthActivityTypeMapper.distanceQuantityType(for: workout.workoutActivityType)
-        let speedType = HealthMetricKind.runningSpeed.quantityType
-        let powerType = HealthMetricKind.runningPower.quantityType
-        let strideType = HealthMetricKind.runningStrideLength.quantityType
-        let gctType = HealthMetricKind.runningGroundContact.quantityType
-        let voType = HealthMetricKind.runningVerticalOscillation.quantityType
+        let readsDistance = features.recovery || features.running
+        let distanceType = readsDistance ? HealthActivityTypeMapper.distanceQuantityType(for: workout.workoutActivityType) : nil
+        let speedType = features.running ? HealthMetricKind.runningSpeed.quantityType : nil
+        let powerType = features.running ? HealthMetricKind.runningPower.quantityType : nil
+        let strideType = features.running ? HealthMetricKind.runningStrideLength.quantityType : nil
+        let gctType = features.running ? HealthMetricKind.runningGroundContact.quantityType : nil
+        let voType = features.running ? HealthMetricKind.runningVerticalOscillation.quantityType : nil
         let effortType = HealthMetricKind.workoutEffortScore.quantityType
         let estEffortType = HealthMetricKind.estimatedWorkoutEffortScore.quantityType
 
@@ -993,7 +1153,7 @@ public final class LiveHealthKitDataSource: HealthKitDataSource, @unchecked Send
         // Extract true per-lap / per-interval workoutActivities splits.
         let segments: [WorkoutSegmentRecord] = workout.workoutActivities.map { activity in
             let segType = activity.workoutConfiguration.activityType
-            let segDistType = HealthActivityTypeMapper.distanceQuantityType(for: segType)
+            let segDistType = readsDistance ? HealthActivityTypeMapper.distanceQuantityType(for: segType) : nil
             let segDistance = segDistType.flatMap { activity.statistics(for: $0)?.sumQuantity()?.doubleValue(for: .meter()) }
             let segEnergy = energyType.flatMap { activity.statistics(for: $0)?.sumQuantity()?.doubleValue(for: .kilocalorie()) }
             let segHR = hrType.flatMap { activity.statistics(for: $0)?.averageQuantity()?.doubleValue(for: HealthMetricKind.heartRate.unit) }
@@ -1052,6 +1212,38 @@ public final class LiveHealthKitDataSource: HealthKitDataSource, @unchecked Send
     }
 
     // MARK: - Daily Metric Query Helpers
+
+    private func queryNutrition(mode: BallastFeatures.Nutrition, start: Date, end: Date) async throws -> NutritionSummary? {
+        guard mode != .off else { return nil }
+        return try await withThrowingTaskGroup(of: (HealthMetricKind, [String: Double]).self) { group in
+            for metric in BallastHealthKitPermissions.dietaryMetrics {
+                group.addTask { [self] in
+                    guard features.nutrition == mode else { throw CancellationError() }
+                    guard let type = metric.quantityType else { return (metric, [:]) }
+                    let window = HKQuery.predicateForSamples(withStart: start, end: end, options: .strictStartDate)
+                    let predicate = mode == .points ? NSCompoundPredicate(andPredicateWithSubpredicates: [
+                        window, HKQuery.predicateForObjects(from: HKSource.default())
+                    ]) : window
+                    let query = HKStatisticsQueryDescriptor(predicate: .quantitySample(type: type, predicate: predicate),
+                                                            options: [.cumulativeSum, .separateBySource])
+                    var totals = [String: Double]()
+                    do {
+                        if let stats = try await query.result(for: store) {
+                            for source in stats.sources ?? [] {
+                                totals[source.bundleIdentifier] = stats.sumQuantity(for: source)?.doubleValue(for: metric.unit)
+                            }
+                        }
+                    } catch let error as HKError where error.code == .errorNoData { }
+                    return (metric, totals)
+                }
+            }
+            var writers = [String: [HealthMetricKind: Double]]()
+            for try await (metric, totals) in group {
+                for (id, value) in totals { writers[id, default: [:]][metric] = value }
+            }
+            return NutritionSummary.select(writers: writers, local: HKSource.default().bundleIdentifier, mode: mode)
+        }
+    }
 
     private func queryCumulativeSum(_ metric: HealthMetricKind, start: Date, end: Date) async -> Double? {
         guard let qt = metric.quantityType else { return nil }

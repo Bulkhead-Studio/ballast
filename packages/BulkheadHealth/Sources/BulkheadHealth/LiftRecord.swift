@@ -88,7 +88,32 @@ public struct LiftRow: Codable, Equatable, Identifiable, Sendable {
     public fileprivate(set) var performance: SetPerformance?
 }
 
+// Sort favorites so an offline replay has the same digest as the original picker selection.
+public struct LiftLibrarySelection: Codable, Equatable, Sendable {
+    let custom: [LiftVariant]
+    let stations: [GymStation]
+    let favorites: [String]
+
+    public init(_ library: StrengthLibrary) {
+        custom = library.custom
+        stations = library.stations
+        favorites = library.favorites.sorted()
+    }
+
+    func validated(previous: StrengthLibrary) throws -> StrengthLibrary {
+        var library = StrengthLibrary()
+        library.custom = custom
+        library.stations = stations
+        library.favorites = Set(favorites)
+        try library.validate(previous: previous)
+        return library
+    }
+}
+
 public enum LiftAction: Codable, Equatable, Sendable {
+    case startEmpty(timeZone: String, health: Bool), startWithHealth
+    case exercise(index: Int?, target: StrengthExercise, library: LiftLibrarySelection?)
+    case reorder([Int])
     case recordSet(LiftSetID, SetPerformance), skipSet(LiftSetID), restoreSkip(UUID)
     case prepareWatch(UUID), setWatchAside
     case start, record(SetPerformance), skip, swap(StrengthExercise), correct(UUID, SetPerformance)
@@ -125,7 +150,19 @@ public struct LiftRecord: Codable, Equatable, Identifiable, Sendable {
     public internal(set) var setAside: Bool?
     public var active: Bool { finishedAt == nil && setAside != true }
     private var restEnded: Bool?
+    public private(set) var recordsHealth: Bool?
+    // Slot indices are permanent. Reordering a workout must never reinterpret a confirmed row.
     public let plan: [StrengthExercise]
+    private var additions: [StrengthExercise]?
+    private var order: [Int]?
+    public var liveExercises: [StrengthExercise] {
+        (plan + (additions ?? [])).enumerated().map { replacements[$0.offset] ?? $0.element }
+    }
+    public var executionOrder: [Int] { order ?? Array(0..<(plan.count + (additions?.count ?? 0))) }
+    public var orderedExercises: [StrengthExercise] {
+        let exercises = liveExercises
+        return executionOrder.map { exercises[$0] }
+    }
     public private(set) var rows: [LiftRow] = []
     public private(set) var finishedAt: Date?
     public private(set) var workoutEffort: Int?
@@ -149,13 +186,21 @@ public struct LiftRecord: Codable, Equatable, Identifiable, Sendable {
         }
         self.startedAt = now
         self.plan = plan
+        switch operation.action {
+        case .startWithHealth: recordsHealth = true
+        case .startEmpty(_, let health): recordsHealth = health
+        default: break
+        }
     }
 
     public func canRestore(_ row: LiftRow) -> Bool {
-        guard finishedAt == nil, row.performance == nil, plan.indices.contains(row.index) else { return false }
-        let active = replacements[row.index] ?? plan[row.index]
-        if row.plannedWarmup == true { return (active.warmups?.count ?? 0) >= row.round }
-        return active == row.exercise
+        guard finishedAt == nil, row.performance == nil, executionOrder.contains(row.index) else { return false }
+        let active = liveExercises[row.index]
+        let prior = row.exercise
+        guard active.variantID == prior.variantID, active.name == prior.name,
+              active.stationID == prior.stationID, active.unit == prior.unit,
+              (active.pairTotal == true) == (prior.pairTotal == true) else { return false }
+        return row.round <= (row.plannedWarmup == true ? (active.warmups?.count ?? 0) : active.sets)
     }
 
     public var next: LiftTarget? { pending(firstOnly: true).first }
@@ -166,14 +211,16 @@ public struct LiftRecord: Codable, Equatable, Identifiable, Sendable {
         let resolved = Set(rows.compactMap(\.position))
         var targets: [LiftTarget] = []
         var groups = Set<String>()
-        for i in plan.indices {
+        let exercises = liveExercises
+        let sequence = executionOrder
+        for i in sequence {
             var indices = [i]
-            if let group = plan[i].group, !group.isEmpty {
+            if let group = exercises[i].group, !group.isEmpty {
                 guard groups.insert(group).inserted else { continue }
-                indices = plan.indices.filter { plan[$0].group == group }
+                indices = sequence.filter { exercises[$0].group == group }
             }
             for j in indices {
-                let exercise = replacements[j] ?? plan[j]
+                let exercise = exercises[j]
                 for (offset, warmup) in (exercise.warmups ?? []).enumerated() {
                     let id = LiftSetID(index: j, round: offset + 1, warmup: true)
                     if resolved.contains(id) { continue }
@@ -188,12 +235,12 @@ public struct LiftRecord: Codable, Equatable, Identifiable, Sendable {
                     if firstOnly { return targets }
                 }
             }
-            let rounds = indices.map { plan[$0].sets }.max() ?? 0
+            let rounds = indices.map { exercises[$0].sets }.max() ?? 0
             for round in 0..<rounds {
-                for j in indices where round < plan[j].sets {
+                for j in indices where round < exercises[j].sets {
                     let id = LiftSetID(index: j, round: round + 1, warmup: false)
                     if resolved.contains(id) { continue }
-                    targets.append(.init(id: id, exercise: replacements[j] ?? plan[j]))
+                    targets.append(.init(id: id, exercise: exercises[j]))
                     if firstOnly { return targets }
                 }
             }
@@ -224,7 +271,37 @@ public struct LiftRecord: Codable, Equatable, Identifiable, Sendable {
         let invalid = TrainingError.conflict("lift", "The set changed. Reopen the lift and check the last result.")
         guard owner == actor, receipts.count < 50_000 else { throw invalid }
         switch op.action {
-        case .start, .prepareWatch, .setWatchAside, .discardEmpty: throw invalid
+        case .start, .startWithHealth, .startEmpty, .prepareWatch, .setWatchAside, .discardEmpty: throw invalid
+        case .exercise(let index, let target, _):
+            guard active, owner == .phone else { throw invalid }
+            try library.validate(target)
+            if let index {
+                guard executionOrder.contains(index) else { throw invalid }
+                for row in rows where row.index == index {
+                    guard let position = row.position else { continue }
+                    let count = position.warmup ? (target.warmups?.count ?? 0) : target.sets
+                    guard position.round <= count else {
+                        throw TrainingError.invalid("sets", "Keep all logged and skipped sets in this workout.")
+                    }
+                }
+                replacements[index] = target
+            } else {
+                let index = liveExercises.count
+                guard index < 64 else { throw TrainingError.invalid("exercises", "Use up to 64 exercises.") }
+                additions = (additions ?? []) + [target]
+                order?.append(index)
+            }
+            undo = nil
+            updateRest()
+        case .reorder(let indices):
+            guard active, owner == .phone, Set(indices).count == indices.count,
+                  Set(indices).isSubset(of: Set(executionOrder)),
+                  rows.allSatisfy({ indices.contains($0.index) }) else {
+                throw TrainingError.invalid("order", "Keep exercises with logged or skipped sets.")
+            }
+            order = indices
+            undo = nil
+            updateRest()
         case .record, .recordSet, .skip, .skipSet:
             let pending: LiftTarget?
             switch op.action {
@@ -256,7 +333,7 @@ public struct LiftRecord: Codable, Equatable, Identifiable, Sendable {
             if prior != next?.id { updateRest() }
             undo = nil
         case .swap(var exercise):
-            guard let target = next, exercise.variantID != nil else { throw invalid }
+            guard active, let target = next, exercise.variantID != nil else { throw invalid }
             exercise.sets = target.exercise.sets
             exercise.group = target.exercise.group
             // Do not import the replacement's previous warm-up plan into an active lift.
@@ -319,16 +396,32 @@ extension TrainingEntry {
 extension TrainingCalendar {
     mutating func performLift(_ op: LiftOperation, now: Date) throws {
         let conflict = TrainingError.conflict("lift", "The lift changed. Check the recorded work before continuing.")
-        guard let i = entries.firstIndex(where: { $0.id == op.sessionID }), entries[i].slot.isStrength else { throw conflict }
+        let existing = entries.firstIndex(where: { $0.id == op.sessionID })
         let digest = try op.digest()
-        if let old = entries[i].lift?.receipts[op.id.uuidString] {
+        if let i = existing, let old = entries[i].lift?.receipts[op.id.uuidString] {
             guard old == digest else { throw conflict }
             return
         }
         guard op.revision == revision else { throw conflict }
+        if case .startEmpty(let zoneID, _) = op.action {
+            guard existing == nil, let zone = TimeZone(identifier: zoneID),
+                  !entries.contains(where: { $0.lift?.active == true || $0.lift?.id == op.id }) else { throw conflict }
+            let slot = TrainingSlot(id: op.sessionID, day: BulkheadHealthCodec.dayString(from: now, timeZone: zone),
+                                    timeZone: zoneID, title: "Open Lift", activity: "strength_training", indoor: true)
+            var entry = TrainingEntry(slot: slot)
+            entry.pinned = true
+            entry.delivery = .notApplicable
+            entry.lift = LiftRecord(operation: op, plan: [], now: now)
+            entry.lift?.receipts[op.id.uuidString] = digest
+            entries.append(entry)
+            revision += 1
+            undo = nil
+            return
+        }
+        guard let i = existing, entries[i].slot.isStrength else { throw conflict }
         var entry = entries[i]
         switch op.action {
-        case .start, .prepareWatch:
+        case .start, .startWithHealth, .prepareWatch:
             guard entry.status == .planned, entry.lift == nil, !entry.slot.exercises.isEmpty,
                   !entries.contains(where: { $0.lift?.id == op.id || $0.lift?.active == true }) else {
                 throw TrainingError.conflict("start", "Resume or finish the active lift first.")
@@ -344,10 +437,21 @@ extension TrainingCalendar {
             guard let log = entry.lift, log.owner == .phone, log.finishedAt == nil, !log.rows.contains(where: { $0.performance != nil }) else {
                 throw conflict
             }
+            if entry.slot.exercises.isEmpty {
+                entries.remove(at: i)
+                revision += 1
+                undo = nil
+                return
+            }
             entry.lift = nil
         default:
             guard var log = entry.lift else { throw conflict }
-            try log.apply(op, library: strengthLibrary, now: now)
+            var selected: StrengthLibrary?
+            if case .exercise(_, _, let edits) = op.action {
+                selected = try edits?.validated(previous: strengthLibrary)
+            }
+            try log.apply(op, library: selected ?? strengthLibrary, now: now)
+            if let selected { library = selected }
             entry.lift = log
             if log.finishedAt != nil { entry.status = .completed }
         }
@@ -360,22 +464,27 @@ extension TrainingCalendar {
 
 extension LiftRecord {
     func matches(_ entry: TrainingEntry) -> Bool {
-        guard (owner == .watch) == (watchID != nil), setAside != true || owner == .watch, entry.slot.isStrength, plan == entry.slot.exercises,
+        let exercises = liveExercises
+        let indices = Set(executionOrder)
+        guard owner == .phone || (additions == nil && order == nil && recordsHealth == nil),
+              exercises.count <= 64, exercises.allSatisfy({ (1...100).contains($0.sets) && ($0.warmups?.count ?? 0) <= 12 }),
+              indices.count == executionOrder.count, indices.isSubset(of: Set(exercises.indices)),
+              (owner == .watch) == (watchID != nil), setAside != true || owner == .watch, entry.slot.isStrength, plan == entry.slot.exercises,
               entry.status == (finishedAt == nil ? .planned : .completed),
               Set(rows.map(\.id)).count == rows.count,
               Set(rows.compactMap(\.position)).count == rows.compactMap(\.position).count,
               rows.allSatisfy({ row in
-                  guard plan.indices.contains(row.index), (1...100).contains(row.round) else { return false }
+                  guard indices.contains(row.index), (1...100).contains(row.round) else { return false }
                   if row.plannedWarmup == true {
-                      return row.round <= (plan[row.index].warmups?.count ?? 0) && row.performance?.warmup != false
+                      return row.round <= (row.exercise.warmups?.count ?? 0) && row.performance?.warmup != false
                   }
-                  return row.round <= plan[row.index].sets
+                  return row.position == nil || row.round <= exercises[row.index].sets
               }),
-              replacements.keys.allSatisfy(plan.indices.contains) else { return false }
+              replacements.keys.allSatisfy(exercises.indices.contains) else { return false }
         switch undo {
         case .removeLast: return !rows.isEmpty && finishedAt == nil
         case .correct(let i, _): return rows.indices.contains(i)
-        case .swap(let i, _): return plan.indices.contains(i) && finishedAt == nil
+        case .swap(let i, _): return indices.contains(i) && finishedAt == nil
         case nil: return true
         }
     }

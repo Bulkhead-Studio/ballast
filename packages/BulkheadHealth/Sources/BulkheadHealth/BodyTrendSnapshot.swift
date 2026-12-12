@@ -1,4 +1,4 @@
-// BodyTrendSnapshot — Replaceable daily body trends for Ballast and Telegraph.
+// BodyTrendSnapshot — Replaceable daily body trends for Ballast and Ballast MCP.
 // INVARIANT: Raw Health samples, identities and Journal associations never enter this file.
 // WHY: One daily aggregate per metric is enough to replay Tare's filter for another mode or date.
 

@@ -1,6 +1,6 @@
 // ContainerFileStore — Coordinated atomic JSON storage for the Bulkhead iCloud Ubiquity Container.
 // INVARIANT: All reads and writes go through NSFileCoordinator + atomic replacement so iPhone
-// Ballast, Gram, and Mac telegraph-mcp never observe partial writes or clobber concurrent files.
+// Ballast and Mac ballast-mcp never observe partial writes or clobber concurrent files.
 // WHY: Single zero-server persistence seam bridging iOS HealthKit deltas, config, journal, and MCP agents.
 
 import Foundation
@@ -14,15 +14,13 @@ public enum ContainerStoreError: Error, LocalizedError, Sendable {
     case invalidWorkoutID(String)
     case workoutNotFound(UUID)
     case mealNotFound(UUID)
-    case dietaryEntryNotFound(UUID)
 
     public var errorDescription: String? {
         switch self {
         case .coordinationFailed(let reason): return "File coordination failed: \(reason)"
         case .invalidWorkoutID(let raw): return "Invalid workout UUID: \(raw)"
         case .workoutNotFound(let id): return "Planned workout not found: \(id.uuidString)"
-        case .mealNotFound(let id): return "Planned Gram meal not found: \(id.uuidString)"
-        case .dietaryEntryNotFound(let id): return "Planned dietary entry not found: \(id.uuidString)"
+        case .mealNotFound(let id): return "Planned meal not found: \(id.uuidString)"
         }
     }
 }
@@ -43,10 +41,6 @@ public protocol HealthContainerStore: Sendable {
     func loadGramMeals(status: PlannedGramMealStatus?) throws -> [PlannedGramMeal]
     func loadGramMeal(id: UUID) throws -> PlannedGramMeal?
     func deleteGramMeal(id: UUID) throws
-    func saveDietaryEntry(_ entry: PlannedDietaryEntry) throws
-    func loadDietaryEntries(status: PlannedDietaryEntryStatus?) throws -> [PlannedDietaryEntry]
-    func loadDietaryEntry(id: UUID) throws -> PlannedDietaryEntry?
-    func deleteDietaryEntry(id: UUID) throws
     func saveConfig(_ config: BallastConfig) throws
     func loadConfig() throws -> BallastConfig?
     func saveJournalEntry(_ entry: JournalEntry) throws
@@ -301,51 +295,6 @@ public final class CoordinatedContainerFileStore: HealthContainerStore, @uncheck
 
     public func deleteGramMeal(id: UUID) throws {
         let fileURL = directoryURL(BulkheadContainerLayout.gramMealsInboxDirectory)
-            .appendingPathComponent("\(id.uuidString.lowercased()).json")
-        try deleteFile(at: fileURL)
-    }
-
-    // MARK: - Option B Raw-Macro Dietary Entries Inbox
-
-    public func saveDietaryEntry(_ entry: PlannedDietaryEntry) throws {
-        let dir = directoryURL(BulkheadContainerLayout.dietaryEntriesInboxDirectory)
-        let fileURL = dir.appendingPathComponent("\(entry.id.uuidString.lowercased()).json")
-        try writeJSON(entry, to: fileURL)
-    }
-
-    public func loadDietaryEntries(status: PlannedDietaryEntryStatus? = nil) throws -> [PlannedDietaryEntry] {
-        let dir = directoryURL(BulkheadContainerLayout.dietaryEntriesInboxDirectory)
-        let files = try listJSONFiles(in: dir)
-        let decoder = BulkheadHealthCodec.makeDecoder()
-
-        var entries: [PlannedDietaryEntry] = []
-        entries.reserveCapacity(files.count)
-        for file in files {
-            if let data = try readData(from: file),
-               let entry = try? decoder.decode(PlannedDietaryEntry.self, from: data) {
-                if let status, entry.status != status { continue }
-                entries.append(entry)
-            }
-        }
-        entries.sort { lhs, rhs in
-            if lhs.dateString != rhs.dateString { return lhs.dateString < rhs.dateString }
-            let lDate = lhs.createdAt ?? lhs.updatedAt ?? .distantPast
-            let rDate = rhs.createdAt ?? rhs.updatedAt ?? .distantPast
-            if lDate != rDate { return lDate < rDate }
-            return lhs.id.uuidString < rhs.id.uuidString
-        }
-        return entries
-    }
-
-    public func loadDietaryEntry(id: UUID) throws -> PlannedDietaryEntry? {
-        let fileURL = directoryURL(BulkheadContainerLayout.dietaryEntriesInboxDirectory)
-            .appendingPathComponent("\(id.uuidString.lowercased()).json")
-        guard let data = try readData(from: fileURL) else { return nil }
-        return try BulkheadHealthCodec.makeDecoder().decode(PlannedDietaryEntry.self, from: data)
-    }
-
-    public func deleteDietaryEntry(id: UUID) throws {
-        let fileURL = directoryURL(BulkheadContainerLayout.dietaryEntriesInboxDirectory)
             .appendingPathComponent("\(id.uuidString.lowercased()).json")
         try deleteFile(at: fileURL)
     }

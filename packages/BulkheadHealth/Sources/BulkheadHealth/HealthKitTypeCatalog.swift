@@ -1,6 +1,5 @@
 // HealthKitTypeCatalog — Canonical HealthKit type, unit, sleep stage, and activity mappers.
-// INVARIANT: Ported and expanded from legacy Vitality DataTypes; covers recovery, workouts,
-// running dynamics, Tare body composition, Gram dietary macros, and Phase 2 effort scores.
+// INVARIANT: Bulk permissions and background observers follow the same enabled features.
 // WHY: Keeps HealthKit identifier/unit tables in one auditable module across Ballast and tests.
 
 import Foundation
@@ -27,7 +26,7 @@ public enum HealthMetricKind: String, CaseIterable, Sendable {
     case exerciseTime = "exercise-time"
     case distance = "distance"
 
-    // Body Composition (Tare)
+    // Body Composition
     case weight = "weight"
     case bmi = "bmi"
     case height = "height"
@@ -35,7 +34,7 @@ public enum HealthMetricKind: String, CaseIterable, Sendable {
     case leanBodyMass = "lean-body-mass"
     case waistCircumference = "waist-circumference"
 
-    // Dietary Nutrition (Gram)
+    // Dietary Nutrition
     case dietaryEnergy = "dietary-energy"
     case dietaryProtein = "dietary-protein"
     case dietaryCarbohydrates = "dietary-carbohydrates"
@@ -242,32 +241,44 @@ public enum HealthActivityTypeMapper: Sendable {
 }
 
 public enum BallastHealthKitPermissions: Sendable {
-    public static func readTypes() -> Set<HKObjectType> {
+    static let dietaryMetrics: [HealthMetricKind] = [
+        .dietaryEnergy, .dietaryProtein, .dietaryCarbohydrates, .dietaryFatTotal, .dietaryFiber, .dietaryWater
+    ]
+
+    public static func readTypes(for features: BallastFeatures) -> Set<HKObjectType> {
+        guard features.usesHealthSummary else { return [] }
         var types = Set<HKObjectType>()
-        for metric in HealthMetricKind.allCases {
-            if let qt = metric.quantityType {
-                types.insert(qt)
-            }
+        var metrics = [HealthMetricKind]()
+        if features.recovery || features.training {
+            types.insert(HKObjectType.workoutType())
+            metrics += [.heartRate, .activeEnergy, .workoutEffortScore, .estimatedWorkoutEffortScore]
         }
+        if features.recovery || features.running { metrics.append(.distance) }
+        if features.running {
+            metrics += [.runningSpeed, .runningPower, .runningStrideLength, .runningGroundContact, .runningVerticalOscillation]
+        }
+        if features.nutrition != .off { metrics += dietaryMetrics }
+        if features.recovery {
+            metrics += [.hrv, .restingHeartRate, .vo2max, .respiratoryRate, .spo2, .wristTemperature,
+                        .sleepingBreathingDisturbances, .steps, .basalEnergy, .exerciseTime,
+                        .weight, .bodyFatPercentage, .bmi, .leanBodyMass, .waistCircumference]
+        }
+        for metric in metrics {
+            if let type = metric.quantityType { types.insert(type) }
+        }
+        guard features.recovery else { return types }
         if let cyclingDist = HKQuantityType.quantityType(forIdentifier: .distanceCycling) {
             types.insert(cyclingDist)
         }
         if let swimmingDist = HKQuantityType.quantityType(forIdentifier: .distanceSwimming) {
             types.insert(swimmingDist)
         }
-        types.insert(HKObjectType.workoutType())
         types.insert(HKSeriesType.heartbeat())
         if let sleepType = HKObjectType.categoryType(forIdentifier: .sleepAnalysis) {
             types.insert(sleepType)
         }
         if let menstrualType = HKObjectType.categoryType(forIdentifier: .menstrualFlow) {
             types.insert(menstrualType)
-        }
-        if let dobType = HKObjectType.characteristicType(forIdentifier: .dateOfBirth) {
-            types.insert(dobType)
-        }
-        if let sexType = HKObjectType.characteristicType(forIdentifier: .biologicalSex) {
-            types.insert(sexType)
         }
         if #available(iOS 26.2, macOS 26.2, watchOS 26.2, *) {
             if let htnType = HKObjectType.categoryType(forIdentifier: .hypertensionEvent) {
@@ -279,10 +290,13 @@ public enum BallastHealthKitPermissions: Sendable {
                 types.insert(rmssdType)
             }
         }
-        types.insert(HKObjectType.activitySummaryType())
         // INVARIANT: Never pass per-object authorization types (e.g. userAnnotatedMedicationType / medicationDoseEventType)
         // into bulk requestAuthorization(toShare:read:) — HealthKit throws NSInvalidArgumentException.
         return types.filter { !$0.requiresPerObjectAuthorization() }
+    }
+
+    public static func readTypes() -> Set<HKObjectType> {
+        readTypes(for: BallastFeatures(nutrition: .health))
     }
 
     /// iOS 26+ Medications require per-object read authorization (`requestPerObjectReadAuthorization`)
@@ -292,26 +306,11 @@ public enum BallastHealthKitPermissions: Sendable {
         HKObjectType.userAnnotatedMedicationType()
     }
 
-    /// Phase 2 seam: Ballast stays read-only unless Strength or opt-in raw-macro MCP writing is enabled.
     public static func phase2StrengthWriteTypes() -> Set<HKSampleType> {
         var types = Set<HKSampleType>()
         types.insert(HKObjectType.workoutType())
         if let effort = HKQuantityType.quantityType(forIdentifier: .workoutEffortScore) {
             types.insert(effort)
-        }
-        return types
-    }
-
-    /// Option B seam: Opt-in raw-macro Dietary* write types for non-Gram Telegraph MCP meal logging.
-    public static func rawMacroDietaryWriteTypes() -> Set<HKSampleType> {
-        var types = Set<HKSampleType>()
-        for metric: HealthMetricKind in [
-            .dietaryEnergy, .dietaryProtein, .dietaryCarbohydrates,
-            .dietaryFatTotal, .dietaryFiber, .dietaryWater
-        ] {
-            if let qt = metric.quantityType {
-                types.insert(qt)
-            }
         }
         return types
     }

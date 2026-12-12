@@ -70,7 +70,7 @@ struct TrainProgramEditor: View {
     }
 
     var body: some View {
-        let isNew = !state.training.programs.contains { $0.id == program.id }
+        let isNew = !state.training.visiblePrograms(for: state.features).contains { $0.id == program.id }
         TrainEditorForm(state: state, title: isNew ? "New Programme" : "Edit Programme", revision: revision,
                         canSave: !program.name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
                         actions: { [.program(program)] }, onSave: { onSave(program) }) {
@@ -149,7 +149,7 @@ struct TrainSessionEditor: View {
         _library = State(initialValue: state.training.strengthLibrary)
     }
 
-    private var program: TrainingProgram? { calendar.programs.first { $0.id == draft.slot.programID } }
+    private var program: TrainingProgram? { calendar.visiblePrograms(for: state.features).first { $0.id == draft.slot.programID } }
     private var original: TrainingSlot? { calendar.entries.first { $0.id == draft.slot.id }?.slot }
 
     private var future: [TrainingSlot] {
@@ -182,10 +182,10 @@ struct TrainSessionEditor: View {
                         actions: { actions }, onSave: { onSave(draft.value) }) {
             Section {
                 TextField("Session Name", text: $draft.slot.title)
-                if !calendar.programs.isEmpty {
+                if !calendar.visiblePrograms(for: state.features).isEmpty {
                     Picker("Programme", selection: $draft.slot.programID) {
                         Text("Standalone").tag(UUID?.none)
-                        ForEach(calendar.programs) { block in Text(block.name).tag(Optional(block.id)) }
+                        ForEach(calendar.visiblePrograms(for: state.features)) { block in Text(block.name).tag(Optional(block.id)) }
                     }
                     .onChange(of: draft.slot.programID) { _, _ in
                         if let program {

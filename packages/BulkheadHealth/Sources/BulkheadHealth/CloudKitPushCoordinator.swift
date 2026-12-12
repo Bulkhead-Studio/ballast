@@ -1,7 +1,7 @@
 // CloudKitPushCoordinator — Private CloudKit silent push seam waking iPhone on agent-written plans.
 // INVARIANT: Uses CKDatabaseSubscription on privateCloudDatabase with content-available silent push;
 // degrades cleanly to BGAppRefreshTask + foreground inbox scan when iCloud/CloudKit is unavailable.
-// WHY: Lets Mac telegraph-mcp wake Ballast on iPhone to push WorkoutKit plans to Apple Watch with 0% idle polling.
+// WHY: Lets Mac ballast-mcp wake Ballast on iPhone to push WorkoutKit plans to Apple Watch with 0% idle polling.
 
 import Foundation
 import BulkheadCore

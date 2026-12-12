@@ -12,13 +12,14 @@ extension BallastCommandRouter {
         requestsURL.appendingPathComponent(id.uuidString.lowercased() + ".json")
     }
 
-    private func checkAccess(_ agentID: String, grantID: UUID? = nil) throws {
-        let enabled = try store.loadConfig()?.scopes.telegraphMCP
+    private func checkedConfig(_ agentID: String, grantID: UUID? = nil) throws -> BallastConfig {
+        let config = try store.loadConfig()
         guard !agentID.isEmpty, agentID.count <= 80, agentID == agentID.trimmingCharacters(in: .whitespacesAndNewlines),
               !agentID.unicodeScalars.contains(where: { CharacterSet.controlCharacters.contains($0) }),
-              enabled ?? (grantID == nil) else {
-            throw TrainingError(code: "disabled", field: "agentID", message: "Check the agent identity and Telegraph permission.")
+              config?.permitsAgent(agentID) ?? (grantID == nil), config?.features?.training != false else {
+            throw TrainingError(code: "disabled", field: "agentID", message: "Check the agent identity and Ballast MCP permission.")
         }
+        return config ?? BallastConfig()
     }
 
     public func trainingCalendar() throws -> TrainingCalendar {
@@ -71,7 +72,15 @@ extension BallastCommandRouter {
     }
 
     public func trainingMailbox() throws -> (requests: [TrainingRequest], unreadable: Int) {
-        let handled = Set(try trainingCalendar().receipts.map(\.id))
+        let calendar = try trainingCalendar()
+        let mailbox = try trainingMailbox(in: calendar)
+        let features = try getConfig().features ?? BallastFeatures()
+        return (mailbox.requests.filter { (try? calendar.checkSports($0.batch, for: features)) != nil }, mailbox.unreadable)
+    }
+
+    // Only the phone writer must see disabled requests so it can durably reject them.
+    func trainingMailbox(in calendar: TrainingCalendar) throws -> (requests: [TrainingRequest], unreadable: Int) {
+        let handled = Set(calendar.receipts.map(\.id))
         let manager = FileManager.default
         guard manager.fileExists(atPath: requestsURL.path) else { return ([], 0) }
         var unreadable = 0
@@ -94,78 +103,64 @@ extension BallastCommandRouter {
     }
 
     public func pendingTraining(agentID: String) throws -> [TrainingBatch] {
-        try checkAccess(agentID)
-        return try trainingRequests().filter { $0.agentID == agentID }.map(\.batch)
+        let config = try checkedConfig(agentID)
+        let calendar = try trainingCalendar()
+        return try trainingMailbox(in: calendar).requests.filter {
+            $0.agentID == agentID && (try? calendar.checkTrainingAccess($0.batch, config: config,
+                                                                        agentID: agentID, grantID: $0.grantID)) != nil
+        }.map(\.batch)
     }
 
     /// Re-read both synced decisions for every HTTP lookup, including discovery.
     public func canReadChangeStatus(agentID: String, now: Date = Date()) -> Bool {
         guard TrainingCalendar.validAgentID(agentID),
-              (try? store.loadConfig()?.scopes.telegraphMCP) == true,
+              let config = try? store.loadConfig(), config.scopes.ballastMCP, config.features?.training != false,
               let calendar = try? trainingCalendar(), calendar.ownerID != nil else { return false }
         return calendar.statusExpirations(now: now)[agentID] != nil
     }
 
     /// Only explicit, readable, phone-owned grants can authorize a delegated client.
-    public func telegraphGrant(agentID: String, now: Date = Date()) -> TelegraphGrant? {
-        guard (try? store.loadConfig()?.scopes.telegraphMCP) == true,
+    public func agentGrant(agentID: String, now: Date = Date()) -> AgentGrant? {
+        guard let config = try? store.loadConfig(), config.permitsAgent(agentID),
               let calendar = try? trainingCalendar() else { return nil }
-        return calendar.activeAgentGrant(agentID, now: now)
+        guard let grant = calendar.activeAgentGrant(agentID, now: now),
+              agentID != AgentGrant.builtInID || grant.provider == config.aiMode else { return nil }
+        return grant.limited(to: config)
     }
 
     public func trainingReceipt(id: UUID, agentID: String) throws -> TrainingReceipt? {
-        try checkAccess(agentID)
+        let config = try checkedConfig(agentID)
         if let receipt = try trainingCalendar().receipts.first(where: { $0.id == id }) {
-            return receipt.agentID == agentID ? receipt : nil
+            return receipt.agentID == agentID ? receipt.visible(in: config) : nil
         }
         guard let request = try request(id), request.agentID == agentID else { return nil }
         return request.queued
     }
 
-    func checkStrengthAccess(_ batch: TrainingBatch, in calendar: TrainingCalendar, agentID: String,
-                             grantID: UUID?, now: Date = Date()) throws {
-        let grant = calendar.activeAgentGrant(agentID, now: now)
-        if try getConfig().scopes.strength, grantID == nil || (grant?.id == grantID && grant?.allows(.strengthRead, now: now) == true) {
-            return
-        }
-        guard batch.customExercises == nil else {
-            throw TrainingError(code: "disabled", field: "strength_scope", message: "Strength sharing is off.")
-        }
-        for action in try batch.expanded() {
-            let prior = calendar.entries.first { $0.id == (action.slot?.id ?? action.id) }
-            let proposals = (action.slot?.exercises ?? []) + (prior?.slot.exercises ?? [])
-            if (action.kind == .put || action.kind == .move) && proposals.contains(where: {
-                $0.stationID != nil || $0.variantID.flatMap(UUID.init(uuidString:)) != nil
-            }) {
-                throw TrainingError(code: "disabled", field: "strength_scope", message: "Strength sharing is off.")
-            }
-        }
-    }
-
     public func trainingPreview(_ batch: TrainingBatch, agentID: String, grantID: UUID? = nil) throws -> TrainingPreview {
-        try checkAccess(agentID, grantID: grantID)
+        let config = try checkedConfig(agentID, grantID: grantID)
         let calendar = try trainingCalendar()
-        try checkStrengthAccess(batch, in: calendar, agentID: agentID, grantID: grantID)
+        try calendar.checkTrainingAccess(batch, config: config, agentID: agentID, grantID: grantID)
         return try calendar.applying(batch, agentID: agentID, now: Date(), grantID: grantID).preview
     }
 
     public func submitTraining(_ batch: TrainingBatch, digest: String, agentID: String,
                                grantID: UUID? = nil) async throws -> TrainingReceipt {
-        try checkAccess(agentID, grantID: grantID)
+        let config = try checkedConfig(agentID, grantID: grantID)
         let mismatch = TrainingError.conflict("digest", "Preview this exact change before submitting it.")
         guard try batch.digest(agentID: agentID, grantID: grantID) == digest else { throw mismatch }
         let calendar = try trainingCalendar()
         // A replay may return an existing receipt without passing through applying(_:…).
         try calendar.validateTrainingGrant(grantID, agentID: agentID, now: Date())
+        try calendar.checkTrainingAccess(batch, config: config, agentID: agentID, grantID: grantID)
         if let previous = calendar.receipts.first(where: { $0.id == batch.id }) {
             guard previous.agentID == agentID, previous.digest == digest else { throw mismatch }
-            return previous
+            return previous.visible(in: config)
         }
         if let prior = try request(batch.id) {
             guard prior.digest == digest, prior.agentID == agentID else { throw mismatch }
             return prior.queued
         }
-        try checkStrengthAccess(batch, in: calendar, agentID: agentID, grantID: grantID)
         _ = try calendar.applying(batch, agentID: agentID, now: Date(), grantID: grantID)
         let change = TrainingRequest(batch: batch, agentID: agentID, digest: digest, submittedAt: Date(), grantID: grantID)
         do {
@@ -181,22 +176,37 @@ extension BallastCommandRouter {
     }
 
     public func trainingContext(agentID: String) throws -> TrainingContext {
-        try checkAccess(agentID)
+        let features = try checkedConfig(agentID).features ?? BallastFeatures()
         let calendar = try trainingCalendar()
-        let sorted = calendar.entries.sorted { ($0.slot.day, $0.slot.time ?? "") < ($1.slot.day, $1.slot.time ?? "") }
+        let programs = calendar.visiblePrograms(for: features)
+        let sorted = calendar.entries.filter { features.allows($0.slot) }
+            .sorted { ($0.slot.day, $0.slot.time ?? "") < ($1.slot.day, $1.slot.time ?? "") }
+        let activities = ["running", "strength_training", "cycling", "walking", "swimming"]
+            .filter { $0 == "strength_training" ? features.strength : features.running }
         func outcome(_ item: TrainingEntry) -> TrainingOutcome {
             TrainingOutcome(id: item.id, title: item.slot.title, day: item.slot.day,
                             status: item.status.rawValue, workoutID: item.workoutID)
         }
         let today = BulkheadHealthCodec.dayString(from: Date())
-        return TrainingContext(revision: calendar.revision, programs: calendar.programs,
-            activities: ["running", "strength_training", "cycling", "walking", "swimming"],
-            actions: TrainingCalendar.agentActions, windowDays: 7, capacity: calendar.capacity,
-            lastReconciledAt: calendar.lastReconciledAt, authorization: calendar.authorization,
+        return TrainingContext(revision: calendar.revision, programs: programs, activities: activities,
+            actions: TrainingCalendar.agentActions, windowDays: 7, capacity: features.running ? calendar.capacity : nil,
+            lastReconciledAt: features.running ? calendar.lastReconciledAt : nil,
+            authorization: features.running ? calendar.authorization : nil,
             recent: sorted.filter { $0.status != .cancelled && ($0.slot.day < today || $0.status == .completed) }.suffix(14).map(outcome),
             upcoming: sorted.filter { $0.status == .planned && $0.slot.day >= today }.prefix(14).map(outcome),
-            grant: calendar.grant?.agentID == agentID ? calendar.grant : nil,
+            grant: calendar.grant.flatMap { grant in
+                grant.agentID == agentID && programs.contains { $0.id == grant.programID } ? grant : nil
+            },
             lastHealthSync: try store.loadSyncStatus()?.lastSuccessAt)
+    }
+}
+
+private extension TrainingReceipt {
+    // Historical validation messages can include the title of a now-hidden occurrence.
+    func visible(in config: BallastConfig) -> Self {
+        guard let features = config.features, !features.strength || !features.running else { return self }
+        return Self(id: id, status: status, revision: revision, message: nil, digest: digest,
+                    agentID: agentID, appliedDigest: appliedDigest)
     }
 }
 

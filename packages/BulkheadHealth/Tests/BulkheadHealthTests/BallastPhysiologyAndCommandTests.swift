@@ -8,19 +8,6 @@ import HealthKit
 
 // MARK: - Test Doubles
 
-private final class RecordingDietaryWriter: DietaryHealthKitWriting, @unchecked Sendable {
-    private let lock = NSLock()
-    private var written: [PlannedDietaryEntry] = []
-
-    func saveDietaryEntry(_ entry: PlannedDietaryEntry) async throws {
-        lock.withLock { written.append(entry) }
-    }
-
-    func savedEntries() -> [PlannedDietaryEntry] {
-        lock.withLock { written }
-    }
-}
-
 #if canImport(HealthKit) && canImport(WorkoutKit)
 private final class LookbackSpyHealthDataSource: HealthKitDataSource, @unchecked Sendable {
     private let lock = NSLock()
@@ -394,45 +381,43 @@ private func buildBaselineHistory(
     #expect((alcoholImpact.nextDayHRVPercentDelta ?? 0) < -20.0)
 }
 
-// MARK: - Option B Dietary Inbox Processor & Double-Write Guard Tests
+@Test func upgradingConfigPreservesPreferencesAndLeavesRetiredInboxUntouched() throws {
+    let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+    defer { try? FileManager.default.removeItem(at: root) }
+    let config = root.appendingPathComponent(BulkheadContainerLayout.configDirectory)
+        .appendingPathComponent(BulkheadContainerLayout.configFilename)
+    let id = UUID()
+    let meal = root.appendingPathComponent("inbox/dietary-entries/\(id.uuidString.lowercased()).json")
+    for file in [config, meal] {
+        try FileManager.default.createDirectory(at: file.deletingLastPathComponent(), withIntermediateDirectories: true)
+    }
+    let original = Data(#"{"id":"\#(id)","dateString":"2026-12-09","label":"Lunch","status":"pending","energyKcal":680}"#.utf8)
+    try original.write(to: meal)
+    try Data(#"{"scopes":{"rawMacroMCPWrite":true,"journal":false},"allowRawMacroWriteAlongsideGram":true}"#.utf8)
+        .write(to: config)
 
-@Test func dietaryInboxProcessorRespectsScopeAndGramDoubleWriteGuard() async throws {
-    let tempDir = FileManager.default.temporaryDirectory
-        .appendingPathComponent("ballast-dietary-guard-test-\(UUID().uuidString)", isDirectory: true)
-    defer { try? FileManager.default.removeItem(at: tempDir) }
+    let router = BallastCommandRouter(store: CoordinatedContainerFileStore(rootURL: root))
+    let updated = try router.updateConfig(BallastConfigPatch(sleepGoalHours: 8))
+    #expect(!updated.scopes.journal)
+    let points = PlannedGramMeal(id: id, dateString: "2026-12-09", proteinPoints: 1, label: "Lunch")
+    _ = try router.logGramMeal(points)
+    #expect(try router.listGramMeals() == [points])
+    let status = try router.syncStatus()
+    #expect(status.config.sleepGoalHours == 8)
+    #expect(status.pendingGramMealsOnDisk == 1)
+    let encoded = String(decoding: try BulkheadHealthCodec.makeEncoder().encode(status), as: UTF8.self)
+    #expect(!encoded.contains("rawMacroMCPWrite"))
+    #expect(!encoded.contains("allowRawMacroWriteAlongsideGram"))
+    #expect(!encoded.contains("pendingDietaryEntriesOnDisk"))
+    #expect(try Data(contentsOf: meal) == original)
+}
 
-    let store = CoordinatedContainerFileStore(rootURL: tempDir)
-    let writer = RecordingDietaryWriter()
-    let processor = DietaryInboxProcessor(store: store, writer: writer)
-
-    let entry = PlannedDietaryEntry(
-        dateString: "2026-12-09",
-        label: "Salmon Bowl",
-        energyKcal: 680,
-        proteinGrams: 52,
-        carbohydratesGrams: 64,
-        fatGrams: 22
-    )
-    try store.saveDietaryEntry(entry)
-
-    // 1. Scope disabled by default -> nothing written.
-    let disabledReport = try await processor.processInbox(gramInstalled: false)
-    #expect(disabledReport.ingestedIDs.isEmpty)
-    #expect(writer.savedEntries().isEmpty)
-
-    // 2. Enable rawMacroMCPWrite, but Gram is installed and allowAlongsideGram is false -> safely skipped!
-    let router = BallastCommandRouter(store: store)
-    _ = try router.updateConfig(BallastConfigPatch(rawMacroMCPWriteScope: true))
-    let guardedReport = try await processor.processInbox(gramInstalled: true)
-    #expect(guardedReport.ingestedIDs.isEmpty)
-    #expect(guardedReport.skippedBecauseGramInstalledIDs == [entry.id])
-    #expect(writer.savedEntries().isEmpty)
-
-    // 3. Without Gram installed -> ingests cleanly and marks `.ingested`.
-    let ingestedReport = try await processor.processInbox(gramInstalled: false)
-    #expect(ingestedReport.ingestedIDs == [entry.id])
-    #expect(writer.savedEntries().count == 1)
-    #expect(try store.loadDietaryEntry(id: entry.id)?.status == .ingested)
+@Test func oldNutritionActivityDecodesAlongsideRefreshWithoutRestoringOldToolNames() throws {
+    let data = Data(#"["log_dietary_macros","cancel_dietary_macros","log_gram_meal","cancel_gram_meal","set_gram_targets","request_ballast_sync"]"#.utf8)
+    let actions = try BulkheadHealthCodec.makeDecoder().decode([AgentActivity.Action].self, from: data)
+    #expect(actions == [.meal, .cancelMeal, .meal, .cancelMeal, .targets, .refresh])
+    #expect(AgentActivity.Action(rawValue: "log_dietary_macros") == nil)
+    #expect(AgentActivity.Action(rawValue: "cancel_dietary_macros") == nil)
 }
 
 // MARK: - Slice 3: iOS 27 Native RMSSD, Sleep Episode Clustering, Phillips SRI, Edwards Zones & EWMA ACWR

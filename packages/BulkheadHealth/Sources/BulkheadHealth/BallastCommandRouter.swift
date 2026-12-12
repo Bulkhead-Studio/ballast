@@ -1,5 +1,5 @@
 // BallastCommandRouter — Single typed Command & Context Contract shared across Ballast UI,
-// telegraph-mcp, AppIntents, and optional Apple FoundationModels tools.
+// ballast-mcp, AppIntents, and optional Apple FoundationModels tools.
 // INVARIANT: Every read, score computation, journal update, config mutation, and inbox write
 // passes through one Sendable Swift interface backed by HealthContainerStore (zero duplicated logic).
 // WHY: Enables agentic-led control across every rail with zero custom LLM agent harness overhead.
@@ -30,7 +30,6 @@ public struct BallastSyncStatusEnvelope: Codable, Equatable, Sendable {
     public let dailyDaysOnDisk: Int
     public let plannedWorkoutsOnDisk: Int
     public let pendingGramMealsOnDisk: Int
-    public let pendingDietaryEntriesOnDisk: Int
     public let journalDaysOnDisk: Int
     public let config: BallastConfig
     public let status: SyncStatusRecord?
@@ -41,7 +40,6 @@ public struct BallastSyncStatusEnvelope: Codable, Equatable, Sendable {
         dailyDaysOnDisk: Int,
         plannedWorkoutsOnDisk: Int,
         pendingGramMealsOnDisk: Int,
-        pendingDietaryEntriesOnDisk: Int,
         journalDaysOnDisk: Int,
         config: BallastConfig,
         status: SyncStatusRecord?
@@ -51,7 +49,6 @@ public struct BallastSyncStatusEnvelope: Codable, Equatable, Sendable {
         self.dailyDaysOnDisk = dailyDaysOnDisk
         self.plannedWorkoutsOnDisk = plannedWorkoutsOnDisk
         self.pendingGramMealsOnDisk = pendingGramMealsOnDisk
-        self.pendingDietaryEntriesOnDisk = pendingDietaryEntriesOnDisk
         self.journalDaysOnDisk = journalDaysOnDisk
         self.config = config
         self.status = status
@@ -69,25 +66,6 @@ public struct LogGramMealResult: Codable, Equatable, Sendable {
         self.inboxPath = inboxPath
         self.estimatedCalories = estimatedCalories
         self.meal = meal
-    }
-}
-
-public struct LogDietaryEntryResult: Codable, Equatable, Sendable {
-    public let enqueued: Bool
-    public let inboxPath: String
-    public let rawMacroWriteScopeEnabled: Bool
-    public let entry: PlannedDietaryEntry
-
-    public init(
-        enqueued: Bool,
-        inboxPath: String,
-        rawMacroWriteScopeEnabled: Bool,
-        entry: PlannedDietaryEntry
-    ) {
-        self.enqueued = enqueued
-        self.inboxPath = inboxPath
-        self.rawMacroWriteScopeEnabled = rawMacroWriteScopeEnabled
-        self.entry = entry
     }
 }
 
@@ -132,13 +110,13 @@ public struct BallastCommandRouter: Sendable {
     }
 
     /// An agent can only change calibration. Never recreate, enable or overwrite a missing or stale permission.
-    public func updatePreferences(_ patch: BallastConfigPatch, grant: TelegraphGrant) throws -> BallastConfig {
-        guard let previous = try store.loadConfig(), previous.scopes.telegraphMCP,
-              let current = telegraphGrant(agentID: grant.agentID), current.id == grant.id,
+    public func updatePreferences(_ patch: BallastConfigPatch, grant: AgentGrant) throws -> BallastConfig {
+        guard let previous = try store.loadConfig(), previous.permitsAgent(grant.agentID),
+              let current = agentGrant(agentID: grant.agentID), current.id == grant.id,
               current.allows(.settingsRead), current.allows(.settingsWrite),
-              patch.journalScope == nil, patch.strengthScope == nil, patch.telegraphMCPScope == nil,
-              patch.privateWebhooksScope == nil, patch.rawMacroMCPWriteScope == nil,
-              patch.healthspanScope == nil, patch.aiMode == nil, patch.allowRawMacroWriteAlongsideGram == nil else {
+              patch.journalScope == nil, patch.strengthScope == nil, patch.ballastMCPScope == nil,
+              patch.privateWebhooksScope == nil, patch.healthspanScope == nil,
+              patch.features == nil, patch.aiMode == nil else {
             throw TrainingError.invalid("preferences", "Only the managing phone can change permissions.")
         }
         let file = store.rootURL.appendingPathComponent(BulkheadContainerLayout.configDirectory)
@@ -304,7 +282,6 @@ public struct BallastCommandRouter: Sendable {
             dailyDaysOnDisk: try store.loadDailySummaries(days: nil, exactDay: nil).count,
             plannedWorkoutsOnDisk: try trainingCalendar().entries.filter { $0.status == .planned }.count,
             pendingGramMealsOnDisk: try store.loadGramMeals(status: .pending).count,
-            pendingDietaryEntriesOnDisk: try store.loadDietaryEntries(status: .pending).count,
             journalDaysOnDisk: config.scopes.journal ? try store.loadJournalEntries(days: nil, exactDay: nil).count : 0,
             config: config,
             status: status
@@ -447,7 +424,7 @@ public struct BallastCommandRouter: Sendable {
         )
     }
 
-    // MARK: - Gram Meal Inbox (Gram-Exclusive)
+    // MARK: - Points meal inbox
 
     public func logGramMeal(_ meal: PlannedGramMeal, replacing prior: PlannedGramMeal? = nil) throws -> LogGramMealResult {
         try GramMealValidator.validate(meal)
@@ -481,7 +458,7 @@ public struct BallastCommandRouter: Sendable {
         return meals
     }
 
-    public func cancelGramMeal(id: UUID, hardDelete: Bool = false, delegation: TelegraphDelegation? = nil) throws -> CancelItemResult {
+    public func cancelGramMeal(id: UUID, hardDelete: Bool = false, delegation: AgentDelegation? = nil) throws -> CancelItemResult {
         guard let existing = try store.loadGramMeal(id: id) else {
             throw ContainerStoreError.mealNotFound(id)
         }
@@ -506,68 +483,6 @@ public struct BallastCommandRouter: Sendable {
             try store.saveGramMeal(cancelled)
         }
         return CancelItemResult(id: id, action: "marked_cancelled_for_gram_removal", status: PlannedGramMealStatus.cancelled.rawValue)
-    }
-
-    // MARK: - Option B: Ballast Raw-Macro Dietary Entries Inbox
-
-    public func logDietaryEntry(_ entry: PlannedDietaryEntry, replacing prior: PlannedDietaryEntry? = nil) throws -> LogDietaryEntryResult {
-        try DietaryEntryValidator.validate(entry)
-        let config = try getConfig()
-        let inboxFile = store.rootURL
-            .appendingPathComponent(BulkheadContainerLayout.dietaryEntriesInboxDirectory, isDirectory: true)
-            .appendingPathComponent("\(entry.id.uuidString.lowercased()).json")
-        if let caller = entry.delegation {
-            guard caller.isCurrent(in: store, for: .nutritionWrite), prior == nil || prior?.delegation == caller else {
-                throw TrainingError.conflict("id", "Item unavailable.")
-            }
-            try trainingFiles.replaceJSON(entry, at: inboxFile, replacing: prior)
-        } else {
-            try store.saveDietaryEntry(entry)
-        }
-        return LogDietaryEntryResult(
-            enqueued: true,
-            inboxPath: inboxFile.path,
-            rawMacroWriteScopeEnabled: config.scopes.rawMacroMCPWrite,
-            entry: entry
-        )
-    }
-
-    public func listDietaryEntries(status: PlannedDietaryEntryStatus? = nil, date: String? = nil) throws -> [PlannedDietaryEntry] {
-        var entries = try store.loadDietaryEntries(status: status)
-        if let date, !date.isEmpty {
-            guard GramMealValidator.isValidDayString(date) else {
-                throw BallastCommandError.invalidDay(date)
-            }
-            entries = entries.filter { $0.dateString == date }
-        }
-        return entries
-    }
-
-    public func cancelDietaryEntry(id: UUID, hardDelete: Bool = false, delegation: TelegraphDelegation? = nil) throws -> CancelItemResult {
-        guard let existing = try store.loadDietaryEntry(id: id) else {
-            throw ContainerStoreError.dietaryEntryNotFound(id)
-        }
-        if let delegation {
-            guard !hardDelete, delegation == existing.delegation, delegation.isCurrent(in: store, for: .nutritionWrite), existing.status != .ingested else {
-                throw TrainingError.conflict("id", "Item unavailable.")
-            }
-        }
-        if hardDelete {
-            try store.deleteDietaryEntry(id: id)
-            return CancelItemResult(id: id, action: "deleted", status: nil)
-        }
-        if existing.status == .removed || existing.status == .cancelled {
-            return CancelItemResult(id: id, action: "cancelled", status: existing.status.rawValue)
-        }
-        let cancelled = existing.withStatus(.cancelled)
-        if delegation != nil {
-            let path = store.rootURL.appendingPathComponent(BulkheadContainerLayout.dietaryEntriesInboxDirectory)
-                .appendingPathComponent("\(id.uuidString.lowercased()).json")
-            try trainingFiles.replaceJSON(cancelled, at: path, replacing: existing)
-        } else {
-            try store.saveDietaryEntry(cancelled)
-        }
-        return CancelItemResult(id: id, action: "marked_cancelled_for_ballast_removal", status: PlannedDietaryEntryStatus.cancelled.rawValue)
     }
 
     // MARK: - Private Helpers

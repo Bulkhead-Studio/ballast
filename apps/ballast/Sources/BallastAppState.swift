@@ -1,5 +1,5 @@
 // BallastAppState — Scoped MainActor observable state coordinating BallastCommandRouter,
-// BallastAIService, HealthDeltaSyncEngine, WorkoutKit, DietaryInboxProcessor, and Webhooks.
+// HealthDeltaSyncEngine, WorkoutKit, Ballast MCP and workout completion.
 // INVARIANT: All heavy HealthKit, NSFileCoordinator, AI, and network work executes off-main;
 // raw webhook secrets stay exclusively in KeychainStore and are never mirrored into UserDefaults.
 // WHY: Keeps UI updates at 120Hz with zero secret leakage and deterministic background/unlock handoffs.
@@ -21,10 +21,32 @@ final class BallastAppState {
     var sheet: BallastSheet?
     var config = BallastConfig() {
         didSet {
-            // Includes changes synced from Shortcuts or Telegraph while Journal is open.
-            if !config.scopes.journal && selectedTab == .journal { selectedTab = .today }
+            if !tabs.contains(selectedTab) { selectedTab = tabs.first ?? .today }
+            if config.aiMode != oldValue.aiMode || config.features != oldValue.features {
+                chatGPT.cancel()
+                assistantTask?.cancel()
+                reviewTask?.cancel()
+                lastReview = nil
+                if sheet == .brief { sheet = nil }
+            }
         }
     }
+    private(set) var ready = false
+    private(set) var features = BallastFeatures()
+    var tabs: [BallastTab] { features.tabs(journal: config.scopes.journal) }
+    var showScale = false
+    var scaleTrends = false
+    var externalAgentsEnabled: Bool { config.scopes.ballastMCP }
+    var inAppAgentEnabled: Bool { config.aiMode != .off }
+    var assistantTask: Task<BallastEphemeralAnswer, Never>?
+    var reviewTask: Task<Void, Never>?
+    var lastReview: BallastEphemeralAnswer?
+    var reviewSince: Date? = UserDefaults.standard.object(forKey: "ballast.review.since") as? Date
+    var finishesOnly = true
+    var lastFinish: Date?
+    private let healthSource = LiveHealthKitDataSource()
+
+    func openSettings() { sheet = .settings }
 
     var hasDailyData: Bool {
         guard let cockpit else { return false }
@@ -41,8 +63,6 @@ final class BallastAppState {
     var journalImpacts: [JournalTagImpact] = []
     var weightTagImpacts: [WeightTagImpact] = []
     var morningBrief: BallastMorningBrief?
-    var aiAvailability: BallastAIAvailabilityReport = BallastAIService.availabilityReport()
-
     var syncStatus: SyncStatusRecord = SyncStatusRecord()
     var recentWorkouts: [WorkoutDeltaRecord] = []
     var latestDailySummary: DailyHealthSummary?
@@ -54,15 +74,10 @@ final class BallastAppState {
     var syncFeedbackTick = 0
     var statusMessage: String?
 
-    // Sibling vessel presence (read-only URL scheme detection)
-    var isTareInstalled = false
-    var isGramInstalled = false
     var showsBody: Bool {
-        isTareInstalled || cockpit?.bodyComposition != nil || cockpit?.bodyTrends?.trendWeightKg != nil
+        features.scale || (features.recovery && (cockpit?.bodyComposition != nil || cockpit?.bodyTrends?.trendWeightKg != nil))
     }
-    var showsNutrition: Bool {
-        isGramInstalled || cockpit?.nutrition?.energyKcal != nil || cockpit?.nutrition?.proteinGrams != nil
-    }
+    var showsNutrition: Bool { features.nutrition != .off }
 
     // Container & CloudKit diagnostics
     let containerURL: URL
@@ -83,7 +98,8 @@ final class BallastAppState {
     var scheduledWatchPlans: [ScheduledWatchPlanSummary] = []
     var trainingError: String?
     var trainingSchedule: [TrainingSession] {
-        TrainingSession.schedule(entries: training.entries, watch: scheduledWatchPlans)
+        TrainingSession.schedule(entries: training.entries.filter { features.allows($0.slot) },
+                                 watch: features.running ? scheduledWatchPlans : [])
     }
 
     // Webhook settings (non-secret fields only)
@@ -98,14 +114,13 @@ final class BallastAppState {
 
     // Backing services
     private let containerStore: CoordinatedContainerFileStore
-    private let commandRouter: BallastCommandRouter
-    private let aiService = BallastAIService()
+    let commandRouter: BallastCommandRouter
+    let chatGPT = ChatGPTClient()
     private let anchorStore: FileAnchorStore
     private let keychain: SecurityKeychainStore
-    private let webhookDispatcher: WebhookDispatcher
+    let webhookDispatcher: WebhookDispatcher
     private let watchScheduler: LiveWorkoutKitScheduler
     private let inboxProcessor: WorkoutInboxProcessor
-    private let dietaryProcessor: DietaryInboxProcessor
     private let cloudKitCoordinator: LiveCloudKitPushCoordinator
     private let syncEngine: HealthDeltaSyncEngine
 
@@ -129,7 +144,8 @@ final class BallastAppState {
         self.anchorStore = FileAnchorStore(directoryURL: localDir.appendingPathComponent("anchors", isDirectory: true))
         self.keychain = SecurityKeychainStore(service: bundleID)
 
-        let savedConfig = Self.loadWebhookConfiguration()
+        let savedConfig = Self.loadWebhookConfiguration(keychain)
+        self.finishesOnly = savedConfig.finishesSince != nil || !savedConfig.isEnabled
         self.webhookEnabled = savedConfig.isEnabled
         self.webhookURLText = savedConfig.endpointURL?.absoluteString ?? ""
         self.webhookAuthMode = savedConfig.authMode
@@ -138,8 +154,9 @@ final class BallastAppState {
         self.webhookDispatcher = WebhookDispatcher(
             configuration: savedConfig,
             keychain: keychain,
-            transport: URLSessionWebhookTransport(backgroundIdentifier: "\(bundleID).webhook.bg"),
-            queueFileURL: localDir.appendingPathComponent("webhook-queue.json")
+            transport: URLSessionWebhookTransport(),
+            queueFileURL: localDir.appendingPathComponent("webhook-queue.json"),
+            permissions: containerStore
         )
         self.watchScheduler = LiveWorkoutKitScheduler()
         let key = "ballast.training.device"
@@ -147,11 +164,10 @@ final class BallastAppState {
         UserDefaults.standard.set(device.uuidString, forKey: key)
         self.trainingDeviceID = device
         self.inboxProcessor = WorkoutInboxProcessor(store: containerStore, scheduler: watchScheduler, deviceID: device)
-        self.dietaryProcessor = DietaryInboxProcessor(store: containerStore, writer: LiveDietaryHealthKitWriter())
         self.cloudKitCoordinator = LiveCloudKitPushCoordinator(containerIdentifier: ubiquityID)
         self.commandRouter = BallastCommandRouter(store: containerStore, cloudKitNudge: cloudKitCoordinator)
         self.syncEngine = HealthDeltaSyncEngine(
-            dataSource: LiveHealthKitDataSource(),
+            dataSource: healthSource,
             containerStore: containerStore,
             anchorStore: anchorStore,
             webhookDispatcher: webhookDispatcher,
@@ -163,16 +179,73 @@ final class BallastAppState {
     func bootstrap() async {
         guard !didBootstrap else { return }
         didBootstrap = true
-        liftLink.activate { [weak self] data in
-            Task { await self?.receiveWatch(data) }
+        config = (try? commandRouter.getConfig()) ?? BallastConfig()
+        if let data = UserDefaults.standard.data(forKey: "ballast.features"),
+           let local = try? JSONDecoder().decode(BallastFeatures.self, from: data), local.active {
+            features = local
         }
-        refreshSiblingDetection()
-        aiAvailability = BallastAIService.availabilityReport()
-        await restoreHealth()
-        await refreshTraining()
-        cloudKitResult = await cloudKitCoordinator.ensurePrivateSubscription()
-        await syncEngine.setCloudKitSubscriptionActive(cloudKitResult.state == .active)
+        selectedTab = tabs.first ?? .today
+        ready = true
+        guard UserDefaults.standard.bool(forKey: "ballast.hasSeenWelcome") else { return }
+        await activateFeatures()
+    }
+
+    enum FeatureError: LocalizedError {
+        case activeLift
+        var errorDescription: String? { "Finish the active lift before disabling strength." }
+    }
+
+    func selectFeatures(_ value: BallastFeatures) async throws {
+        guard value.active else { throw CocoaError(.featureUnsupported) }
+        if !value.strength && training.entries.contains(where: { $0.lift?.active == true }) {
+            throw FeatureError.activeLift
+        }
+        let clearingRuns = features.running && !value.running
+        let updated = try commandRouter.updateConfig(.init(features: value))
+        UserDefaults.standard.set(try JSONEncoder().encode(value), forKey: "ballast.features")
+        features = value
+        config = updated
+        snapshotRead += 1
+        if !features.recovery {
+            morningBrief = nil
+            recoveryExplanation = nil
+            journalEntries = []
+            trendsReport = nil
+            cockpit = nil
+        }
+        if clearingRuns && !features.training && !config.aiEnabled {
+            do { _ = try await inboxProcessor.processInbox() }
+            catch { trainingError = error.localizedDescription }
+        }
+        selectedTab = tabs.first ?? .today
+        await activateFeatures()
+    }
+
+    private func activateFeatures() async {
+        await healthSource.configure(features: features)
+        if !features.usesHealthSummary { BallastAppDelegate.cancelBackgroundRefresh() }
+        NutritionRuntime.setEnabled(features.nutrition == .points, agentsEnabled: config.aiEnabled)
+        ScaleRuntime.setEnabled(features.scale)
+        liftLink.activate { [weak self] data in Task { await self?.receiveWatch(data) } }
+        try? publishWatch()
+        if !inAppAgentEnabled || !features.training { await setReviewEnabled(false) }
+        await webhookDispatcher.selectFeatures(features)
+        await webhookDispatcher.setReviewSince(reviewSince)
+        if !config.scopes.privateWebhooks || !features.training {
+            await webhookDispatcher.updateConfiguration(.init())
+        } else { await webhookDispatcher.updateConfiguration(Self.loadWebhookConfiguration(keychain)) }
+        if features.usesHealthSummary { await restoreHealth() }
+        if features.training || config.aiEnabled { await refreshTraining() }
+        if features.strength {
+            await LiftHealthRecorder.shared.restore(in: training)
+            if training.entries.contains(where: { $0.lift?.active == true }) { selectedTab = .train }
+        }
+        if config.aiEnabled && isICloudContainer {
+            cloudKitResult = await cloudKitCoordinator.ensurePrivateSubscription()
+            await syncEngine.setCloudKitSubscriptionActive(cloudKitResult.state == .active)
+        }
         pendingWebhookCount = await webhookDispatcher.pendingDeliveries().count
+        drainReviews()
     }
 
     private func restoreHealth() async {
@@ -216,27 +289,50 @@ final class BallastAppState {
     }
 
     private func recordHealthResult(_ outcome: SyncRunOutcome) {
+        if features.training {
+            drainReviews()
+            Task {
+                pendingWebhookCount = await webhookDispatcher.pendingDeliveries().count
+                lastFinish = await webhookDispatcher.lastSent()
+            }
+        }
         syncStatus = outcome.status
         waitingForUnlock = outcome.deferredUntilUnlock
         healthError = outcome.status.lastError
     }
 
     func onBecomeActive() async {
+        guard ready, UserDefaults.standard.bool(forKey: "ballast.hasSeenWelcome") else { return }
+        if let current = try? commandRouter.getConfig() {
+            if !current.scopes.privateWebhooks && config.scopes.privateWebhooks {
+                webhookEnabled = false
+                await webhookDispatcher.updateConfiguration(.init())
+            }
+            config = current
+        }
+        if features.scale { await ScaleRuntime.becameActive() }
+        if features.nutrition == .points { NutritionRuntime.reconcile() }
+        if config.scopes.privateWebhooks && features.training && webhookEnabled {
+            _ = await webhookDispatcher.flushQueue()
+            lastFinish = await webhookDispatcher.lastSent()
+        }
+        drainReviews()
+        guard features.usesHealthSummary else { return }
         if healthSetup == .locked { await restoreHealth(); return }
-        refreshSiblingDetection()
-        aiAvailability = BallastAIService.availabilityReport()
         if await consumeAgentSync() { return }
         if let outcome = await syncEngine.retryIfNeededOnUnlock() {
             recordHealthResult(outcome)
         } else {
             await refreshTraining()
         }
-        _ = try? await dietaryProcessor.processInbox(gramInstalled: isGramInstalled)
         await refreshLocalSnapshot()
         pendingWebhookCount = await webhookDispatcher.pendingDeliveries().count
     }
 
     func onProtectedDataAvailable() async {
+        guard ready else { return }
+        NutritionRuntime.reconcile()
+        guard features.usesHealthSummary else { return }
         if healthSetup == .locked { await restoreHealth(); return }
         guard let outcome = await syncEngine.retryIfNeededOnUnlock() else { return }
         recordHealthResult(outcome)
@@ -244,12 +340,13 @@ final class BallastAppState {
     }
 
     func performBackgroundRefresh() async {
+        guard ready, features.usesHealthSummary, UserDefaults.standard.bool(forKey: "ballast.hasSeenWelcome") else { return }
         recordHealthResult(await syncEngine.syncNow(dailyLookbackDays: nil, preferBackgroundWebhook: true))
         await refreshLocalSnapshot()
     }
 
     func handleRemoteNotification(userInfo: [AnyHashable: Any]) async -> Bool {
-        guard cloudKitCoordinator.isBallastPlanNotification(userInfo: userInfo) else {
+        guard config.aiEnabled, cloudKitCoordinator.isBallastPlanNotification(userInfo: userInfo) else {
             return false
         }
         if !(await consumeAgentSync()) { await refreshTraining() }
@@ -266,7 +363,7 @@ final class BallastAppState {
         return true
     }
 
-    func agentActivity(_ grant: TelegraphGrant) async -> [TelegraphActivity] {
+    func agentActivity(_ grant: AgentGrant) async -> [AgentActivity] {
         let router = commandRouter
         return await Task.detached { (try? router.recentActivity(for: grant)) ?? [] }.value
     }
@@ -275,7 +372,10 @@ final class BallastAppState {
         switch BallastRoute(url) {
         case .tab(let tab):
             sheet = nil
-            selectedTab = tab == .journal && !config.scopes.journal ? .today : tab
+            if tab == .scale && features.scale && !tabs.contains(.scale) {
+                scaleTrends = false
+                showScale = true
+            } else { selectedTab = tabs.contains(tab) ? tab : (tabs.first ?? .today) }
         case .settings:
             sheet = .settings
         case .sync:
@@ -300,7 +400,7 @@ final class BallastAppState {
     }
 
     func syncNow(requestAccess: Bool = false) async {
-        guard !isSyncing else { return }
+        guard features.usesHealthSummary, !isSyncing else { return }
         isSyncing = true
         defer { isSyncing = false }
 
@@ -314,7 +414,6 @@ final class BallastAppState {
             statusMessage = error.localizedDescription
             return
         }
-        _ = try? await dietaryProcessor.processInbox(gramInstalled: isGramInstalled)
         recordHealthResult(outcome)
         syncFeedbackTick += 1
         if outcome.deferredUntilUnlock {
@@ -333,9 +432,20 @@ final class BallastAppState {
 
     func updateConfig(_ patch: BallastConfigPatch) async {
         do {
+            let previousMode = config.aiMode
             let updated = try commandRouter.updateConfig(patch)
             config = updated
-            await refreshLocalSnapshot()
+            if previousMode != updated.aiMode { await setReviewEnabled(false) }
+            NutritionRuntime.setEnabled(features.nutrition == .points, agentsEnabled: config.aiEnabled)
+            if !updated.scopes.privateWebhooks {
+                if patch.privateWebhooksScope == false {
+                    webhookEnabled = false
+                    _ = await saveWebhookSettings()
+                }
+                await webhookDispatcher.updateConfiguration(.init())
+            }
+            if features.usesHealthSummary { await refreshLocalSnapshot() }
+            else if config.aiEnabled { await readTraining() }
             statusMessage = "Ballast configuration saved"
         } catch {
             statusMessage = error.localizedDescription
@@ -354,8 +464,8 @@ final class BallastAppState {
 
     func logJournalQuickInput(_ text: String) async throws {
         let day = BulkheadHealthCodec.dayString(from: Date())
-        let parsed = await aiService.parseJournalTags(from: text, mode: config.aiMode)
-        _ = try commandRouter.logJournalEntry(day: day, tags: parsed.tags, note: parsed.note, mergeExisting: true)
+        let tags = BallastAIService.deterministicKeywordTags(from: text)
+        _ = try commandRouter.logJournalEntry(day: day, tags: tags, note: text, mergeExisting: true)
         await refreshLocalSnapshot()
     }
 
@@ -364,18 +474,15 @@ final class BallastAppState {
         await refreshLocalSnapshot()
     }
 
-    func askBoundedQuestion(_ question: String) async -> BallastEphemeralAnswer {
-        await aiService.askBoundedQuestion(question, router: commandRouter, mode: config.aiMode)
-    }
-
     func openBodyTrends() async {
-        if isTareInstalled, let url = URL(string: "tare://trends"), await UIApplication.shared.open(url) { return }
-        if let health = URL(string: "x-apple-health://") { await UIApplication.shared.open(health) }
+        if features.scale {
+            scaleTrends = true
+            showScale = true
+        } else { openHealth() }
     }
 
-    func openSiblingVessel(_ scheme: String) {
-        guard let url = URL(string: "\(scheme)://") else { return }
-        UIApplication.shared.open(url)
+    func openHealth() {
+        if let url = URL(string: "x-apple-health://") { UIApplication.shared.open(url) }
     }
 
     // MARK: - Training
@@ -388,6 +495,7 @@ final class BallastAppState {
     }
 
     func refreshTraining() async {
+        guard features.training || config.aiEnabled else { return }
         do {
             let report = try await inboxProcessor.processInbox()
             if let message = report.failedIDs.values.first { trainingError = message }
@@ -423,7 +531,7 @@ final class BallastAppState {
         let released = wrist.active.flatMap { id in
             training.entries.contains { $0.lift?.id == id && $0.lift?.finishedAt != nil } ? id : nil
         }
-        try liftLink.publish(PhoneReport(offer: offer, released: released))
+        try liftLink.publish(PhoneReport(offer: (features.strength || wrist.active == offer?.execution) ? offer : nil, released: released, features: features, training: training))
     }
 
     private func receiveWatch(_ data: Data?) async {
@@ -431,6 +539,8 @@ final class BallastAppState {
         else { wrist = nil; return }
         wrist = report
         do {
+            // Existing reservations must drain even when new lifts are disabled.
+            // receive validates both the Watch and execution before persisting a batch.
             if let batch = report.batch {
                 do { try await inboxProcessor.receive(batch) }
                 catch {
@@ -443,7 +553,7 @@ final class BallastAppState {
             }
             await readTraining()
             if let batch = report.batch, batch.isCancellation {
-                try liftLink.publish(PhoneReport(offer: nil, released: batch.execution))
+                try liftLink.publish(PhoneReport(offer: nil, released: batch.execution, features: features, training: training))
             } else {
                 try publishWatch()
             }
@@ -458,6 +568,9 @@ final class BallastAppState {
             if snapshot.revision >= training.revision {
                 calendarRead += 1
                 training = snapshot
+                if let entry = snapshot.entries.first(where: { $0.id == operation.sessionID }), let finish = WorkoutFinish(entry) {
+                    handleFinishes([finish])
+                }
             }
         } catch {
             await readTraining()
@@ -481,8 +594,12 @@ final class BallastAppState {
         await readTraining()
     }
 
-    func changeAgentAccess(for agent: String, grant: TelegraphGrant?) async throws {
+    func changeAgentAccess(for agent: String, grant: AgentGrant?) async throws {
         try await inboxProcessor.setAgentGrant(agentID: agent, grant: grant)
+        if agent == AgentGrant.builtInID {
+            assistantTask?.cancel()
+            await setReviewEnabled(false)
+        }
         await readTraining()
     }
 
@@ -513,6 +630,10 @@ final class BallastAppState {
             let rows = auth == .authorized ? await watchScheduler.scheduledPlans() : []
             guard generation == calendarRead else { return }
             training = snapshot.0
+            try? publishWatch()
+            if features.strength && (webhookEnabled || reviewSince != nil) {
+                handleFinishes(snapshot.0.entries.compactMap { WorkoutFinish($0) })
+            }
             trainingRequests = snapshot.1.requests
             trainingUnreadable = snapshot.1.unreadable
             watchAuthState = auth
@@ -522,17 +643,33 @@ final class BallastAppState {
 
     // MARK: - Webhook Settings
 
-    func saveWebhookSettings() async {
+    @discardableResult func saveWebhookSettings() async -> Bool {
         let trimmed = webhookURLText.trimmingCharacters(in: .whitespacesAndNewlines)
         let parsedURL = trimmed.isEmpty ? nil : URL(string: trimmed)
+        if webhookEnabled {
+            guard let parsedURL, (try? WebhookDispatcher.validateEndpointURL(parsedURL)) != nil else {
+                statusMessage = "Enter a valid HTTPS endpoint before enabling."
+                webhookEnabled = (await webhookDispatcher.currentConfiguration()).isEnabled
+                return false
+            }
+        }
+        let prior = await webhookDispatcher.currentConfiguration()
+        let same = prior.isEnabled && prior.endpointURL == parsedURL
         let webhookConfig = WebhookConfiguration(
             endpointURL: parsedURL,
-            isEnabled: webhookEnabled,
-            authMode: webhookAuthMode
+            isEnabled: webhookEnabled && config.scopes.privateWebhooks && features.training,
+            authMode: webhookAuthMode,
+            finishesSince: finishesOnly ? ((same ? prior.finishesSince : nil) ?? Date()) : nil
         )
-        Self.persistWebhookConfiguration(webhookConfig)
+        do {
+            try keychain.setData(JSONEncoder().encode(webhookConfig), forAccount: Self.webhookConfigDefaultsKey)
+        } catch {
+            statusMessage = "Could not save your private endpoint. Unlock the phone and try again."
+            return false
+        }
         await webhookDispatcher.updateConfiguration(webhookConfig)
         statusMessage = "Webhook settings saved"
+        return true
     }
 
     func saveWebhookSecret(_ rawSecret: String) async {
@@ -558,7 +695,7 @@ final class BallastAppState {
     func sendWebhookPing() async {
         isPinging = true
         defer { isPinging = false }
-        await saveWebhookSettings()
+        guard await saveWebhookSettings() else { return }
         do {
             let receipt = try await webhookDispatcher.sendPing()
             lastPingSucceeded = receipt.accepted
@@ -577,15 +714,6 @@ final class BallastAppState {
     }
 
     // MARK: - Private Helpers
-
-    private func refreshSiblingDetection() {
-        if let tareURL = URL(string: "tare://") {
-            isTareInstalled = UIApplication.shared.canOpenURL(tareURL)
-        }
-        if let gramURL = URL(string: "gram://") {
-            isGramInstalled = UIApplication.shared.canOpenURL(gramURL)
-        }
-    }
 
     private func refreshLocalSnapshot() async {
         snapshotRead += 1
@@ -624,26 +752,28 @@ final class BallastAppState {
         journalImpacts = snapshot.8
         weightTagImpacts = snapshot.9
 
-        await readTraining()
-        if case .success(let computedCockpit) = snapshot.4 {
-            let brief = await aiService.generateMorningBrief(cockpit: computedCockpit, mode: snapshot.1.aiMode)
+        if features.training || config.aiEnabled { await readTraining() }
+        if features.recovery, case .success(let computedCockpit) = snapshot.4 {
+            let brief = BallastAIService.deterministicMorningBrief(for: computedCockpit)
             if read == snapshotRead { morningBrief = brief }
         } else {
             morningBrief = nil
         }
     }
 
-    private static func loadWebhookConfiguration() -> WebhookConfiguration {
-        guard let data = UserDefaults.standard.data(forKey: webhookConfigDefaultsKey),
-              let decoded = try? BulkheadHealthCodec.makeDecoder().decode(WebhookConfiguration.self, from: data) else {
-            return WebhookConfiguration()
-        }
-        return decoded
-    }
-
-    private static func persistWebhookConfiguration(_ config: WebhookConfiguration) {
-        if let data = try? BulkheadHealthCodec.makeEncoder().encode(config) {
-            UserDefaults.standard.set(data, forKey: webhookConfigDefaultsKey)
-        }
+    private static func loadWebhookConfiguration(_ keychain: any KeychainStore) -> WebhookConfiguration {
+        do {
+            if let data = try keychain.data(forAccount: webhookConfigDefaultsKey) {
+                if let saved = try? JSONDecoder().decode(WebhookConfiguration.self, from: data) { return saved }
+                return try BulkheadHealthCodec.makeDecoder().decode(WebhookConfiguration.self, from: data)
+            }
+            if let data = UserDefaults.standard.data(forKey: webhookConfigDefaultsKey) {
+                let settings = try BulkheadHealthCodec.makeDecoder().decode(WebhookConfiguration.self, from: data)
+                try keychain.setData(data, forAccount: webhookConfigDefaultsKey)
+                UserDefaults.standard.removeObject(forKey: webhookConfigDefaultsKey)
+                return settings
+            }
+        } catch { return WebhookConfiguration() }
+        return WebhookConfiguration()
     }
 }

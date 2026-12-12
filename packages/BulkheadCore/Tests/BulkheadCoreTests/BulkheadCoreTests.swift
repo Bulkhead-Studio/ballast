@@ -3,14 +3,11 @@ import Testing
 @testable import BulkheadCore
 
 @Test func vesselDisplayNamesAndContainerLayoutAreCanonical() {
-    #expect(BulkheadVessel.tare.displayName == "Tare")
     #expect(BulkheadVessel.ballast.displayName == "Ballast")
-    #expect(BulkheadVessel.gram.displayName == "Gram")
     #expect(BulkheadVessel.messanen.displayName == "Messanen")
-    #expect(BulkheadVessel.telegraph.displayName == "Telegraph")
     #expect(BulkheadContainerLayout.schemaVersion == 1)
     #expect(BulkheadContainerLayout.ubiquityContainerIdentifier() == "iCloud.studio.bulkhead.dev.ballast")
-    #expect(BulkheadContainerLayout.dietaryEntriesInboxDirectory == "inbox/dietary-entries")
+    #expect(BulkheadContainerLayout.gramMealsInboxDirectory == "inbox/gram-meals")
     #expect(BulkheadContainerLayout.journalDirectory == "journal")
     #expect(BulkheadContainerLayout.configDirectory == "config")
 }

@@ -17,7 +17,7 @@ struct TrainProposalReview: View {
     @State private var invalid: String?
 
     private var current: Bool {
-        state.ownsCalendar && state.config.scopes.telegraphMCP &&
+        state.ownsCalendar && state.config.scopes.ballastMCP &&
             state.training.revision == request.batch.baseRevision &&
             state.trainingRequests.contains { $0.id == request.id && $0.digest == request.digest }
     }
@@ -29,7 +29,7 @@ struct TrainProposalReview: View {
                 Section {
                     VStack(alignment: .leading, spacing: 5) {
                         Text(draft.edits.isEmpty ? "Proposed changes" : "Your revision").font(.title.bold())
-                        Text("\(request.agentID) · via Telegraph").foregroundStyle(.secondary).font(.subheadline)
+                        Text("\(request.agentID) · via Ballast MCP").foregroundStyle(.secondary).font(.subheadline)
                     }
                     .listRowBackground(Color.clear).listRowInsets(EdgeInsets(top: 2, leading: 5, bottom: 4, trailing: 5))
                 }

@@ -12,16 +12,26 @@ struct MorningBriefSheet: View {
     @State private var answer: BallastEphemeralAnswer?
     @State private var isThinking = false
 
-    private let quickPrompts = [
-        "Why is my recovery what it is today?",
-        "How hard should I train today?",
-        "Which journal habits hurt my HRV most?"
-    ]
+    private var quickPrompts: [String] {
+        var questions: [String] = []
+        if state.features.training {
+            questions.append("What is planned for my next session?")
+            questions.append("How did the last session compare with the plan?")
+        }
+        if state.features.nutrition == .points {
+            questions.append("How do I estimate portions in a mixed meal?")
+        }
+        if state.features.recovery && state.config.aiMode != .chatGPT {
+            questions.append("Which readings affected my recovery today?")
+            if state.config.scopes.journal { questions.append("How do my habits relate to my sleep?") }
+        }
+        return questions
+    }
 
     var body: some View {
         NavigationStack {
             Form {
-                if let brief = state.morningBrief {
+                if state.features.recovery, let brief = state.morningBrief {
                     Section {
                         Text(brief.headline).font(.headline)
                         Text(brief.focusAction)
@@ -32,9 +42,13 @@ struct MorningBriefSheet: View {
                         Text(brief.backend.rawValue)
                     }
                 }
-                Section {
+                if state.inAppAgentEnabled {
+                    if let review = state.lastReview {
+                        Section("Latest workout · \(review.backend.rawValue)") { Text(review.answer) }
+                    }
+                    Section {
                     HStack {
-                        TextField("Recovery, sleep or habits", text: $question)
+                        TextField("Ask a question", text: $question)
                             .submitLabel(.send)
                             .onSubmit { runAsk() }
                         Button {
@@ -49,10 +63,14 @@ struct MorningBriefSheet: View {
                 } header: {
                     Text("Ask Ballast")
                 } footer: {
+                    if state.config.aiMode == .chatGPT {
+                        Text("Using ChatGPT plan")
+                        Link("Manage usage", destination: URL(string: "https://chatgpt.com/settings/usage")!)
+                    }
                     Text("Questions and answers clear when you close this sheet.")
                 }
 
-                Section("Suggestions") {
+                if !quickPrompts.isEmpty { Section("Suggestions") {
                     ForEach(quickPrompts, id: \.self) { prompt in
                         Button(prompt) {
                             question = prompt
@@ -60,7 +78,7 @@ struct MorningBriefSheet: View {
                         }
                         .font(.subheadline)
                     }
-                }
+                } }
 
                 if let answer {
                     Section("Answer · \(answer.backend.rawValue)") {
@@ -68,8 +86,10 @@ struct MorningBriefSheet: View {
                             .font(.subheadline)
                     }
                 }
+                }
             }
-            .navigationTitle("Morning Brief")
+            .onDisappear { state.assistantTask?.cancel() }
+            .navigationTitle(state.inAppAgentEnabled ? "Ask Ballast" : "Morning Brief")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
                 ToolbarItem(placement: .topBarTrailing) {

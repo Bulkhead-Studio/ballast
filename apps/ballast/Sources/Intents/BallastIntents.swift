@@ -1,5 +1,5 @@
 // BallastIntents — Native Apple OS Agentic Rail (Siri, Shortcuts, Spotlight, Action Button).
-// INVARIANT: Every intent invokes the exact same BallastCommandRouter used by SwiftUI & telegraph-mcp;
+// INVARIANT: Every intent invokes the exact same BallastCommandRouter used by SwiftUI & ballast-mcp;
 // runs strictly offline & silent in background (openAppWhenRun = false) with zero network requirements.
 // WHY: Gives users always-on, zero-Mac voice/Shortcut control over every Ballast metric, journal tag, and scope.
 
@@ -23,18 +23,16 @@ enum BallastSharedRouterFactory {
 enum BallastScopeAppEnum: String, AppEnum {
     case journal
     case strength
-    case telegraphMCP
+    case ballastMCP
     case privateWebhooks
-    case rawMacroMCPWrite
     case healthspan
 
     static let typeDisplayRepresentation = TypeDisplayRepresentation(name: "Ballast Scope")
     static let caseDisplayRepresentations: [BallastScopeAppEnum: DisplayRepresentation] = [
         .journal: "Journal & Impact Matrix",
         .strength: "Strength Trainer",
-        .telegraphMCP: "Telegraph MCP Bridge",
+        .ballastMCP: "Ballast MCP Bridge",
         .privateWebhooks: "Private Webhooks",
-        .rawMacroMCPWrite: "Raw-Macro MCP Write",
         .healthspan: "Healthspan Trajectory"
     ]
 }
@@ -52,6 +50,7 @@ struct GetBallastReadinessIntent: AppIntent {
     }
 
     static func execute(router: BallastCommandRouter, day: String? = nil) -> String {
+        guard let config = try? router.getConfig(), config.features?.recovery != false else { return "Recovery is off." }
         guard let cockpit = try? router.cockpitSnapshot(day: day) else {
             return "Ballast has no synced Apple Health data yet. Open Ballast to sync."
         }
@@ -84,6 +83,7 @@ struct ExplainBallastRecoveryIntent: AppIntent {
     }
 
     static func execute(router: BallastCommandRouter, day: String? = nil) -> String {
+        guard let config = try? router.getConfig(), config.features?.recovery != false else { return "Recovery is off." }
         guard let exp = try? router.explainRecovery(day: day) else {
             return "Unable to compute recovery explanation yet."
         }
@@ -130,6 +130,7 @@ struct LogBallastJournalIntent: AppIntent {
         day: String? = nil,
         router: BallastCommandRouter
     ) -> String {
+        guard let config = try? router.getConfig(), config.features?.recovery != false, config.scopes.journal else { return "Journal is off." }
         let extracted = BallastAIService.deterministicKeywordTags(from: tagsText)
         guard !extracted.isEmpty else {
             return "Specify at least one habit tag (for example: caffeine, sauna, magnesium)."
@@ -187,9 +188,12 @@ struct ToggleBallastScopeIntent: AppIntent {
         switch scope {
         case .journal: patch.journalScope = enabled
         case .strength: patch.strengthScope = enabled
-        case .telegraphMCP: patch.telegraphMCPScope = enabled
-        case .privateWebhooks: patch.privateWebhooksScope = enabled
-        case .rawMacroMCPWrite: patch.rawMacroMCPWriteScope = enabled
+        case .ballastMCP:
+            guard !enabled else { return "Enable external agents in Ballast Settings." }
+            patch.ballastMCPScope = false
+        case .privateWebhooks:
+            guard !enabled else { return "Enable webhooks in Ballast Settings." }
+            patch.privateWebhooksScope = false
         case .healthspan: patch.healthspanScope = enabled
         }
         do {
@@ -224,6 +228,7 @@ struct SetBallastSleepGoalIntent: AppIntent {
     }
 
     static func execute(hours: Double, router: BallastCommandRouter) -> String {
+        guard let config = try? router.getConfig(), config.features?.recovery != false else { return "Recovery is off." }
         do {
             let updated = try router.updateConfig(BallastConfigPatch(sleepGoalHours: hours))
             return String(format: "Set Ballast sleep goal to %.1f hours.", updated.sleepGoalHours)
@@ -237,6 +242,9 @@ struct SetBallastSleepGoalIntent: AppIntent {
 
 struct BallastAppShortcuts: AppShortcutsProvider {
     static var appShortcuts: [AppShortcut] {
+        AppShortcut(intent: LogNutritionMealIntent(),
+                    phrases: ["Log a meal in \(.applicationName)", "Log points in \(.applicationName)"],
+                    shortTitle: "Log Meal", systemImageName: "fork.knife")
         AppShortcut(
             intent: GetBallastReadinessIntent(),
             phrases: [

@@ -21,9 +21,11 @@
 	<key>CFBundleVersion</key>
 	<string>$(CURRENT_PROJECT_VERSION)</string>
 	<key>NSHealthShareUsageDescription</key>
-	<string>Use heart rate and active energy during a lift you start on Apple Watch.</string>
+	<string>Show heart rate, pace and distance during runs and lifts you start on Apple Watch.</string>
 	<key>NSHealthUpdateUsageDescription</key>
-	<string>Save your finished strength workout to Apple Health.</string>
+	<string>Save finished lifts and runs to Apple Health, including a route if you choose.</string>
+	<key>NSLocationWhenInUseUsageDescription</key>
+	<string>Save your outdoor run route to Apple Health while recording on your Watch.</string>
 	<key>WKApplication</key>
 	<true/>
 	<key>WKBackgroundModes</key>

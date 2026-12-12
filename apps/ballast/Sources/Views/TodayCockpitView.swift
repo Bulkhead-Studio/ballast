@@ -42,6 +42,14 @@ struct TodayCockpitView: View {
                     .symbolEffect(.rotate, isActive: state.isSyncing)
                     .disabled(state.isSyncing || state.healthSetup == nil)
                 }
+                if state.features.scale {
+                    ToolbarItem(placement: .topBarTrailing) {
+                        Button("Smart scale", systemImage: "scalemass") {
+                            state.scaleTrends = false
+                            state.showScale = true
+                        }
+                    }
+                }
                 ToolbarItem(placement: .topBarTrailing) {
                     Button("Settings", systemImage: "gearshape") { state.sheet = .settings }
                 }
@@ -64,6 +72,49 @@ struct TodayCockpitView: View {
                         .background(.orange.opacity(0.12), in: .rect(cornerRadius: 14))
                 }
 
+                if state.features.training {
+                    VStack(spacing: 0) {
+                        let nextSession = state.trainingSchedule.first { $0.isUpcoming(at: .now) }
+                        Button {
+                            state.trainingFocus = nextSession?.slot
+                            state.selectedTab = .train
+                        } label: {
+                            HStack(spacing: 12) {
+                                if let next = nextSession,
+                                   let date = next.id.minute {
+                                    Image(systemName: trainingIcon(for: next.activity))
+                                        .foregroundStyle(BulkheadPalette.gaugeEmerald)
+                                    VStack(alignment: .leading, spacing: 2) {
+                                        Text(next.title).fontWeight(.semibold)
+                                        Text("Up next · \(date.formatted(date: .abbreviated, time: next.slot?.time == nil ? .omitted : .shortened))")
+                                            .font(.caption).foregroundStyle(.secondary)
+                                    }
+                                } else {
+                                    Label("Start a workout", systemImage: "figure.mixed.cardio")
+                                }
+                                Spacer()
+                                chevron
+                            }
+                            .contentShape(Rectangle())
+                        }
+                        .accessibilityHint("Opens your schedule and workout history in Train")
+                        .padding(.vertical, 14)
+                    }
+                    .padding(.horizontal, 16)
+                    .background(.regularMaterial, in: .rect(cornerRadius: BulkheadMetrics.cardCornerRadius))
+                }
+                if state.inAppAgentEnabled, let review = state.lastReview {
+                    Button { state.sheet = .brief } label: {
+                        VStack(alignment: .leading, spacing: 6) {
+                            Label("Workout review", systemImage: "checklist").font(.headline)
+                            Text(review.answer).lineLimit(3).multilineTextAlignment(.leading)
+                        }
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .padding()
+                        .background(.regularMaterial, in: .rect(cornerRadius: BulkheadMetrics.cardCornerRadius))
+                    }.buttonStyle(.plain)
+                }
+
                 dial(cockpit)
                 scores(cockpit)
 
@@ -76,32 +127,6 @@ struct TodayCockpitView: View {
                 .background(.regularMaterial, in: .rect(cornerRadius: BulkheadMetrics.cardCornerRadius))
 
                 VStack(spacing: 0) {
-                    let nextSession = state.trainingSchedule.first { $0.isUpcoming(at: .now) }
-                    Button {
-                        state.trainingFocus = nextSession?.slot
-                        state.selectedTab = .train
-                    } label: {
-                        HStack(spacing: 12) {
-                            if let next = nextSession,
-                               let date = next.id.minute {
-                                Image(systemName: trainingIcon(for: next.activity))
-                                    .foregroundStyle(BulkheadPalette.gaugeEmerald)
-                                VStack(alignment: .leading, spacing: 2) {
-                                    Text(next.title).fontWeight(.semibold)
-                                    Text("Up next · \(date.formatted(date: .abbreviated, time: next.slot?.time == nil ? .omitted : .shortened))")
-                                        .font(.caption).foregroundStyle(.secondary)
-                                }
-                            } else {
-                                Label("Workout History", systemImage: "figure.mixed.cardio")
-                            }
-                            Spacer()
-                            chevron
-                        }
-                        .contentShape(Rectangle())
-                    }
-                    .accessibilityHint("Opens your schedule and workout history in Train")
-                    .padding(.vertical, 14)
-                    Divider()
                     Button {
                         state.sheet = .daily(.dayLog)
                     } label: {
@@ -247,7 +272,7 @@ struct TodayCockpitView: View {
                 Image(systemName: "sun.horizon.fill").foregroundStyle(BulkheadPalette.marineBrass)
                 VStack(alignment: .leading, spacing: 3) {
                     Text(cue).font(.subheadline.weight(.semibold))
-                    Text("Morning brief · Ask Ballast")
+                    Text(state.inAppAgentEnabled ? "Morning brief · Ask Ballast" : "Morning brief")
                         .font(.caption).foregroundStyle(.secondary)
                 }
                 Spacer()
@@ -257,7 +282,7 @@ struct TodayCockpitView: View {
             .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
-        .accessibilityHint("Opens the full brief and questions")
+        .accessibilityHint("Opens the full brief")
     }
 
     private func vitals(_ cockpit: BallastCockpitSnapshot) -> some View {
@@ -308,14 +333,14 @@ struct TodayCockpitView: View {
             if state.showsBody {
                 let body = cockpit.bodyComposition
                 let trend = cockpit.bodyTrends?.trendWeightKg.map { String(format: "Trend %.2f kg", $0) }
-                sibling("Body Mass", icon: "scalemass.fill", app: state.isTareInstalled ? "Tare Trends" : "Apple Health",
+                sibling("Body Mass", icon: "scalemass.fill", app: state.features.scale ? "Body trends" : "Apple Health",
                         value: body?.weightKg.map { String(format: "%.1f kg", $0) },
                         detail: trend ?? body?.bodyFatPercent.map { String(format: "%.1f%% body fat", $0) } ?? body?.sourceName,
                         open: { Task { await state.openBodyTrends() } })
             }
             if state.showsNutrition {
                 let food = cockpit.nutrition
-                sibling("Nutrition", icon: "fork.knife", app: state.isGramInstalled ? "Gram" : nil,
+                sibling("Nutrition", icon: "fork.knife", app: "Nutrition",
                         value: food?.energyKcal.map { "\(Int($0.rounded())) kcal" },
                         detail: food?.proteinGrams.map { "\(Int($0.rounded())) g protein" })
             }
@@ -337,7 +362,7 @@ struct TodayCockpitView: View {
         .padding(14)
         .background(.regularMaterial, in: .rect(cornerRadius: BulkheadMetrics.cardCornerRadius))
         if let app {
-            Button(action: open ?? { state.openSiblingVessel(app.lowercased()) }) { card }
+            Button(action: open ?? { state.selectedTab = .nutrition }) { card }
                 .buttonStyle(.plain)
                 .accessibilityHint("Opens \(app)")
         } else {

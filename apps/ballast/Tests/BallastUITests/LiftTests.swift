@@ -35,6 +35,37 @@ final class LiftTests: XCTestCase {
         return app.buttons.matching(NSPredicate(format: "label CONTAINS %@", suffix)).firstMatch
     }
 
+    func testOpenLiftStartsWithoutTemplateAndFinishesOnce() throws {
+        let app = XCUIApplication()
+        defer { app.terminate() }
+        app.launchArguments = ["-ballast.hasSeenWelcome", "YES", "-ballast.lift.includeHealth", "NO"]
+        app.launch()
+        try tap(app.tabBars.buttons["Train"])
+        try tap(app.buttons["Start Empty Lift"])
+        XCTAssertTrue(app.staticTexts["Ready to lift"].waitForExistence(timeout: 5))
+        try tap(app.buttons["Add Exercise"])
+        try tap(app.buttons["Pull-up"])
+        try tap(app.buttons["Log Set"])
+        try tap(app.buttons["Add Set, Pull-up"])
+        XCTAssertTrue(app.staticTexts["Set 2 of 4"].waitForExistence(timeout: 5))
+        try tap(app.buttons["Add Exercise"])
+        try tap(app.buttons["Dumbbell bench press"])
+        XCTAssertTrue(app.buttons["Add Set, Dumbbell bench press"].waitForExistence(timeout: 5))
+        capture("Live training")
+        app.terminate()
+        app.launch()
+        XCTAssertTrue(app.staticTexts["Set 2 of 4"].waitForExistence(timeout: 12))
+        try tap(app.buttons["Close"])
+        let resume = app.buttons.matching(NSPredicate(format: "label BEGINSWITH 'Resume · Open Lift'")).firstMatch
+        try tap(resume)
+        XCTAssertTrue(app.staticTexts["Set 2 of 4"].waitForExistence(timeout: 5))
+        try tap(app.buttons["Lift Options"])
+        try tap(app.buttons["Finish Early"])
+        try tap(app.buttons["Skip Remaining Sets and Finish"])
+        XCTAssertTrue(app.buttons["Start Empty Lift"].waitForExistence(timeout: 5))
+        XCTAssertFalse(resume.exists)
+    }
+
     func testPlanAndResume() throws {
         let app = XCUIApplication()
         defer { app.terminate() }
@@ -55,10 +86,7 @@ final class LiftTests: XCTestCase {
         try tap(app.buttons["Skip Set"])
         app.terminate()
         app.launch()
-        try tap(app.tabBars.buttons["Train"])
-        if !session.waitForExistence(timeout: 2) { app.swipeUp() }
-        try tap(session)
-        try tap(app.buttons["Resume Lift"])
+        XCTAssertTrue(app.buttons["Log Set"].waitForExistence(timeout: 12))
         XCTAssertTrue(app.staticTexts["Set 3 of 3"].waitForExistence(timeout: 5))
         capture("Recovered")
         try tap(app.buttons.matching(NSPredicate(format: "label BEGINSWITH 'Set 1, Push-up'")).firstMatch)
@@ -66,6 +94,8 @@ final class LiftTests: XCTestCase {
         XCTAssertTrue(app.staticTexts["Set 3 of 3"].exists)
         try tap(app.buttons["Log Set"])
         try tap(app.buttons["Finish Lift"])
+        if !session.waitForExistence(timeout: 2) { app.swipeUp() }
+        try tap(session)
         XCTAssertTrue(app.buttons["View Log"].waitForExistence(timeout: 5))
     }
 
@@ -105,10 +135,7 @@ final class LiftTests: XCTestCase {
         XCTAssertTrue(app.staticTexts["Set 1 of 3"].waitForExistence(timeout: 5))
         app.terminate()
         app.launch()
-        try tap(app.tabBars.buttons["Train"])
-        if !session.waitForExistence(timeout: 2) { app.swipeUp() }
-        try tap(session)
-        try tap(app.buttons["Resume Lift"])
+        XCTAssertTrue(app.buttons["Log Set"].waitForExistence(timeout: 12))
         let skipped = app.buttons.matching(NSPredicate(format: "label CONTAINS 'Warm-up 1' AND label CONTAINS 'Skipped'")).firstMatch
         try tap(skipped)
         XCTAssertTrue(app.buttons["Options for Warm-up 1, Push-up"].waitForExistence(timeout: 5))
@@ -122,6 +149,8 @@ final class LiftTests: XCTestCase {
         capture("Skipped warm-up and second set")
         try tap(app.buttons["Log Set"])
         try tap(app.buttons["Finish Lift"])
+        if !session.waitForExistence(timeout: 2) { app.swipeUp() }
+        try tap(session)
         XCTAssertTrue(app.buttons["View Log"].waitForExistence(timeout: 5))
     }
 

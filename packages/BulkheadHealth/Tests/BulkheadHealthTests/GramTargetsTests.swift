@@ -8,15 +8,15 @@ import Testing
 
 private struct TargetFixture {
     let store = CoordinatedContainerFileStore(rootURL: FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString))
-    let writer = TelegraphGrant(agentID: "writer", capabilities: [.nutritionRead, .nutritionWrite])
-    let reader = TelegraphGrant(agentID: "reader", capabilities: [.nutritionRead])
+    let writer = AgentGrant(agentID: "writer", capabilities: [.nutritionRead, .nutritionWrite])
+    let reader = AgentGrant(agentID: "reader", capabilities: [.nutritionRead])
     let initial = GramTargets(revision: UUID(), base: .init(protein: 6, carb: 4, fat: 3), weekly: true,
                               assignments: [1: .training, 2: .rest], profiles: [.rest: .init(protein: 5, carb: 2, fat: 2)])
     var inbox: GramTargetsInbox { GramTargetsInbox(store: store) }
-    var caller: TelegraphDelegation { TelegraphDelegation(writer) }
+    var caller: AgentDelegation { AgentDelegation(writer) }
 
     func publish() throws {
-        try store.saveConfig(.init())
+        try store.saveConfig(.init(scopes: .init(ballastMCP: true)))
         var calendar = TrainingCalendar()
         calendar.ownerID = UUID()
         calendar.agentGrants = [writer.agentID: writer, reader.agentID: reader]
@@ -35,7 +35,7 @@ private struct TargetFixture {
     try f.publish()
     let edit = try f.patch(#"{"base":{"carb":4.5},"assignments":{"3":"social"},"profiles":{"rest":{"fat":2.5}}}"#)
     let id = UUID()
-    let reader = TelegraphDelegation(f.reader)
+    let reader = AgentDelegation(f.reader)
     #expect(throws: GramTargetError.disabled) {
         try f.inbox.submit(edit, id: id, baseRevision: f.initial.revision, caller: reader)
     }
@@ -83,9 +83,9 @@ private struct TargetFixture {
     _ = try f.inbox.submit(edit, id: UUID(), baseRevision: saved.revision, caller: f.caller)
     let router = BallastCommandRouter(store: f.store)
     var calendar = try router.trainingCalendar()
-    calendar.agentGrants?[f.writer.agentID] = TelegraphGrant(agentID: f.writer.agentID, capabilities: f.writer.capabilities)
+    calendar.agentGrants?[f.writer.agentID] = AgentGrant(agentID: f.writer.agentID, capabilities: f.writer.capabilities)
     try router.persist(calendar)
     try f.inbox.reconcile(saved) { _ in Issue.record("Reissued grant revived a pending edit") }
     #expect(throws: GramTargetError.disabled) { try f.inbox.targets(for: f.caller) }
-    #expect(try f.inbox.targets(for: TelegraphDelegation(f.reader)).0 == saved)
+    #expect(try f.inbox.targets(for: AgentDelegation(f.reader)).0 == saved)
 }

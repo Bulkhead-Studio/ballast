@@ -682,10 +682,10 @@ private struct Fixture {
     try await owner.setStatusAccess(agentID: "coach", allowed: false, now: now)
     #expect(!f.router.canReadChangeStatus(agentID: "coach", now: now))
     #expect(f.router.canReadChangeStatus(agentID: "other", now: now))
-    _ = try f.router.updateConfig(.init(telegraphMCPScope: false))
+    _ = try f.router.updateConfig(.init(ballastMCPScope: false))
     #expect(!f.router.canReadChangeStatus(agentID: "other", now: now))
     await #expect(throws: TrainingError.self) { try await owner.setStatusAccess(agentID: "coach", allowed: true) }
-    _ = try f.router.updateConfig(.init(telegraphMCPScope: true))
+    _ = try f.router.updateConfig(.init(ballastMCPScope: true))
     try await other.claimCalendar()
     #expect(!f.router.canReadChangeStatus(agentID: "other", now: now))
 }

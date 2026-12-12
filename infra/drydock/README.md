@@ -1,20 +1,36 @@
-# Drydock (`infra/drydock`)
+# Drydock
 
-Shared build, Wi-Fi `devicectl` beta deployment, and headless App Store Connect API provisioning for all vessels in `bulkhead-studio/ios`.
+[deploy-wifi.sh](deploy-wifi.sh) generates the Xcode project, builds the selected scheme, installs it over Wi-Fi and launches it on a paired Developer Mode iPhone.
 
-## Usage
+## Install Ballast
+
+1. Use a Mac with Xcode, the iOS and watchOS SDKs, XcodeGen and Python 3. Run the commands below from the repository root.
+2. For a first install, copy [the signing template](../../Config/LocalSigning.xcconfig.example) to `Config/LocalSigning.xcconfig` and set your development team and bundle prefix there. Linked worktrees can use the primary worktree’s file.
+3. For an upgrade, keep the existing signing team, bundle prefix, [iCloud container and nutrition App Group](../../apps/ballast/Ballast.entitlements). Ensure the signing profiles cover the app, Watch companion and widget.
 
 ```sh
-# 1. Configure local signing once (gitignored):
-cp Config/LocalSigning.xcconfig.example Config/LocalSigning.xcconfig
-
-# 2. Build, install, and launch any app over Wi-Fi on a Developer Mode iPhone
-#    (bundle ID is auto-read from Info.plist; linked git worktrees inherit root LocalSigning.xcconfig):
-./infra/drydock/deploy-wifi.sh apps/gram Gram
+./infra/drydock/deploy-wifi.sh apps/ballast Ballast --release
 ```
 
-## Duplicate-App Guard
-Drydock fails closed if the built app falls back to `studio.bulkhead.dev.*` or if a different bundle ID with the same app name is already installed on the iPhone, so reinstalls always upgrade the single canonical app in place. Pass `--replace-duplicate` to uninstall a stale developer copy first, or `--allow-dev-bundle-id` to opt into the fallback prefix.
+`--release` uses an optimized build signed for development. Omit it for Debug. Drydock reads the bundle ID from the built app. It rejects fallback IDs and conflicting app names by default. If it reports a conflict, check the signing configuration before proceeding.
 
-## Headless Provisioning (Optional)
-Set `ASC_OP_VAULT` + `ASC_OP_ITEM` (1Password CLI item with `.p8` attachment and `issuer-id` field) or `ASC_KEY_PATH` + `ASC_KEY_ID` + `ASC_ISSUER_ID` in gitignored `Config/LocalSigning.xcconfig` (or env). Drydock fetches the `.p8` into a `chmod 600` temp directory and removes it automatically on exit.
+The default build leaves ChatGPT sign-in unavailable. [Ballast’s plist](../../apps/ballast/Resources/Info.plist) reads `BALLAST_CHATGPT_CLIENT_ID` and `BALLAST_CHATGPT_CALLBACK`. A working build also needs an approved public client, an associated HTTPS callback and [provider authorization](../../SECURITY.md#assistant-providers).
+
+## Optional model access
+
+- **ChatGPT** — Follow [OpenAI’s native registration instructions](https://developers.openai.com/siwc/native-mobile). In a local build configuration set both plist inputs above. Register the exact HTTPS URL and add `applinks:` and `webcredentials:` for its host to the app’s Associated Domains. Serve the matching Apple App Site Association file on that host. Use an approved public client with direct ChatGPT plan access. Keep client secrets out of the app.
+- **Apple Private Cloud Compute** — Request [Apple’s managed entitlement](https://developer.apple.com/private-cloud-compute/) if eligible. Sign an approved build with `com.apple.developer.private-cloud-compute`. The framework controls model availability. Ballast has no model tier selector for this provider.
+- **External agents** — Use [Ballast MCP](../../tools/ballast-mcp/README.md) from a client you control. No ChatGPT app registration or Apple cloud model entitlement is required for this path.
+
+## Verify the upgrade
+
+Keep existing apps installed and stop using their widgets or Shortcuts during the transition. Follow the [migration steps](../../apps/ballast/README.md#moving-to-ballast).
+
+- Open Ballast and check your programme, recent sets and Health access. **Settings → Automations and diagnostics** shows whether the app found its private iCloud container.
+- Select **Nutrition → Points**. Check a known meal, targets and reminders before resuming food logging. If the log is empty or unavailable, keep the old app and verify the App Group and signing prefix.
+- Resolve held readings and disconnect the scale in the previous app. Pair it in Ballast, restore your settings and check that one new weigh-in produces one Health entry.
+- Check selected Watch features and replace any previous food widget with the Ballast widget. Test one entry and confirm it appears once.
+
+## Optional provisioning
+
+For App Store Connect provisioning, set `ASC_OP_VAULT` and `ASC_OP_ITEM` for a 1Password item with a `.p8` attachment and `issuer-id` field. Alternatively set `ASC_KEY_PATH`, `ASC_KEY_ID` and `ASC_ISSUER_ID`. Use the environment or ignored local signing file. Drydock removes its temporary 1Password files on exit.

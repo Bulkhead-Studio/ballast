@@ -1,22 +1,70 @@
-# Security & Privacy Policy (`Bulkhead Studio`)
+# Security and privacy
 
-Every app in `bulkhead-studio/ios` follows a watertight privacy-by-architecture ("Data Not Collected") posture:
+Bulkhead Studio operates no app backend, user accounts, analytics pipeline or crash collector. Ballast can share data through Apple services, a chosen assistant, a trusted Mac client or a webhook. Each connection has its own controls. [Messanen](apps/messanen/README.md) filters messages on device.
 
-- **Zero developer servers:** Bulkhead Studio operates no backend servers, analytics pipelines, crash collectors, or user accounts.
-- **Least-privilege network isolation:** Local-only apps (`Tare`, `Gram`, `Messanen`) make zero network requests. Optional outbound webhooks (`Ballast`) send data strictly to user-configured endpoints with credentials stored exclusively in iOS Keychain; optional in-app Apple Intelligence Private Cloud Compute (`Ballast`, iOS 27+) is strictly opt-in and stateless.
-- **Protected health data:** HealthKit data never leaves the user's Apple devices and private iCloud account unless explicitly routed to a user-configured private webhook. Locked-screen HealthKit writes use write-only `HKHealthStore.save(...)` without querying sealed databases.
-- **Zero secrets in Git:** Signing configs (`LocalSigning.xcconfig`), Apple Team IDs, device UDIDs, API keys, and personal health exports must never be committed (enforced by `scripts/check-private.sh` and `scripts/check-invariants.py`).
+## Storage and access
 
-## Private Telegraph
+- Apple Health holds authorized measurements and workouts. Ballast’s [private container](packages/BulkheadHealth/Sources/BulkheadHealth/ContainerFileStore.swift) can hold workout records, daily summaries, body trends, plans, sets, journal entries, settings and agent requests. Medication access is separate. When iCloud is unavailable, the app uses local storage. Check **Settings → Automations and diagnostics** before relying on Mac sync.
+- The [food log](apps/ballast/Nutrition/NutritionRootView.swift) lives in the local App Group shared with the widget. Health export, agent meal requests and target changes are separate paths. [Scale](apps/ballast/Scale/) pairs over Bluetooth and keeps held readings and settings on the phone.
+- Changing [features](packages/BulkheadHealth/Sources/BulkheadHealth/BallastFeatures.swift) narrows available tools and keeps saved history. Review Health permissions separately in Apple Health.
 
-[Telegraph](tools/telegraph-mcp/README.md) runs one Mac worker per client. The managing iPhone grants individual data categories and commands until the selected expiry or revocation. Both stdio and HTTP recheck the [same policy](tools/telegraph-mcp/Sources/TelegraphMCPCore/ToolAccess.swift) for discovery and invocation. Permission changes invalidate queued grant-bound requests when the writing app checks them. Calendar transfer clears the grants. The global switch pauses access. Turning it back on restores unexpired grants.
+## Assistant providers
 
-Private HTTP binds only to loopback. [Serve](https://tailscale.com/docs/features/tailscale-serve) can provide private HTTPS. Each worker requires a dedicated bearer file or [OAuth binding](tools/telegraph-mcp/Sources/TelegraphMCPCore/OAuthResource.swift). Introspection sends the access token to the configured authorization server, without tool arguments or results. A notes grant carries no Telegraph rights. Change Status Access remains a separate 24-hour permission to check existing proposals.
+**AI** starts off. Turning it off stops the in-app assistant and external agent access once the change reaches each device. Re-enabling a connection can restore unexpired grants. Revoke a grant to remove it. Webhooks have their own switch. The [assistant](apps/ballast/Sources/AI/AssistantSession.swift) reports provider errors without switching providers.
 
-The Mac account, launcher, iCloud container and client remain trusted. Anyone holding the credential can act within the grant. Stop the process or remove its local credential file for immediate cutoff of new HTTP requests. Revoking on the phone depends on iCloud propagation. Already returned results cannot be recalled. Recent Actions retains up to 24 command names, timestamps and opaque IDs per grant in the private container. It omits tool inputs, outputs and reads.
+| Selection | Where requests go |
+|---|---|
+| On-Device Only | Apple’s local model must be available on the device. |
+| Apple Private Cloud Compute | Apple processes requests remotely. Ballast checks for iOS 27 or later, model availability and remaining quota. |
+| ChatGPT | OpenAI receives the prompt and permitted tool results. This may include typed meal descriptions, programme details and shared exercise logs. Eligible requests can use the connected account’s plan or credits. |
 
-Only use personal health data with local processing on your own Apple devices. A local client can still send results to a cloud model. Keep real endpoints off the public internet and out of hosted connectors. The operator must verify the client and its processing destination. Test other clients against isolated synthetic containers only.
+The default build ships without ChatGPT registration or credentials. [Sign-in](apps/ballast/Sources/AI/ChatGPTSignIn.swift) requires an approved iOS public client, its associated HTTPS callback and verified identity claims. The [client](apps/ballast/Sources/AI/ChatGPTClient.swift) also requires direct plan access and a usable model. It stores account tokens in Keychain. Use **Disconnect ChatGPT** to remove local credentials.
 
-Before App Store distribution, review the existing app-managed health snapshots against [App Review Guidelines 5.1.3](https://developer.apple.com/app-store/review/guidelines/#health-and-health-research). Any third-party disclosure requires a separate decision under [Apple’s HealthKit privacy requirements](https://developer.apple.com/documentation/healthkit/protecting-user-privacy) and the explicit consent rules in section 5.1.2.
+[Assistant permissions](tools/ballast-mcp/Sources/BallastMCPCore/EmbeddedAgent.swift) limit tool access. ChatGPT has a further restriction to programme and strength tools. Meal estimation has no tools. **Review my programme** is a separate opt-in that uses read-only access with the selected provider while Ballast is active.
 
-Report security issues privately via GitHub Security Advisories on `bulkhead-studio/ios`.
+## Ballast MCP
+
+The managing iPhone grants each client specific reads and actions until expiry or revocation. The [tool policy](tools/ballast-mcp/Sources/BallastMCPCore/ToolAccess.swift) checks both discovery and invocation. Allowed writes can run automatically. New exercise definitions always require review. Editing a grant invalidates pending commands tied to its old ID when Ballast checks them. [Recent Actions](packages/BulkheadHealth/Sources/BulkheadHealth/AgentActivity.swift) retains up to 24 command names, timestamps and opaque IDs per grant. It omits reads and payloads.
+
+[Mac setup](tools/ballast-mcp/README.md) uses a separate worker per client. Private HTTP binds to loopback and requires a dedicated credential or OAuth binding. Token introspection sends the access token to the configured authorization server. Tool arguments and results stay out of that exchange. Anyone with the credential can act within the grant.
+
+Trust the Mac account, launcher, container and client. A local client can forward results to a remote model. Use local processing on your own Apple devices for personal Health data. Keep real endpoints off the public internet and hosted connectors. Test other clients with isolated synthetic data. To cut off new requests immediately, stop the worker. Phone revocation depends on iCloud sync and cannot recall results already returned.
+
+## Webhooks
+
+Configure an HTTPS receiver you control under **Settings → Automations and diagnostics**. Ballast stores the endpoint and authentication secret in Keychain. **Test Ping** sends `ballast.ping`. Choose the payload before enabling delivery.
+
+- **Workout finished** sends [`workout.finished`](packages/BulkheadHealth/Sources/BulkheadHealth/WorkoutFinish.swift) for new lifts and runs after opt-in. The event identifies the workout, optional planned session, sport and completion time. It excludes sets, routes and vitals.
+- **Full Health deltas** shares workout records and daily summaries through `workout.synced` and `daily.updated`. This mode can disclose sensitive Health fields to the receiver.
+
+The [dispatcher](packages/BulkheadHealth/Sources/BulkheadHealth/WebhookDispatcher.swift) queues failed deliveries locally and retries due events with backoff. The default queue holds 200 deliveries with up to eight attempts each. Receivers should deduplicate `Idempotency-Key` and return a 2xx response. **Flush** retries due items. Changing the endpoint or event mode clears pending deliveries.
+
+### Workout finished event
+
+The following lift is synthetic.
+
+```json
+{
+  "schemaVersion": 1,
+  "vessel": "ballast",
+  "event": "workout.finished",
+  "deliveryID": "00000000-0000-4000-8000-000000000001",
+  "timestamp": "2026-12-12T13:20:00Z",
+  "finish": {
+    "id": "00000000-0000-4000-8000-000000000001",
+    "sport": "strength",
+    "finishedAt": "2026-12-12T13:20:00Z",
+    "sessionID": "00000000-0000-4000-8000-000000000002"
+  }
+}
+```
+
+## Distribution
+
+Keep signing identities, credentials, device identifiers and health exports out of Git and public logs. Run [the privacy checks](scripts/check-private.sh) before submitting changes.
+
+Before App Store distribution, review app-managed health snapshots and third-party disclosures against [App Review Guidelines 5.1](https://developer.apple.com/app-store/review/guidelines/#privacy) and [HealthKit privacy guidance](https://developer.apple.com/documentation/healthkit/protecting-user-privacy).
+
+## Reporting
+
+Report security issues privately through GitHub Security Advisories for `bulkhead-studio/ios`. Use synthetic examples and remove identifying data.

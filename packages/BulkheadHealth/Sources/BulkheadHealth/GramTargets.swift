@@ -83,8 +83,8 @@ public enum GramTargetError: Error, LocalizedError, Equatable {
 
     public var errorDescription: String? {
         switch self {
-        case .disabled: "Gram targets require nutrition access in Ballast."
-        case .unavailable: "Open Gram on iPhone to publish the current targets."
+        case .disabled: "Enable nutrition access in Ballast to use point targets."
+        case .unavailable: "Open Ballast on iPhone to publish the current targets."
         case .invalid: "Use half-point increments from 1 to 20 for protein and 0.5 to 20 for carbs and fat."
         case .stale: "Targets changed. Read the latest revision before editing."
         case .conflict: "Use a new change ID for a different edit."

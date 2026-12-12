@@ -1,0 +1,166 @@
+// LiveLiftTests — Exercise the same calendar commands sent from a phone on the gym floor.
+// INVARIANT: Pinned programmes, delivered runs and completed rows survive local edits and retries.
+// WHY: Starting empty must not require a synthetic prescription or round-trip to the editor.
+
+import Foundation
+import Testing
+import WorkoutKit
+@testable import BulkheadHealth
+
+@Suite struct LiveLiftTests {
+    private let now = Date(timeIntervalSince1970: 1_781_555_000)
+
+    @Test func unplannedLiftSurvivesEditsRelaunchAndRetry() throws {
+        var calendar = TrainingCalendar()
+        let fixed = TrainingEntry(slot: .init(day: "2026-06-19", title: "Fixed run"))
+        calendar.entries = [fixed]
+        let session = UUID()
+        func perform(_ action: LiftAction) throws {
+            try calendar.performLift(.init(sessionID: session, revision: calendar.revision, action: action), now: now)
+        }
+        let start = LiftOperation(sessionID: session, revision: 0, action: .startEmpty(timeZone: "UTC", health: true))
+        try calendar.performLift(start, now: now)
+        try calendar.performLift(start, now: now)
+        #expect(calendar.entries.count == 2)
+        #expect(calendar.entries[1].pinned)
+        #expect(calendar.entries[1].lift?.recordsHealth == true)
+        #expect(calendar.entries[1].lift?.next == nil)
+        #expect(throws: TrainingError.self) { try perform(.finish(effort: nil)) }
+        var press = try #require(StrengthLibrary().variant("pushup")?.prescription())
+        press.restSeconds = 90
+        press.sets = 2
+        try perform(.exercise(index: nil, target: press, library: nil))
+        let result = SetPerformance(segments: [.init(count: 7)])
+        try perform(.record(result))
+        let row = try #require(calendar.entries[1].lift?.rows.first)
+        #expect(calendar.entries[1].lift?.restUntil == now.addingTimeInterval(90))
+        press.sets = 3
+        try perform(.exercise(index: 0, target: press, library: nil))
+        var pull = try #require(StrengthLibrary().variant("pullup")?.prescription())
+        pull.sets = 1
+        try perform(.exercise(index: nil, target: pull, library: nil))
+        try perform(.reorder([1, 0]))
+        try perform(.skip)
+        var summary = try #require(calendar.entries[1].lift)
+        #expect(summary.rows.last?.exercise.name == "Pull-up")
+        #expect(summary.next?.round == 2)
+        calendar = try JSONDecoder().decode(TrainingCalendar.self, from: JSONEncoder().encode(calendar))
+        summary = try #require(calendar.entries[1].lift)
+        #expect(summary.matches(calendar.entries[1]))
+        #expect(summary.rows.first == row)
+        #expect(summary.remaining.count == 2)
+        #expect(summary.executionOrder == [1, 0])
+        #expect(summary.restUntil == now.addingTimeInterval(90))
+        try perform(.record(result))
+        let finish = LiftOperation(sessionID: session, revision: calendar.revision, action: .finishEarly(effort: 7))
+        try calendar.performLift(finish, now: now.addingTimeInterval(150))
+        let saved = calendar
+        try calendar.performLift(finish, now: now.addingTimeInterval(250))
+        #expect(saved == calendar)
+        #expect(saved.entries[1].lift?.rows.count == 4)
+        #expect(saved.entries[1].lift?.rows.first == row)
+        #expect(saved.entries[1].lift?.finishedAt == now.addingTimeInterval(150))
+        #expect(saved.entries[1].strengthMetadata?.externalUUID == start.id)
+        #expect(saved.entries.first == fixed)
+        #expect(throws: TrainingError.self) { try perform(.exercise(index: nil, target: pull, library: nil)) }
+        #expect(throws: TrainingError.self) { try perform(.finish(effort: nil)) }
+    }
+
+    @Test func occurrenceEditsDoNotEraseActualsOrChangeTheTemplate() throws {
+        var calendar = TrainingCalendar()
+        let first = try #require(StrengthLibrary().variant("pushup")?.prescription())
+        let slot = TrainingSlot(day: "2026-06-21", title: "Upper", activity: "strength_training", exercises: [first])
+        calendar.entries = [.init(slot: slot)]
+        func perform(_ action: LiftAction) throws {
+            try calendar.performLift(.init(sessionID: slot.id, revision: calendar.revision, action: action), now: now)
+        }
+        try perform(.start)
+        #expect(throws: TrainingError.self) { try perform(.startEmpty(timeZone: "UTC", health: false)) }
+        try perform(.record(.init(segments: [.init(count: 7)])))
+        try perform(.skip)
+        let initial = calendar
+        var revised = first
+        revised.sets = 1
+        #expect(throws: TrainingError.self) { try perform(.exercise(index: 0, target: revised, library: nil)) }
+        #expect(throws: TrainingError.self) { try perform(.reorder([0, 0])) }
+        #expect(throws: TrainingError.self) { try perform(.reorder([])) }
+        #expect(throws: TrainingError.self) { try perform(.reorder([-1])) }
+        #expect(calendar == initial)
+        revised.sets = 4
+        try perform(.exercise(index: 0, target: revised, library: nil))
+        let skipped = try #require(calendar.entries[0].lift?.rows.last)
+        try perform(.restoreSkip(skipped.id))
+        #expect(calendar.entries[0].lift?.remaining.count == 3)
+        #expect(calendar.entries[0].slot == slot)
+        #expect(calendar.entries[0].lift?.plan == slot.exercises)
+        #expect(calendar.entries[0].lift?.rows.first?.exercise == first)
+        #expect(calendar.entries[0].lift?.matches(calendar.entries[0]) == true)
+    }
+
+    @Test func emptyDiscardAndCustomLibraryCommitAreAtomic() throws {
+        var calendar = TrainingCalendar()
+        let session = UUID()
+        func perform(_ action: LiftAction) throws {
+            try calendar.performLift(.init(sessionID: session, revision: calendar.revision, action: action), now: now)
+        }
+        try perform(.startEmpty(timeZone: "UTC", health: false))
+        let variant = LiftVariant(UUID().uuidString, "New row", "Pull", .bodyweight)
+        var library = StrengthLibrary()
+        library.custom.append(variant)
+        library.favorites = [variant.id, "pushup"]
+        var invalid = variant.prescription()
+        invalid.sets = 101
+        #expect(throws: TrainingError.self) {
+            try perform(.exercise(index: nil, target: invalid, library: .init(library)))
+        }
+        #expect(calendar.strengthLibrary.custom.isEmpty)
+        let op = LiftOperation(sessionID: session, revision: calendar.revision,
+                               action: .exercise(index: nil, target: variant.prescription(), library: .init(library)))
+        try calendar.performLift(op, now: now)
+        let replay = try JSONDecoder().decode(LiftOperation.self, from: JSONEncoder().encode(op))
+        try calendar.performLift(replay, now: now)
+        #expect(calendar.strengthLibrary == library)
+        #expect(calendar.entries.first?.lift?.executionOrder == [0])
+        try perform(.discardEmpty)
+        #expect(calendar.entries.isEmpty)
+    }
+}
+
+private struct NoWatch: WatchWorkoutScheduling {
+    let capacity = 0
+    func isSupported() -> Bool { false }
+    func authorizationState() async -> WatchSchedulerAuthState { .unsupported }
+    func requestAuthorization() async -> WatchSchedulerAuthState { .unsupported }
+    func scheduledPlans() async -> [ScheduledWatchPlanSummary] { [] }
+    func schedule(_ plan: PlannedWatchWorkout) async throws -> WorkoutPlan { throw CocoaError(.featureUnsupported) }
+    func remove(_ plan: PlannedWatchWorkout) async throws { throw CocoaError(.featureUnsupported) }
+}
+
+@Test func phoneRecordingOnlyLinksVerifiedHealthIdentity() async throws {
+    let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+    defer { try? FileManager.default.removeItem(at: directory) }
+    let store = CoordinatedContainerFileStore(rootURL: directory)
+    let writer = WorkoutInboxProcessor(store: store, scheduler: NoWatch(), deviceID: UUID())
+    let router = BallastCommandRouter(store: store)
+    let now = Date()
+    let id = UUID()
+    let start = LiftOperation(sessionID: id, revision: 0, action: .startEmpty(timeZone: "UTC", health: true))
+    try await writer.performLift(start, now: now)
+    let exercise = try #require(StrengthLibrary().variant("pushup")?.prescription())
+    try await writer.performLift(.init(sessionID: id, revision: 1, action: .exercise(index: nil, target: exercise, library: nil)))
+    try await writer.performLift(.init(sessionID: id, revision: 2, action: .record(.init(segments: [.init(count: 9)]))))
+    let finish = LiftOperation(sessionID: id, revision: 3, action: .finishEarly(effort: 7))
+    let end = now.addingTimeInterval(600)
+    try await writer.performLift(finish, now: end)
+    try await writer.performLift(finish, now: end)
+    #expect(try store.loadWorkouts().isEmpty)
+    let metadata = StrengthWorkoutMetadataSeam(externalUUID: start.id)
+    for identifier in ["mismatch", metadata.syncIdentifier] {
+        try store.saveWorkout(.init(externalUUID: start.id, activityType: "strength_training", syncIdentifier: identifier,
+                                    start: now, end: end, durationSeconds: 600))
+        _ = try await writer.processInbox(now: end)
+        let saved = try #require(router.trainingCalendar().entries.first)
+        #expect(saved.workoutID == (identifier == metadata.syncIdentifier ? start.id : nil))
+        #expect(saved.lift?.rows.compactMap(\.performance).count == 1)
+    }
+}

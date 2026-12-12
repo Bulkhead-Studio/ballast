@@ -1,4 +1,7 @@
 name: Ballast
+include:
+  - path: NutritionWidget/target.yml
+    relativePaths: false
 options:
   bundleIdPrefix: $(BULKHEAD_BUNDLE_ID_PREFIX)
   deploymentTarget:
@@ -11,6 +14,8 @@ configFiles:
   Release: ../../Config/Base.xcconfig
 
 packages:
+  BallastMCP:
+    path: ../../tools/ballast-mcp
   BulkheadCore:
     path: ../../packages/BulkheadCore
   BulkheadUI:
@@ -25,8 +30,8 @@ settings:
     SWIFT_STRICT_CONCURRENCY: complete
     ENABLE_USER_SCRIPT_SANDBOXING: YES
     CODE_SIGN_STYLE: Automatic
-    MARKETING_VERSION: "0.6.0"
-    CURRENT_PROJECT_VERSION: "10"
+    MARKETING_VERSION: "0.7.0"
+    CURRENT_PROJECT_VERSION: "11"
 
 targets:
   Ballast:
@@ -35,6 +40,8 @@ targets:
     deploymentTarget: "26.0"
     sources:
       - path: Sources
+      - path: Scale
+      - path: Nutrition
       - path: Shared
       - path: Resources/Assets.xcassets
       - path: Resources/PrivacyInfo.xcprivacy
@@ -42,10 +49,16 @@ targets:
         type: folder
         buildPhase: resources
     dependencies:
+      - target: NutritionWidget
+        embed: true
+      - package: BallastMCP
+        product: BallastMCPCore
       - target: BallastWatch
         embed: true
       - package: BulkheadCore
         product: BulkheadCore
+      - package: BulkheadCore
+        product: BulkheadSignals
       - package: BulkheadUI
         product: BulkheadUI
       - package: BulkheadHealth
@@ -97,10 +110,16 @@ targets:
     deploymentTarget: "26.0"
     sources:
       - path: Tests/BallastTests
+      - path: Tests/ScaleTests
+      - path: Tests/NutritionTests
     dependencies:
       - target: Ballast
+      - package: BallastMCP
+        product: BallastMCPCore
       - package: BulkheadCore
         product: BulkheadCore
+      - package: BulkheadCore
+        product: BulkheadSignals
       - package: BulkheadUI
         product: BulkheadUI
       - package: BulkheadHealth

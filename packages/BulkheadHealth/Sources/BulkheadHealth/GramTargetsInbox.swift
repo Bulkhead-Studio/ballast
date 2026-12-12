@@ -9,7 +9,7 @@ public struct GramTargetsInbox: Sendable {
 
     private struct Request: Codable, Equatable {
         let id: UUID
-        let delegation: TelegraphDelegation
+        let delegation: AgentDelegation
         let baseRevision: UUID
         let patch: GramTargetPatch
         var nextRevision = UUID()
@@ -26,7 +26,7 @@ public struct GramTargetsInbox: Sendable {
         router = BallastCommandRouter(store: store)
     }
 
-    private func url(_ caller: TelegraphDelegation, _ id: UUID) -> URL {
+    private func url(_ caller: AgentDelegation, _ id: UUID) -> URL {
         inbox.appendingPathComponent("\(caller.grantID.uuidString)-\(id.uuidString).json")
     }
 
@@ -35,13 +35,13 @@ public struct GramTargetsInbox: Sendable {
         return try BulkheadHealthCodec.makeDecoder().decode(type, from: data)
     }
 
-    private func permits(_ caller: TelegraphDelegation, write: Bool = false) -> Bool {
-        guard let live = router.telegraphGrant(agentID: caller.agentID),
+    private func permits(_ caller: AgentDelegation, write: Bool = false) -> Bool {
+        guard let live = router.agentGrant(agentID: caller.agentID),
               caller.grantID == live.id, live.allows(.nutritionRead) else { return false }
         return !write || live.allows(.nutritionWrite)
     }
 
-    public func targets(for caller: TelegraphDelegation, changeID: UUID? = nil) throws -> (GramTargets, Status?) {
+    public func targets(for caller: AgentDelegation, changeID: UUID? = nil) throws -> (GramTargets, Status?) {
         guard permits(caller) else { throw GramTargetError.disabled }
         guard let targets = try read(GramTargets.self, at: snapshot) else { throw GramTargetError.unavailable }
         guard let id = changeID else { return (targets, nil) }
@@ -50,7 +50,7 @@ public struct GramTargetsInbox: Sendable {
         return (targets, request.status)
     }
 
-    public func submit(_ patch: GramTargetPatch, id: UUID, baseRevision: UUID, caller: TelegraphDelegation) throws -> Status {
+    public func submit(_ patch: GramTargetPatch, id: UUID, baseRevision: UUID, caller: AgentDelegation) throws -> Status {
         guard permits(caller, write: true) else { throw GramTargetError.disabled }
         let path = url(caller, id)
         if let prior = try read(Request.self, at: path) {
@@ -71,7 +71,7 @@ public struct GramTargetsInbox: Sendable {
     public func reconcile(_ local: GramTargets, save: (GramTargets) throws -> Void) throws -> Bool {
         let calendar = try router.trainingCalendar()
         guard let grants = calendar.agentGrants,
-              grants.values.contains(where: { permits(TelegraphDelegation($0)) }) else { return false }
+              grants.values.contains(where: { permits(AgentDelegation($0)) }) else { return false }
         var current = local
         let published = try read(GramTargets.self, at: snapshot)
         if published != current {

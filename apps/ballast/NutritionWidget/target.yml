@@ -1,0 +1,23 @@
+targets:
+  NutritionWidget:
+    type: app-extension
+    platform: iOS
+    deploymentTarget: "26.0"
+    sources:
+      - path: NutritionWidget
+        excludes: [Info.plist, NutritionWidget.entitlements, target.yml]
+      - path: Nutrition/Shared
+      - path: Nutrition/Extensions
+    dependencies:
+      - package: BulkheadCore
+        product: BulkheadCore
+      - package: BulkheadUI
+        product: BulkheadUI
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: $(BULKHEAD_BUNDLE_ID_PREFIX).ballast.nutrition
+        PRODUCT_NAME: NutritionWidget
+        GENERATE_INFOPLIST_FILE: NO
+        INFOPLIST_FILE: NutritionWidget/Info.plist
+        CODE_SIGN_ENTITLEMENTS: NutritionWidget/NutritionWidget.entitlements
+        SKIP_INSTALL: YES

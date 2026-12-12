@@ -1,4 +1,4 @@
-// TrainingProposal — iPhone-only target edits on top of an immutable Telegraph request.
+// TrainingProposal — iPhone-only target edits on top of an immutable Ballast MCP request.
 // INVARIANT: Only prescriptions on occurrences in the preview can change. A move keeps its destination.
 // WHY: Expanding repeats first lets an athlete tune one Thursday without rewriting its siblings.
 

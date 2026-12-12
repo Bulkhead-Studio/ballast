@@ -1,6 +1,6 @@
 // BulkheadHealth — Shared Codable schema for Apple Health deltas, WorkoutKit plans, and MCP I/O.
 // INVARIANT: Pure Sendable value types; Apple Health remains SoT for native metrics, linked via externalUUID.
-// WHY: Single wire contract shared by Tare, Ballast, Gram, and Mac telegraph-mcp with zero schema drift.
+// WHY: Single wire contract shared by Tare, Ballast, Gram, and Mac ballast-mcp with zero schema drift.
 
 import Foundation
 import BulkheadCore
@@ -901,7 +901,7 @@ public enum PlannedGramMealStatus: String, Codable, Equatable, Sendable {
 
 public struct PlannedGramMeal: Codable, Equatable, Identifiable, Sendable {
     public let id: UUID
-    public let delegation: TelegraphDelegation?
+    public let delegation: AgentDelegation?
     public let dateString: String
     public let proteinPoints: Double
     public let carbPoints: Double
@@ -919,7 +919,7 @@ public struct PlannedGramMeal: Codable, Equatable, Identifiable, Sendable {
 
     public init(
         id: UUID = UUID(),
-        delegation: TelegraphDelegation? = nil,
+        delegation: AgentDelegation? = nil,
         dateString: String,
         proteinPoints: Double = 0,
         carbPoints: Double = 0,
@@ -956,7 +956,7 @@ public struct PlannedGramMeal: Codable, Equatable, Identifiable, Sendable {
     public init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
         id = try c.decode(UUID.self, forKey: .id)
-        delegation = try c.decodeIfPresent(TelegraphDelegation.self, forKey: .delegation)
+        delegation = try c.decodeIfPresent(AgentDelegation.self, forKey: .delegation)
         dateString = try c.decode(String.self, forKey: .dateString)
         proteinPoints = try c.decodeIfPresent(Double.self, forKey: .proteinPoints) ?? 0
         carbPoints = try c.decodeIfPresent(Double.self, forKey: .carbPoints) ?? 0

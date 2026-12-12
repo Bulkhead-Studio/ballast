@@ -8,13 +8,13 @@ import BulkheadHealth
 @testable import Ballast
 
 @Test func existingLinksOpenTheCuratedDestinations() throws {
-    #expect(BallastTab.allCases == [.today, .train, .trends, .journal])
+    #expect(BallastTab.allCases == [.today, .train, .trends, .journal, .nutrition, .scale])
     for (tokens, route): ([String], BallastRoute) in [
         (["cockpit", "today", "", "unknown"], .tab(.today)),
         (["train", "watch", "plans", "/TRAIN"], .tab(.train)),
         (["journal", "habits"], .tab(.journal)),
         (["healthspan", "trends"], .tab(.trends)),
-        (["settings", "scopes", "telegraph"], .settings),
+        (["settings", "scopes", "ballast-mcp"], .settings),
         (["sync"], .sync)
     ] {
         for token in tokens {
@@ -103,7 +103,7 @@ import BulkheadHealth
     #expect(schedule.first(where: { $0.isUpcoming(at: evening.addingTimeInterval(7200)) })?.slot?.id == plans[2].id)
 }
 
-@MainActor @Test func installedCaptureAppsAreReachableBeforeTodaysFirstEntry() {
+@MainActor @Test func optionalCaptureFeaturesStartDisabled() {
     let state = BallastAppState()
     let day = "2026-12-12"
     state.cockpit = BallastPhysiologyEngine().evaluateCockpit(
@@ -111,9 +111,11 @@ import BulkheadHealth
         workouts: []
     )
     #expect(!state.showsBody && !state.showsNutrition)
-    state.isTareInstalled = true
-    state.isGramInstalled = true
-    #expect(state.showsBody && state.showsNutrition)
+    let points = BallastFeatures(recovery: false, strength: false, running: false, nutrition: .points)
+    #expect(points.tabs(journal: true) == [.nutrition])
+    #expect(!points.usesHealthSummary)
+    #expect(BallastHealthKitPermissions.readTypes(for: points).isEmpty)
+    #expect(BallastFeatures(recovery: false, strength: false, running: true).tabs(journal: false) == [.train])
 }
 
 @MainActor @Test func unrecognizedJournalInputIsReportedToTheEditor() async {

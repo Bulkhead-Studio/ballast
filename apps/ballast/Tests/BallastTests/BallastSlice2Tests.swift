@@ -2,6 +2,7 @@ import Foundation
 import HealthKit
 import Testing
 import BulkheadHealth
+import BallastMCPCore
 @testable import Ballast
 
 @Test func ballastAIServiceDeterministicFallbacksWorkWithAIModeOff() async throws {
@@ -22,15 +23,13 @@ import BulkheadHealth
     let router = BallastCommandRouter(store: store)
     let cockpit = try router.cockpitSnapshot(day: "2026-12-10")
 
-    let service = BallastAIService()
-    let brief = await service.generateMorningBrief(cockpit: cockpit, mode: .off)
+    let brief = BallastAIService.deterministicMorningBrief(for: cockpit)
     #expect(brief.backend == .deterministic)
     #expect(!brief.headline.isEmpty)
     #expect(brief.focusAction.contains("Target Strain"))
 
-    let answer = await service.askBoundedQuestion("Why is my recovery what it is?", router: router, mode: .off)
-    #expect(answer.backend == .deterministic)
-    #expect(answer.answer.contains("Recovery"))
+    let agent = EmbeddedAgent(router: router, mode: .off, purpose: .conversation)
+    await #expect(throws: EmbeddedAgent.Failure.self) { try await agent.tools() }
 }
 
 @Test func ballastAppIntentsExecuteOfflineAgainstCommandRouter() throws {
@@ -58,9 +57,9 @@ import BulkheadHealth
     #expect(journalMsg.contains("caffeine"))
     #expect(journalMsg.contains("cold_plunge"))
 
-    let scopeMsg = ToggleBallastScopeIntent.execute(scope: .rawMacroMCPWrite, enabled: true, router: router)
-    #expect(scopeMsg.contains("Enabled"))
-    #expect(try router.getConfig().scopes.rawMacroMCPWrite == true)
+    let scopeMsg = ToggleBallastScopeIntent.execute(scope: .privateWebhooks, enabled: true, router: router)
+    #expect(scopeMsg.contains("Settings"))
+    #expect(try router.getConfig().scopes.privateWebhooks == false)
 
     let goalMsg = SetBallastSleepGoalIntent.execute(hours: 8.25, router: router)
     #expect(goalMsg.contains("8.2") || goalMsg.contains("8.3"))

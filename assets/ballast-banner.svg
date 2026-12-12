@@ -1,6 +1,6 @@
 <svg xmlns="http://www.w3.org/2000/svg" width="1280" height="320" viewBox="0 0 1280 320" role="img" aria-labelledby="banner-title banner-desc">
   <title id="banner-title">Ballast — Bulkhead Studio</title>
-  <desc id="banner-desc">Ballast — Hardware-agnostic Apple Health recovery, strain, sleep &amp; agentic telemetry.</desc>
+  <desc id="banner-desc">Strength, running, recovery, nutrition and weight in Ballast for iPhone and Apple Watch.</desc>
   <defs>
     <linearGradient id="surface" x1="0" y1="0" x2="0" y2="1">
       <stop offset="0%" stop-color="#11151B"/>
@@ -43,9 +43,9 @@
   <!-- Left: Studio kicker + Ballast wordmark + subtitle -->
   <g transform="translate(92 0)">
     <circle cx="4" cy="97" r="3.5" fill="#D7A752"/>
-    <text x="16" y="101.5" fill="#6F7B87" font-family="-apple-system, BlinkMacSystemFont, 'SF Pro Text', 'Inter', 'Segoe UI', sans-serif" font-size="12.5" font-weight="600" letter-spacing="3.2">BULKHEAD STUDIO</text>
+    <text x="16" y="101.5" fill="#9BA8B6" font-family="-apple-system, BlinkMacSystemFont, 'SF Pro Text', 'Inter', 'Segoe UI', sans-serif" font-size="15" font-weight="600" letter-spacing="3.2">BULKHEAD STUDIO</text>
     <text x="-3" y="176" fill="#ECEFF4" font-family="-apple-system, BlinkMacSystemFont, 'SF Pro Display', 'Inter', 'Segoe UI', sans-serif" font-size="74" font-weight="700" letter-spacing="-2.4">Ballast</text>
-    <text x="0" y="222" fill="#8F9AA8" font-family="-apple-system, BlinkMacSystemFont, 'SF Pro Text', 'Inter', 'Segoe UI', sans-serif" font-size="21.5" font-weight="400">Hardware-agnostic recovery, strain, sleep &amp; Watch WorkoutKit</text>
+    <text x="0" y="222" fill="#B9C2CE" font-family="-apple-system, BlinkMacSystemFont, 'SF Pro Text', 'Inter', 'Segoe UI', sans-serif" font-size="25" font-weight="400">Strength · Running · Recovery · Nutrition · Weight</text>
   </g>
 
   <!-- Right: Ballast Plimsoll Equilibrium Gauge (~148px centered at 1040, 160) -->

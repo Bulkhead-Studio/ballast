@@ -1,4 +1,4 @@
-// AgentAccessView — Choose what each Telegraph client may read and change.
+// AgentAccessView — Choose what each Ballast MCP client may read and change.
 // INVARIANT: Only the managing iPhone saves permissions. Private HTTP always requires a separate choice.
 // WHY: One explicit grant lets agents finish delegated work without per-action confirmations.
 import SwiftUI
@@ -8,7 +8,7 @@ struct AgentAccessView: View {
     let state: BallastAppState
 
     var body: some View {
-        let grants = (state.training.agentGrants ?? [:]).values.sorted { $0.agentID < $1.agentID }
+        let grants = (state.training.agentGrants ?? [:]).values.filter { $0.agentID != AgentGrant.builtInID }.sorted { $0.agentID < $1.agentID }
         Form {
             Section {
                 NavigationLink {
@@ -16,12 +16,12 @@ struct AgentAccessView: View {
                 } label: {
                     Label("Add Agent", systemImage: "person.badge.plus")
                 }
-                .disabled(!state.ownsCalendar || !state.config.scopes.telegraphMCP)
+                .disabled(!state.ownsCalendar || !state.config.scopes.ballastMCP)
             } footer: {
                 if !state.ownsCalendar {
                     Text("Manage permissions on the iPhone that owns your calendar.")
-                } else if !state.config.scopes.telegraphMCP {
-                    Text("Telegraph is off. Enabling it restores unexpired permissions.")
+                } else if !state.config.scopes.ballastMCP {
+                    Text("Ballast MCP is off. Enabling it restores unexpired permissions.")
                 } else if !state.isICloudContainer {
                     Text("Saved on this iPhone only. Connect private iCloud to sync with your Mac.")
                 } else {
@@ -53,45 +53,54 @@ struct AgentAccessView: View {
         .navigationBarTitleDisplayMode(.inline)
     }
 
-    private func summary(_ grant: TelegraphGrant) -> String {
+    private func summary(_ grant: AgentGrant) -> String {
         let route = grant.capabilities.contains(.privateAccess) ? "Mac and private HTTP" : "Mac only"
         guard let end = grant.expiresAt else { return "\(route) · Until revoked" }
         return end > .now ? "\(route) · Until \(end.formatted(date: .abbreviated, time: .shortened))" : "Expired"
     }
 }
 
-private struct AgentEditor: View {
+struct AgentEditor: View {
+    let builtIn: Bool
     let state: BallastAppState
-    let grant: TelegraphGrant?
+    let grant: AgentGrant?
     @Environment(\.dismiss) private var dismiss
     @State private var agentID: String
-    @State private var capabilities: Set<TelegraphCapability>
+    @State private var capabilities: Set<AgentCapability>
     @State private var expires: Bool
     @State private var end: Date
     @State private var confirming = false
     @State private var saving = false
     @State private var failure: String?
-    @State private var activity: [TelegraphActivity] = []
+    @State private var activity: [AgentActivity] = []
 
-    init(state: BallastAppState, grant: TelegraphGrant? = nil) {
+    init(state: BallastAppState, grant: AgentGrant? = nil, builtIn: Bool = false) {
+        self.builtIn = builtIn
         self.state = state
         self.grant = grant
-        _agentID = State(initialValue: grant?.agentID ?? "")
-        _capabilities = State(initialValue: grant?.capabilities ?? [])
+        _agentID = State(initialValue: builtIn ? AgentGrant.builtInID : (grant?.agentID ?? ""))
+        _capabilities = State(initialValue: builtIn && grant?.provider != state.config.aiMode ? [] : grant?.capabilities ?? [])
         _expires = State(initialValue: grant?.expiresAt != nil)
         _end = State(initialValue: grant?.expiresAt ?? Date.now.addingTimeInterval(86400))
     }
 
+    private var allowed: Set<AgentCapability> {
+        var config = state.config
+        config.features = state.features
+        return AgentGrant(agentID: builtIn ? AgentGrant.builtInID : "external",
+                          capabilities: Set(AgentCapability.allCases)).limited(to: config).capabilities
+    }
+
     private var available: Bool {
-        state.ownsCalendar && state.config.scopes.telegraphMCP &&
+        state.ownsCalendar && state.config.permitsAgent(agentID) && builtIn == (agentID == AgentGrant.builtInID) &&
         TrainingCalendar.validAgentID(agentID) && state.training.agentGrants?[agentID]?.id == grant?.id &&
-        !capabilities.subtracting([.privateAccess]).isEmpty && (!expires || end > .now)
+        !capabilities.intersection(allowed).subtracting([.privateAccess]).isEmpty && (!expires || end > .now)
     }
 
     var body: some View {
         Form {
             Section {
-                if grant == nil {
+                if grant == nil && !builtIn {
                     TextField("Agent ID", text: $agentID)
                         .textInputAutocapitalization(.never)
                         .autocorrectionDisabled()
@@ -101,7 +110,9 @@ private struct AgentEditor: View {
                 Toggle("Set Expiration", isOn: $expires)
                 if expires { DatePicker("Until", selection: $end) }
             } footer: {
-                if grant == nil && state.training.agentGrants?[agentID] != nil {
+                if builtIn {
+                    Text("Only select data you want to share with this provider. Automatic reviews cannot make changes.")
+                } else if grant == nil && state.training.agentGrants?[agentID] != nil {
                     Text("This agent already exists. Edit its permissions in Agents.")
                 } else if expires && end <= .now {
                     Text("Choose a future date or turn off expiration.")
@@ -111,6 +122,7 @@ private struct AgentEditor: View {
                     Text("Use the exact Mac agent ID, with 1–64 letters, digits, dots, underscores or hyphens. Access lasts until revoked unless you set an expiration.")
                 }
             }
+            if !builtIn {
             Section {
                 permission(.privateAccess)
             } header: {
@@ -118,11 +130,12 @@ private struct AgentEditor: View {
             } footer: {
                 Text("Use only on your own devices with local processing. A client can retain or forward any data you share.")
             }
+            }
             Section {
                 Button("Allow All Except Medications") {
-                    capabilities.formUnion(TelegraphCapability.allCases.filter { $0 != .privateAccess && $0 != .medicationsRead })
+                    capabilities.formUnion(allowed.filter { $0 != .privateAccess && $0 != .medicationsRead })
                 }
-                ForEach(TelegraphCapability.allCases.filter { $0 != .privateAccess }, id: \.self) {
+                ForEach(AgentCapability.allCases.filter { allowed.contains($0) && $0 != .privateAccess }, id: \.self) {
                     permission($0)
                 }
             } header: {
@@ -159,7 +172,7 @@ private struct AgentEditor: View {
                     .confirmationDialog("Allow \(agentID) to use these permissions?", isPresented: $confirming,
                                         titleVisibility: .visible) {
                         Button("Allow Access") {
-                            save(TelegraphGrant(agentID: agentID, capabilities: capabilities, expiresAt: expires ? end : nil))
+                            save(AgentGrant(agentID: agentID, capabilities: capabilities.intersection(allowed), expiresAt: expires ? end : nil))
                         }
                     } message: {
                         Text("The agent can use the selected data and make permitted changes automatically.")
@@ -173,7 +186,7 @@ private struct AgentEditor: View {
         } message: { Text(failure ?? "") }
     }
 
-    private func permission(_ item: TelegraphCapability) -> some View {
+    private func permission(_ item: AgentCapability) -> some View {
         Toggle(isOn: Binding(get: { capabilities.contains(item) }, set: { enabled in
             if enabled { capabilities.insert(item) } else { capabilities.remove(item) }
             switch (item, enabled) {
@@ -192,7 +205,7 @@ private struct AgentEditor: View {
         .accessibilityIdentifier("agent." + item.rawValue)
     }
 
-    private func save(_ value: TelegraphGrant?) {
+    private func save(_ value: AgentGrant?) {
         saving = true
         Task {
             defer { saving = false }

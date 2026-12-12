@@ -1,27 +1,40 @@
-// BallastWatch — Prepared, offline strength sessions and deliberate set confirmations.
+// BallastWatch — Offline lifts and live runs initiated on the wrist.
 // INVARIANT: Opening a reservation does not start a workout or record a set.
 // WHY: The runner can leave the phone behind and reconcile the original log later.
 
 import SwiftUI
 import BulkheadHealth
+import WatchKit
+
+@MainActor
+final class WatchLifecycle: NSObject, WKApplicationDelegate {
+    let state = WatchState()
+    func handleActiveWorkoutRecovery() { Task { await state.activate() } }
+}
 
 @main
 struct BallastWatch: App {
-    @State private var state = WatchState()
+    @WKApplicationDelegateAdaptor(WatchLifecycle.self) private var lifecycle
+    private var state: WatchState { lifecycle.state }
     @Environment(\.scenePhase) private var phase
     var body: some Scene {
         WindowGroup {
             NavigationStack {
-                WatchLiftView(state: state).id(state.journal.offer?.execution)
+                if state.run.active {
+                    RunSessionView(recorder: state.run)
+                } else {
+                    WatchLiftView(state: state).id(state.journal.offer?.execution)
+                }
             }
             .tint(.mint)
             .task { await state.activate() }
             .onChange(of: phase) { _, new in
                 if new == .active { Task { await state.activate() } }
             }
-            .alert("Ballast", isPresented: Binding(get: { state.problem != nil }, set: { _ in state.problem = nil })) {
+            .alert("Ballast", isPresented: Binding(get: { state.problem != nil || state.run.message != nil },
+                                                     set: { _ in state.problem = nil; state.run.message = nil })) {
                 Button("OK", role: .cancel) {}
-            } message: { Text(state.problem ?? "") }
+            } message: { Text(state.problem ?? state.run.message ?? "") }
         }
     }
 }
@@ -33,6 +46,9 @@ private struct WatchLiftView: View {
     private var book: WatchJournal { state.journal }
     var body: some View {
         ScrollView {
+            if state.ready && state.running && (!book.started || book.complete) {
+                RunStartView(state: state)
+            }
             if !state.ready {
                 if state.busy { ProgressView() }
                 else { Button("Retry") { Task { await state.activate() } } }
@@ -40,6 +56,11 @@ private struct WatchLiftView: View {
                 Label(book.discarded ? "Returning lift" : "Lift saved", systemImage: "checkmark.circle")
                 Text("Waiting for iPhone").font(.footnote)
                 retry
+            } else if !state.strength && !book.started {
+                if !state.running {
+                    Text("Choose training features in Ballast on iPhone.").font(.footnote)
+                    retry
+                }
             } else if let log = book.log, let offer = book.offer {
                 if !book.started {
                     Text(offer.title).font(.headline)
@@ -79,6 +100,7 @@ private struct WatchLiftView: View {
                 }
                 if book.pending != nil { Text("Saved on Watch").font(.caption2).foregroundStyle(.secondary) }
             } else {
+                if state.running { Divider().padding(.vertical, 4) }
                 Image(systemName: "dumbbell.fill").font(.title).foregroundStyle(.mint)
                 Text("Ready for a lift").font(.headline)
                 Text("Prepare a strength session in Train on your iPhone.").font(.footnote).foregroundStyle(.secondary)

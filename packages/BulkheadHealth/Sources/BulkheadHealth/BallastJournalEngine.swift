@@ -1,7 +1,7 @@
 // BallastJournalEngine — Lifestyle Journal tags & paired next-day Recovery/Sleep/HRV Impact Matrix.
 // INVARIANT: Pure Sendable models & deterministic paired-delta math; requires minimum sample counts
 // (>= 3 with-tag and >= 3 without-tag days) before reporting directional habit impact.
-// WHY: Replaces opaque journal correlations with auditable on-device statistics shared with telegraph-mcp.
+// WHY: Replaces opaque journal correlations with auditable on-device statistics shared with ballast-mcp.
 
 import Foundation
 

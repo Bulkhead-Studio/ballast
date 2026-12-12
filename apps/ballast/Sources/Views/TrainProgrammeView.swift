@@ -18,12 +18,14 @@ struct TrainProgrammeView: View {
     @ScaledMetric(relativeTo: .caption) private var column: CGFloat = 39
 
     var body: some View {
-        let overview = TrainProgramme(program: program, entries: state.training.entries)
+        let overview = TrainProgramme(program: program, entries: state.training.entries.filter {
+            state.features.allows($0.slot)
+        })
         let current = overview.weeks.first { $0.id == week }
         Section {
             HStack {
                 Menu {
-                    ForEach(state.training.programs) { item in
+                    ForEach(state.training.visiblePrograms(for: state.features)) { item in
                         Button(item.name) { select(item) }
                     }
                 } label: {
@@ -67,7 +69,7 @@ struct TrainProgrammeView: View {
                     HStack {
                         VStack(alignment: .leading, spacing: 4) {
                             Text("Week \(week) · \(current.range)").font(.headline)
-                            Text(current.volume).font(.subheadline).foregroundStyle(.secondary)
+                            Text(volume(current)).font(.subheadline).foregroundStyle(.secondary)
                             if current.untimed > 0 {
                                 Text("\(current.untimed) without a time target").font(.footnote).foregroundStyle(.secondary)
                             }
@@ -78,15 +80,29 @@ struct TrainProgrammeView: View {
                 }.buttonStyle(.plain)
             }
         }
-        Section {
-            Button { state.sheet = .trainingReview } label: {
-                LabeledContent {
-                    if let grant = state.training.grant, grant.programID == program.id {
-                        Text("\(grant.agentID) · through \(grant.throughDay.trainDateLabel)")
-                    } else { Text("Review first") }
-                } label: { Label("Agent access", systemImage: "person.badge.key") }
+        if state.externalAgentsEnabled {
+            Section {
+                Button { state.sheet = .trainingReview } label: {
+                    LabeledContent {
+                        if let grant = state.training.grant, grant.programID == program.id {
+                            Text("\(grant.agentID) · through \(grant.throughDay.trainDateLabel)")
+                        } else { Text("Review first") }
+                    } label: { Label("Agent access", systemImage: "person.badge.key") }
+                }
             }
         }
+    }
+
+    private func volume(_ item: TrainProgramme.Week) -> String {
+        if state.features.strength && state.features.running { return item.volume }
+        if state.features.strength { return item.lifts == 1 ? "1 lift" : "\(item.lifts) lifts" }
+        return item.runs == 1 ? "1 run" : "\(item.runs) runs"
+    }
+
+    private func values(_ item: TrainProgramme.Week) -> String {
+        let runs = item.minutes == "—" ? "no timed runs" : "\(item.minutes) running minutes"
+        return [state.features.strength ? "\(item.sets) working sets" : nil, state.features.running ? runs : nil]
+            .compactMap { $0 }.joined(separator: ", ")
     }
 
     private func chart(_ weeks: [TrainProgramme.Week]) -> some View {
@@ -103,10 +119,14 @@ struct TrainProgrammeView: View {
                         let selected = item.id == week
                         Button { focus(item.start) } label: {
                             VStack(spacing: 0) {
-                                bar(String(item.sets), value: Double(item.sets) / maxSets, color: sets, selected: selected)
-                                    .frame(height: band).padding(.top, title)
-                                bar(item.minutes, value: item.seconds / maxTime, color: run, selected: selected)
-                                    .frame(height: band).padding(.top, title)
+                                if state.features.strength {
+                                    bar(String(item.sets), value: Double(item.sets) / maxSets, color: sets, selected: selected)
+                                        .frame(height: band).padding(.top, title)
+                                }
+                                if state.features.running {
+                                    bar(item.minutes, value: item.seconds / maxTime, color: run, selected: selected)
+                                        .frame(height: band).padding(.top, title)
+                                }
                                 Text("W\(item.id)").font(.caption.weight(.semibold))
                                     .foregroundStyle(selected ? Color(uiColor: .systemBackground) : Color.secondary)
                                     .frame(maxWidth: .infinity).padding(.vertical, 5)
@@ -115,7 +135,7 @@ struct TrainProgrammeView: View {
                         }
                         .buttonStyle(.plain).id(item.id)
                         .accessibilityLabel("Week \(item.id), \(item.range)")
-                        .accessibilityValue("\(item.sets) working sets, " + (item.minutes == "—" ? "no timed runs" : "\(item.minutes) running minutes"))
+                        .accessibilityValue(values(item))
                         .accessibilityAddTraits(selected ? .isSelected : [])
                     }
                 }
@@ -123,8 +143,8 @@ struct TrainProgrammeView: View {
             .scrollIndicators(.hidden)
             .overlay(alignment: .topLeading) {
                 VStack(alignment: .leading, spacing: band) {
-                    heading("Working sets", icon: "dumbbell.fill", color: sets).frame(height: title)
-                    heading("Running minutes", icon: "figure.run", color: run).frame(height: title)
+                    if state.features.strength { heading("Working sets", icon: "dumbbell.fill", color: sets).frame(height: title) }
+                    if state.features.running { heading("Running minutes", icon: "figure.run", color: run).frame(height: title) }
                 }.allowsHitTesting(false)
             }
             .onAppear { reader.scrollTo(week, anchor: .center) }

@@ -12,6 +12,8 @@ struct LiftLogger: View {
     @Environment(\.dismiss) private var dismiss
     @State private var finishing = false
     @State private var editing: SetDraft?
+    @State private var change: LiftChange?
+    @State private var endedRest: Date?
     @State private var swapping = false
     @State private var busy = false
     @State private var failure: String?
@@ -28,6 +30,15 @@ struct LiftLogger: View {
                         let remaining = log.remaining
                         let next = remaining.first
                         LazyVStack(spacing: 12) {
+                            if log.recordsHealth == true, log.active {
+                                if LiftHealthRecorder.shared.execution == log.id {
+                                    Label("Recording in Apple Health", systemImage: "heart.fill")
+                                        .font(.footnote).foregroundStyle(.secondary)
+                                } else {
+                                    Label("Health recording interrupted. Your sets are still saved.", systemImage: "exclamationmark.triangle")
+                                        .font(.footnote).foregroundStyle(.orange)
+                                }
+                            }
                             if let next {
                                 Button {
                                     withAnimation { reader.scrollTo(LiftAnchor.pending(next.id), anchor: .center) }
@@ -44,7 +55,13 @@ struct LiftLogger: View {
                                     let draft = SetDraft(revision: revision, exercise: target.exercise, library: library,
                                                          warmup: target.isWarmup)
                                     commit(.recordSet(target.id, draft.result), revision)
-                                }, commit: { commit($0, revision) }, swap: { swapping = true })
+                                }, commit: { commit($0, revision) }, swap: { swapping = true },
+                                change: { change = .init(kind: $0, log: log, calendar: state.training) })
+                            }
+                            if log.owner == .phone, log.active, log.executionOrder.isEmpty {
+                                ContentUnavailableView("Ready to lift", systemImage: "dumbbell",
+                                                       description: Text("Choose your first exercise."))
+                                addExercise(log).buttonStyle(.glassProminent)
                             }
                             if let effort = log.workoutEffort {
                                 LabeledContent("Workout effort", value: "\(effort) / 10")
@@ -60,9 +77,7 @@ struct LiftLogger: View {
                                             ForEach(1...10, id: \.self) { Text("\($0)").tag(Optional($0)) }
                                         }.labelsHidden()
                                     }
-                                    Text("Save the set log here. Link an Apple Health workout separately.")
-                                        .font(.footnote).foregroundStyle(.secondary)
-                                } else {
+                                } else if !log.rows.isEmpty {
                                     Text("All sets skipped. Restore a set or close without logging a workout.")
                                     Button("Close Empty Lift") { commit(.discardEmpty, revision, close: true) }
                                 }
@@ -72,10 +87,32 @@ struct LiftLogger: View {
                 }
                 .background(Color(uiColor: .systemGroupedBackground))
             }
-            .safeAreaInset(edge: .bottom) {
-                if let log, let deadline = log.restUntil, deadline > .now {
-                    RestCountdown(deadline: deadline, readOnly: log.owner == .watch) { commit(.endRest, revision) }
-                        .id(deadline)
+            .safeAreaInset(edge: .bottom, spacing: 6) {
+                if let log, log.active, !log.executionOrder.isEmpty {
+                    HStack(spacing: 10) {
+                        if let deadline = log.restUntil, deadline != endedRest, deadline > .now {
+                            HStack {
+                                Image(systemName: "timer").accessibilityHidden(true)
+                                Text(timerInterval: min(Date.now, deadline)...deadline, countsDown: true)
+                                    .monospacedDigit().bold().accessibilityLabel("Rest remaining")
+                                Spacer(minLength: 4)
+                                if log.owner == .phone {
+                                    Button("End Rest") { commit(.endRest, revision) }
+                                        .font(.subheadline).frame(minHeight: 44)
+                                }
+                            }
+                            .padding(.horizontal, 14).glassEffect()
+                            .task(id: deadline) {
+                                try? await Task.sleep(for: .seconds(max(0, deadline.timeIntervalSinceNow)))
+                                if !Task.isCancelled { endedRest = deadline }
+                            }
+                            if log.owner == .phone {
+                                addExercise(log).labelStyle(.iconOnly).buttonStyle(.glass)
+                            }
+                        } else if log.owner == .phone {
+                            addExercise(log).buttonStyle(.glass)
+                        }
+                    }.padding(.horizontal, 16)
                 }
             }
             .navigationBarTitleDisplayMode(.inline)
@@ -133,6 +170,9 @@ struct LiftLogger: View {
                     try await state.performLift(.init(sessionID: sessionID, revision: draft.revision, action: action))
                 }
             }
+            .sheet(item: $change) { draft in
+                LiftChangeSheet(change: draft) { action in commit(action, draft.calendar.revision) }
+            }
             .sheet(isPresented: $swapping) {
                 ExercisePicker(library: .constant(library), calendar: state.training, canCreate: false) {
                     commit(.swap($0), revision)
@@ -144,6 +184,16 @@ struct LiftLogger: View {
         }
         .disabled(busy)
         .interactiveDismissDisabled(busy)
+    }
+
+    private func addExercise(_ log: LiftRecord) -> some View {
+        Button {
+            change = .init(kind: .add, log: log, calendar: state.training)
+        } label: {
+            Label("Add Exercise", systemImage: "plus").frame(minWidth: 36, minHeight: 36)
+        }
+        .accessibilityLabel("Add Exercise")
+        .disabled(log.liveExercises.count >= 64)
     }
 
     private func context(_ next: LiftTarget, _ log: LiftRecord) -> some View {
@@ -176,36 +226,21 @@ struct LiftLogger: View {
     private func commit(_ action: LiftAction, _ revision: Int, close: Bool = false) {
         guard !busy else { return }
         busy = true
+        let original = log
         let operation = LiftOperation(sessionID: sessionID, revision: revision, action: action)
         Task {
             defer { busy = false }
             do {
                 try await state.performLift(operation)
+                if close, let original, original.recordsHealth == true {
+                    if action == .discardEmpty { LiftHealthRecorder.shared.discard(original.id) }
+                    else if let end = log?.finishedAt {
+                        do { try await LiftHealthRecorder.shared.finish(original.id, at: end) }
+                        catch { state.trainingError = "Sets saved. Check Apple Health before linking a workout." }
+                    }
+                }
                 if close { dismiss() }
             } catch { failure = error.localizedDescription }
-        }
-    }
-}
-
-private struct RestCountdown: View {
-    let deadline: Date
-    let readOnly: Bool
-    let stop: () -> Void
-    @State private var expired = false
-    var body: some View {
-        if !expired {
-            HStack {
-                Label("Rest", systemImage: "timer")
-                Text(timerInterval: min(Date.now, deadline)...deadline, countsDown: true)
-                    .monospacedDigit().bold()
-                Spacer()
-                if !readOnly { Button("End Rest", action: stop).frame(minHeight: 44) }
-            }
-            .padding(.horizontal).glassEffect().padding(.horizontal)
-            .task {
-                try? await Task.sleep(for: .seconds(max(0, deadline.timeIntervalSinceNow)))
-                if !Task.isCancelled { expired = true }
-            }
         }
     }
 }

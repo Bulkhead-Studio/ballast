@@ -13,12 +13,32 @@ final class StatusAccessTests: XCTestCase {
         let settings = app.buttons["Settings"]
         XCTAssertTrue(settings.waitForExistence(timeout: 8))
         settings.tap()
-        let bridge = app.buttons["Agent Bridge & Diagnostics"]
-        // Form rows are created lazily on smaller screens.
-        if !bridge.waitForExistence(timeout: 1) || !bridge.isHittable { app.swipeUp() }
-        XCTAssertTrue(bridge.waitForExistence(timeout: 5))
-        bridge.tap()
+        let master = app.switches["ai.master"].firstMatch
+        XCTAssertTrue(master.waitForExistence(timeout: 5))
+        if master.value as? String == "0" { master.coordinate(withNormalizedOffset: CGVector(dx: 0.92, dy: 0.5)).tap() }
+        let external = app.switches["ai.external"].firstMatch
+        XCTAssertTrue(external.waitForExistence(timeout: 5))
+        if external.value as? String == "0" { external.coordinate(withNormalizedOffset: CGVector(dx: 0.92, dy: 0.5)).tap() }
+        XCTAssertTrue(app.buttons["Agents"].waitForExistence(timeout: 5))
         return app
+    }
+
+    func testMasterRemovesBothAgentPaths() {
+        let app = bridgeSettings()
+        defer { app.terminate() }
+        let master = app.switches["ai.master"].firstMatch
+        master.coordinate(withNormalizedOffset: CGVector(dx: 0.92, dy: 0.5)).tap()
+        XCTAssertTrue(app.buttons["Agents"].waitForNonExistence(timeout: 5))
+        XCTAssertFalse(app.buttons["Ask Ballast"].exists)
+        XCTAssertFalse(app.switches["ai.external"].firstMatch.exists)
+        app.terminate()
+        app.launch()
+        let settings = app.buttons["Settings"]
+        XCTAssertTrue(settings.waitForExistence(timeout: 5))
+        settings.tap()
+        XCTAssertTrue(master.waitForExistence(timeout: 5))
+        XCTAssertEqual(master.value as? String, "0")
+        XCTAssertFalse(app.buttons["Agents"].exists)
     }
 
     func testDelegatedAccessAndRevocation() throws {

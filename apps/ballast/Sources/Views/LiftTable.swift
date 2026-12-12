@@ -56,11 +56,14 @@ struct LiftBlock: Identifiable {
         for i in blocks.indices {
             blocks[i].lines.sort { $0.order < $1.order }
         }
-        func firstIndex(_ block: LiftBlock) -> Int {
-            guard let group = block.exercise.group, !group.isEmpty else { return block.index }
-            return log.plan.firstIndex { $0.group == group } ?? block.index
+        let order = log.executionOrder
+        let exercises = log.liveExercises
+        func rank(_ block: LiftBlock) -> (Int, Int) {
+            let position = order.firstIndex(of: block.index) ?? Int.max
+            guard let group = exercises[block.index].group, !group.isEmpty else { return (position, position) }
+            return (order.firstIndex { exercises[$0].group == group } ?? position, position)
         }
-        return blocks.sorted { (firstIndex($0), $0.index) < (firstIndex($1), $1.index) }
+        return blocks.sorted { rank($0) < rank($1) }
     }
 }
 
@@ -74,6 +77,7 @@ struct LiftTable: View {
     let confirm: (LiftTarget) -> Void
     let commit: (LiftAction) -> Void
     let swap: () -> Void
+    let change: (LiftChange.Kind) -> Void
     @Environment(\.dynamicTypeSize) private var size
     private var library: StrengthLibrary { calendar.strengthLibrary }
     private var exercise: StrengthExercise { block.exercise }
@@ -82,9 +86,15 @@ struct LiftTable: View {
     private var ink: Color { BulkheadPalette.gaugeEmerald }
     private var current: Bool { block.lines.contains { $0.target != nil && $0.target?.id == next?.id } }
     private var readOnly: Bool { log.owner == .watch }
+    private var live: StrengthExercise? {
+        guard log.active, !readOnly else { return nil }
+        let active = log.liveExercises[block.index]
+        return LiftBlock(index: block.index, exercise: active, lines: []).id == block.id ? active : nil
+    }
     private var groupLabel: String? {
-        guard let group = exercise.group, !group.isEmpty else { return nil }
-        let order = log.plan.indices.filter { log.plan[$0].group == group }
+        let exercises = log.liveExercises
+        guard let group = exercises[block.index].group, !group.isEmpty else { return nil }
+        let order = log.executionOrder.filter { exercises[$0].group == group }
         guard order.count > 1, let offset = order.firstIndex(of: block.index) else { return nil }
         return "\(group)\(offset + 1)"
     }
@@ -108,6 +118,17 @@ struct LiftTable: View {
                 .background(active ? ink.opacity(0.10) : Color.clear, in: .rect(cornerRadius: 18))
                 .id(line.id)
             }
+            if let live, live.sets < 100 {
+                Button {
+                    var updated = live
+                    updated.sets += 1
+                    commit(.exercise(index: block.index, target: updated, library: nil))
+                } label: {
+                    Label("Add Set", systemImage: "plus").font(.subheadline.weight(.medium))
+                        .frame(maxWidth: .infinity, minHeight: 44).contentShape(Rectangle())
+                }
+                .accessibilityLabel("Add Set, \(exercise.name)")
+            }
         }
         .padding(.vertical, 6)
         .background(Color(uiColor: .secondarySystemGroupedBackground), in: .rect(cornerRadius: 24))
@@ -129,16 +150,20 @@ struct LiftTable: View {
             }
             .buttonStyle(.plain).disabled(variant == nil)
             Spacer(minLength: 0)
-            if !readOnly, current, let next {
+            if live != nil {
                 Menu {
-                    Button("Adjust", systemImage: "slider.horizontal.3") {
-                        if let line = block.lines.first(where: { $0.target?.id == next.id }) { edit(line) }
+                    if current, let next {
+                        Button("Adjust", systemImage: "slider.horizontal.3") {
+                            if let line = block.lines.first(where: { $0.target?.id == next.id }) { edit(line) }
+                        }
+                        Button("Skip Set", systemImage: "forward.end") { commit(.skipSet(next.id)) }
+                        Button("Swap Exercise", systemImage: "arrow.left.arrow.right", action: swap)
                     }
-                    Button("Skip Set", systemImage: "forward.end") { commit(.skipSet(next.id)) }
-                    Button("Swap Exercise", systemImage: "arrow.left.arrow.right", action: swap)
+                    Button("Edit Exercise", systemImage: "pencil") { change(.edit(block.index)) }
+                    Button("Reorder Exercises", systemImage: "arrow.up.arrow.down") { change(.reorder) }
                 } label: {
                     Image(systemName: "ellipsis").frame(width: 44, height: 44).contentShape(Rectangle())
-                }.accessibilityLabel("Exercise Options")
+                }.accessibilityLabel(current ? "Exercise Options" : "Options, \(exercise.name)")
             }
         }
     }

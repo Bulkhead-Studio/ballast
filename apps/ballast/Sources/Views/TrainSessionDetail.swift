@@ -1,5 +1,5 @@
 // TrainSessionDetail — Session prescription, verified delivery and optional workout link.
-// INVARIANT: Apple Health stays read-only. Linking matches a specific, unclaimed activity.
+// INVARIANT: Health recording is opt-in. Linking matches a specific, unclaimed activity.
 // WHY: A calendar slot can be overdue, marked complete by Workout or linked to an actual recording.
 
 import SwiftUI
@@ -41,7 +41,7 @@ struct TrainSessionDetail: View {
                 if state.ownsCalendar && slot.isStrength && (entry.status == .planned || entry.lift != nil) {
                     liftActions(entry)
                 }
-                prescription(slot)
+                if !slot.isStrength || !slot.exercises.isEmpty { prescription(slot) }
                 if state.ownsCalendar {
                     if entry.status == .planned && !slot.isStrength { watchSection(entry) }
                     if entry.status == .completed || (entry.status == .planned && entry.lift == nil) { workoutLink(entry) }
@@ -170,7 +170,7 @@ struct TrainSessionDetail: View {
                         .font(.footnote).foregroundStyle(.secondary)
                 }
                 if log.finishedAt != nil {
-                    ForEach(Array(log.plan.enumerated()), id: \.offset) { _, exercise in
+                    ForEach(Array(log.orderedExercises.enumerated()), id: \.offset) { _, exercise in
                         if let advice = state.training.suggestion(for: exercise) {
                             VStack(alignment: .leading) {
                                 Text("\(exercise.name) · \(advice.kind == .hold ? "Hold" : "Next")").font(.headline)
@@ -194,16 +194,7 @@ struct TrainSessionDetail: View {
                         }
                     }
                 }
-                Button("Start Lift", systemImage: "play.fill") {
-                    busy = true
-                    Task {
-                        defer { busy = false }
-                        do {
-                            try await state.performLift(.init(sessionID: id, revision: revision, action: .start))
-                            logging = true
-                        } catch { failure = error.localizedDescription }
-                    }
-                }
+                LiftStartButton(state: state, plannedID: id) { _ in logging = true }
             }
         }
     }
@@ -280,16 +271,17 @@ struct TrainSessionDetail: View {
                 Button("Restore Session", systemImage: "arrow.uturn.backward") { commit(.put(entry.slot), revision: revision) }
             }
             Menu("Session Options", systemImage: "ellipsis.circle") {
-                if entry.status != .completed && state.config.scopes.telegraphMCP {
-                    ShareLink(item: "Use Telegraph to preview a revised week around session \(id.uuidString). Read the current revision, preserve fixed runs, pins and completed work. Show me the changes before submitting.") {
+                if entry.status != .completed && state.externalAgentsEnabled {
+                    ShareLink(item: "Use Ballast MCP to preview a revised week around session \(id.uuidString). Read the current revision, preserve fixed runs, pins and completed work. Show me the changes before submitting.") {
                         Label("Ask My Agent to Revise Week", systemImage: "square.and.arrow.up")
                     }
                 }
-                if entry.pinned && entry.status == .planned {
+                if entry.pinned && entry.status == .planned && state.externalAgentsEnabled {
                     Button("Allow Agent Edits", systemImage: "pin.slash") { commit(.unlock(id), revision: revision) }
                 }
                 Button("Use as Template", systemImage: "doc.on.doc") {
                     var slot = entry.slot
+                    if slot.isStrength, let log = entry.lift { slot.exercises = log.orderedExercises }
                     slot.id = UUID()
                     slot.seriesID = nil
                     slot.programID = nil

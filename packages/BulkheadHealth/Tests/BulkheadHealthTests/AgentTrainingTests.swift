@@ -26,12 +26,12 @@ private struct DelegatedTraining {
         WorkoutInboxProcessor(store: store, scheduler: OfflineScheduler(), deviceID: UUID())
     }
     func cleanup() { try? FileManager.default.removeItem(at: directory) }
-    let draft = TelegraphGrant(agentID: "coach", capabilities: [.trainingRead, .trainingWrite, .privateAccess])
+    let draft = AgentGrant(agentID: "coach", capabilities: [.trainingRead, .trainingWrite, .privateAccess])
     let program = TrainingProgram(name: "Mixed block", startDay: "2027-03-08", timeZone: "UTC", weeks: 2)
     var create: TrainingBatch { TrainingBatch(id: UUID(), baseRevision: 0, actions: [.program(program)]) }
 
     @discardableResult
-    func queue(_ batch: TrainingBatch, as grant: TelegraphGrant) async throws -> TrainingPreview {
+    func queue(_ batch: TrainingBatch, as grant: AgentGrant) async throws -> TrainingPreview {
         let preview = try router.trainingPreview(batch, agentID: grant.agentID, grantID: grant.id)
         #expect(!preview.requiresApproval)
         let receipt = try await router.submitTraining(batch, digest: preview.digest, agentID: grant.agentID, grantID: grant.id)
@@ -45,7 +45,7 @@ private struct DelegatedTraining {
     defer { f.cleanup() }
     let owner = f.phone()
     try await owner.setAgentGrant(agentID: "coach", grant: f.draft)
-    let grant = try #require(f.router.telegraphGrant(agentID: "coach"))
+    let grant = try #require(f.router.agentGrant(agentID: "coach"))
     let slot = TrainingSlot(programID: f.program.id, day: f.program.startDay, timeZone: "UTC", title: "Lift",
                             activity: "strength_training", exercises: [StrengthExercise(name: "Row")])
     var second = slot
@@ -80,13 +80,13 @@ private struct DelegatedTraining {
     defer { f.cleanup() }
     let owner = f.phone()
     try await owner.setAgentGrant(agentID: "coach", grant: f.draft)
-    let original = try #require(f.router.telegraphGrant(agentID: "coach"))
+    let original = try #require(f.router.agentGrant(agentID: "coach"))
     let batch = f.create
     let old = try await f.queue(batch, as: original)
     #expect(throws: TrainingError.self) { try f.router.trainingPreview(batch, agentID: "other", grantID: original.id) }
     try await owner.setAgentGrant(agentID: "coach", grant: nil)
     try await owner.setAgentGrant(agentID: "coach", grant: f.draft)
-    let replacement = try #require(f.router.telegraphGrant(agentID: "coach"))
+    let replacement = try #require(f.router.agentGrant(agentID: "coach"))
     #expect(replacement.id != original.id)
     #expect(try f.router.trainingRequests().count == 1)
     #expect(try f.router.trainingCalendar().revision == 0)
@@ -107,13 +107,13 @@ private struct DelegatedTraining {
     defer { f.cleanup() }
     let owner = f.phone(), other = f.phone()
     let expiry = Date.now.addingTimeInterval(300)
-    let draft = TelegraphGrant(agentID: "coach", capabilities: f.draft.capabilities, expiresAt: expiry)
+    let draft = AgentGrant(agentID: "coach", capabilities: f.draft.capabilities, expiresAt: expiry)
     try await owner.setStatusAccess(agentID: "coach", allowed: true)
     try await owner.setAgentGrant(agentID: "coach", grant: draft)
     #expect(!f.router.canReadChangeStatus(agentID: "coach"))
-    let grant = try #require(f.router.telegraphGrant(agentID: "coach"))
-    #expect(f.router.telegraphGrant(agentID: "Coach") == nil)
-    #expect(f.router.telegraphGrant(agentID: "coach", now: expiry) == nil)
+    let grant = try #require(f.router.agentGrant(agentID: "coach"))
+    #expect(f.router.agentGrant(agentID: "Coach") == nil)
+    #expect(f.router.agentGrant(agentID: "coach", now: expiry) == nil)
     await #expect(throws: TrainingError.self) { try await other.setAgentGrant(agentID: "coach", grant: nil) }
     await #expect(throws: TrainingError.self) { try await owner.setStatusAccess(agentID: "coach", allowed: true) }
     let batch = f.create
@@ -122,12 +122,12 @@ private struct DelegatedTraining {
     #expect(try f.router.trainingReceipt(id: batch.id, agentID: "coach")?.status == "rejected")
     try await owner.setAgentGrant(agentID: "coach", grant: f.draft)
     try await owner.setAgentGrant(agentID: "reader", grant: .init(agentID: "reader", capabilities: [.trainingRead]))
-    let reader = try #require(f.router.telegraphGrant(agentID: "reader"))
+    let reader = try #require(f.router.agentGrant(agentID: "reader"))
     #expect(throws: TrainingError.self) { try f.router.trainingPreview(f.create, agentID: "reader", grantID: reader.id) }
     try await other.claimCalendar()
     #expect(try f.router.trainingCalendar().agentGrants == nil)
-    #expect(f.router.telegraphGrant(agentID: "coach") == nil)
-    #expect(f.router.telegraphGrant(agentID: "reader") == nil)
+    #expect(f.router.agentGrant(agentID: "coach") == nil)
+    #expect(f.router.agentGrant(agentID: "reader") == nil)
 }
 
 @Test func malformedGrantOrMissingConfigCannotEnableAutomation() async throws {
@@ -135,19 +135,19 @@ private struct DelegatedTraining {
     defer { f.cleanup() }
     let phone = f.phone()
     await #expect(throws: TrainingError.self) { try await phone.setAgentGrant(agentID: "other", grant: f.draft) }
-    let invalidSets: [Set<TelegraphCapability>] = [[], [.privateAccess], [.trainingWrite], [.settingsWrite]]
+    let invalidSets: [Set<AgentCapability>] = [[], [.privateAccess], [.trainingWrite], [.settingsWrite]]
     for capabilities in invalidSets {
-        let invalid = TelegraphGrant(agentID: "coach", capabilities: capabilities)
+        let invalid = AgentGrant(agentID: "coach", capabilities: capabilities)
         await #expect(throws: TrainingError.self) { try await phone.setAgentGrant(agentID: "coach", grant: invalid) }
     }
     try await phone.setAgentGrant(agentID: "coach", grant: f.draft)
-    let grant = try #require(f.router.telegraphGrant(agentID: "coach"))
+    let grant = try #require(f.router.agentGrant(agentID: "coach"))
     let batch = f.create
     try await f.queue(batch, as: grant)
-    _ = try f.router.updateConfig(.init(telegraphMCPScope: false))
-    #expect(f.router.telegraphGrant(agentID: "coach") == nil)
+    _ = try f.router.updateConfig(.init(ballastMCPScope: false))
+    #expect(f.router.agentGrant(agentID: "coach") == nil)
     try FileManager.default.removeItem(at: f.directory.appendingPathComponent("config/ballast-config.json"))
-    #expect(f.router.telegraphGrant(agentID: "coach") == nil)
+    #expect(f.router.agentGrant(agentID: "coach") == nil)
     #expect(throws: TrainingError.self) { try f.router.trainingPreview(batch, agentID: "coach", grantID: grant.id) }
     _ = try await phone.processInbox()
     #expect(try f.router.trainingCalendar().receipts.first?.status == "rejected")

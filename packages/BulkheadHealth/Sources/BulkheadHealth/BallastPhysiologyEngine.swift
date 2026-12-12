@@ -2,7 +2,7 @@
 // Energy Bank, Daytime Stress, Health Monitor, Healthspan, Daily Timeline, and Cardio PRs.
 // INVARIANT: 100% deterministic, Codable, Sendable, hardware-agnostic, zero network/HealthKit singletons.
 // Never mixes RMSSD and SDNN inside one z-score baseline series; uses circular midnight math for bedtimes.
-// WHY: Single source of truth shared identically by Ballast iOS, AppIntents, FoundationModels, and telegraph-mcp.
+// WHY: Single source of truth shared identically by Ballast iOS, AppIntents, FoundationModels, and ballast-mcp.
 
 import Foundation
 

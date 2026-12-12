@@ -19,9 +19,29 @@ struct TrainView: View {
     @State private var editingProgram: TrainingProgram?
     @State private var copying = false
     @State private var expandedWorkoutID: UUID?
+    @State private var liveSlot: TrainingSlot?
+    @State private var presentedExecution: UUID?
+
+    private var restorable: TrainingEntry? {
+        guard state.features.strength, state.ownsCalendar, state.selectedTab == .train else { return nil }
+        return state.training.entries.first { $0.lift?.active == true && $0.lift?.owner == .phone }
+    }
+
+    private var hasOptions: Bool {
+        !state.ownsCalendar || state.config.aiEnabled || program != nil || state.features.running ||
+            (!copyable.isEmpty && maxCopies > 0)
+    }
+
+    private func enabled(_ slot: TrainingSlot) -> Bool {
+        state.features.allows(slot)
+    }
+
+    private var recent: [WorkoutDeltaRecord] {
+        state.recentWorkouts.filter(state.features.includes)
+    }
 
     private var program: TrainingProgram? {
-        state.training.programs.first { $0.id == programID }
+        state.training.visiblePrograms(for: state.features).first { $0.id == programID }
     }
 
     private var today: String {
@@ -38,7 +58,7 @@ struct TrainView: View {
         let days = Set(week.days)
         let filterID = program?.id
         return state.training.entries.filter {
-            $0.status != .cancelled && days.contains($0.slot.day) && (filterID == nil || $0.slot.programID == filterID)
+            $0.status != .cancelled && enabled($0.slot) && days.contains($0.slot.day) && (filterID == nil || $0.slot.programID == filterID)
         }.sorted {
             ($0.slot.day, $0.slot.time ?? "24:00", $0.slot.order, $0.slot.title, $0.id.uuidString) <
                 ($1.slot.day, $1.slot.time ?? "24:00", $1.slot.order, $1.slot.title, $1.id.uuidString)
@@ -46,12 +66,12 @@ struct TrainView: View {
     }
 
     private var copyable: [TrainingSlot] {
-        visibleEntries.filter { $0.status != .skipped }.map(\.slot)
+        visibleEntries.filter { $0.status != .skipped && (!$0.slot.isStrength || !$0.slot.exercises.isEmpty) }.map(\.slot)
     }
 
     private var maxCopies: Int {
         let remaining = copyable.compactMap { slot -> Int? in
-            guard let block = state.training.programs.first(where: { $0.id == slot.programID }),
+            guard let block = state.training.visiblePrograms(for: state.features).first(where: { $0.id == slot.programID }),
                   let index = TrainWeek(day: slot.day, program: block).number else { return nil }
             return block.weeks - index
         }.min() ?? 51
@@ -61,6 +81,23 @@ struct TrainView: View {
     var body: some View {
         NavigationStack(path: $path) {
             List {
+                if state.ownsCalendar && state.features.strength && !overview {
+                    Section {
+                        if let active = state.training.entries.first(where: { $0.lift?.active == true }) {
+                            if active.lift?.owner == .phone {
+                                Button("Resume · \(active.slot.title)", systemImage: "play.fill") { liveSlot = active.slot }
+                            } else {
+                                NavigationLink(value: active.id) { Label("On Watch · \(active.slot.title)", systemImage: "applewatch") }
+                            }
+                        } else {
+                            LiftStartButton(state: state, plannedID: nil) { id in
+                                programID = nil
+                                selectedDay = nil
+                                liveSlot = state.training.entries.first(where: { $0.id == id })?.slot
+                            }
+                        }
+                    }
+                }
                 Section {
                     Picker("Train view", selection: $overview) {
                         Text("Week").tag(false)
@@ -78,9 +115,9 @@ struct TrainView: View {
                             .listRowInsets(EdgeInsets(top: 4, leading: 0, bottom: 4, trailing: 0))
                     }
                 }
-                if !overview && (state.trainingReviewCount > 0 || !state.ownsCalendar || state.trainingUnreadable > 0) {
+                if !overview && (!state.ownsCalendar || (state.config.aiEnabled && (state.trainingReviewCount > 0 || state.trainingUnreadable > 0))) {
                     Section { TrainingReviewButton(state: state, prominent: true) }
-                } else if state.training.canUndo && state.training.receipts.last.map({
+                } else if state.training.canUndo(for: state.features) && state.training.receipts.last.map({
                     $0.revision == state.training.revision && ["accepted", "revised"].contains($0.status)
                 }) == true {
                     Section {
@@ -104,20 +141,21 @@ struct TrainView: View {
                     } else if state.ownsCalendar {
                         Section {
                             Button("New Programme", systemImage: "calendar.badge.plus") { createProgramme() }
-                        } footer: { Text("Create a programme to compare weeks of running and lifting.") }
+                        } footer: { Text("Create a programme to compare training weeks.") }
                     }
                 } else {
-                    if let active = state.training.entries.first(where: { $0.lift?.active == true }),
-                       !visibleEntries.contains(where: { $0.id == active.id }) {
-                        NavigationLink(value: active.id) { Label("Resume · \(active.slot.title)", systemImage: "play.fill") }
-                    }
                     weekContents
-                    otherWatchWorkouts
+                    if state.inAppAgentEnabled, state.lastReview != nil {
+                        Section {
+                            Button("Latest workout review", systemImage: "text.bubble") { state.sheet = .brief }
+                        }
+                    }
+                    if state.features.running { otherWatchWorkouts }
                     Section("Recent Workouts") {
-                        if state.recentWorkouts.isEmpty {
+                        if recent.isEmpty {
                             Text("Workouts from Apple Health will appear here.").foregroundStyle(.secondary)
                         }
-                        ForEach(state.recentWorkouts) { workout in
+                        ForEach(recent) { workout in
                             WorkoutRow(workout: workout, isExpanded: expandedWorkoutID == workout.id) {
                                 expandedWorkoutID = expandedWorkoutID == workout.id ? nil : workout.id
                             }
@@ -141,23 +179,31 @@ struct TrainView: View {
                 TrainSessionDetail(state: state, id: id, onSave: focus)
             }
             .toolbar {
+                ToolbarItem(placement: .topBarLeading) {
+                    Button("Settings", systemImage: "gearshape") { state.openSettings() }
+                }
                 ToolbarItemGroup(placement: .topBarTrailing) {
-                    Menu("Training Options", systemImage: "ellipsis") {
-                        TrainingReviewButton(state: state)
-                        if state.ownsCalendar {
-                            if let program {
-                                Button("Edit Programme", systemImage: "pencil") { editingProgram = program }
+                    if hasOptions {
+                        Menu("Training Options", systemImage: "ellipsis") {
+                            if !state.ownsCalendar || state.config.aiEnabled { TrainingReviewButton(state: state) }
+                            if state.ownsCalendar {
+                                if let program {
+                                    Button("Edit Programme", systemImage: "pencil") { editingProgram = program }
+                                }
+                                if !copyable.isEmpty && maxCopies > 0 {
+                                    Button("Copy Week", systemImage: "doc.on.doc") { copying = true }
+                                }
+                                if state.features.running { watchAccess }
                             }
-                            if !copyable.isEmpty && maxCopies > 0 {
-                                Button("Copy Week", systemImage: "doc.on.doc") { copying = true }
-                            }
-                            watchAccess
                         }
                     }
                     if state.ownsCalendar { Menu("Add", systemImage: "plus") { addActions } }
                 }
             }
             .refreshable { await state.refreshTraining() }
+            .sheet(item: $liveSlot) { slot in
+                LiftLogger(state: state, sessionID: slot.id)
+            }
             .sheet(item: $newSlot) { slot in
                 TrainSessionEditor(state: state, slot: slot, isNew: true, onSave: focus)
             }
@@ -179,7 +225,14 @@ struct TrainView: View {
             } message: { Text(state.trainingError ?? "") }
         }
         .onAppear { focusFromToday() }
-        .onChange(of: state.training.programs, initial: true) { _, programs in
+        .onChange(of: restorable?.lift?.id, initial: true) { _, execution in
+            guard let execution, execution != presentedExecution, let entry = restorable else { return }
+            presentedExecution = execution
+            // A normal start presents its own sheet. Only auto-open on recovery.
+            guard path.isEmpty, liveSlot == nil, !LiftHealthRecorder.shared.starting else { return }
+            liveSlot = entry.slot
+        }
+        .onChange(of: state.training.visiblePrograms(for: state.features), initial: true) { _, programs in
             if !initialScopeChosen && !programs.isEmpty {
                 initialScopeChosen = true
                 if programID == nil, selectedDay == nil, programs.count == 1, let only = programs.first,
@@ -198,7 +251,7 @@ struct TrainView: View {
 
     private func chooseDefaultProgramme() {
         let day = selectedDay ?? today
-        let programs = state.training.programs
+        let programs = state.training.visiblePrograms(for: state.features)
         programID = (programs.first { $0.startDay <= day && day <= $0.trainEndDay } ?? programs.first)?.id
     }
 
@@ -234,7 +287,7 @@ struct TrainView: View {
                     set: { programID = $0; selectedDay = nil }
                 )) {
                     Text("All Sessions").tag(UUID?.none)
-                    ForEach(state.training.programs) { block in
+                    ForEach(state.training.visiblePrograms(for: state.features)) { block in
                         Text(block.name).tag(Optional(block.id))
                     }
                 }
@@ -281,7 +334,7 @@ struct TrainView: View {
                     Text("No sessions this week").foregroundStyle(.secondary)
                 }
                 if let next = state.training.entries.filter({
-                    $0.status == .planned && $0.slot.day > week.days[6] && (program == nil || $0.slot.programID == programID)
+                    $0.status == .planned && enabled($0.slot) && $0.slot.day > week.days[6] && (program == nil || $0.slot.programID == programID)
                 }).min(by: { $0.slot.day < $1.slot.day }) {
                     Button("Next session · \(next.slot.day.trainDateLabel)") { selectedDay = next.slot.day }
                 }
@@ -316,7 +369,8 @@ struct TrainView: View {
     private func sessionLabel(_ entry: TrainingEntry) -> some View {
         let slot = entry.slot
         let detail = [slot.time, entry.status == .completed ? nil : entry.trainStatus].compactMap { $0 }.joined(separator: " · ")
-        let summary = slot.isStrength ? "\(slot.exercises.reduce(0) { $0 + $1.sets }) sets" : slot.trainSummary
+        let sets = entry.lift?.rows.filter { $0.performance != nil }.count ?? slot.exercises.reduce(0) { $0 + $1.sets }
+        let summary = slot.isStrength ? "\(sets) \(sets == 1 ? "set" : "sets")" : slot.trainSummary
         let layout = textSize.isAccessibilitySize ? AnyLayout(VStackLayout(alignment: .leading)) : AnyLayout(HStackLayout(spacing: 10))
         return layout {
             dayLabel(slot.day)
@@ -360,8 +414,8 @@ struct TrainView: View {
     }
 
     @ViewBuilder private var addActions: some View {
-        Button("New Run", systemImage: "figure.run") { add(lift: false) }
-        Button("New Strength Session", systemImage: "dumbbell.fill") { add(lift: true) }
+        if state.features.running { Button("New Run", systemImage: "figure.run") { add(lift: false) } }
+        if state.features.strength { Button("New Strength Session", systemImage: "dumbbell.fill") { add(lift: true) } }
         Button("New Programme", systemImage: "calendar.badge.plus") { createProgramme() }
     }
 

@@ -35,22 +35,18 @@
 			</array>
 		</dict>
 	</array>
-	<key>LSApplicationQueriesSchemes</key>
-	<array>
-		<string>tare</string>
-		<string>gram</string>
-	</array>
 	<key>ITSAppUsesNonExemptEncryption</key>
 	<false/>
 	<key>NSHealthShareUsageDescription</key>
-	<string>Reads workouts, per-lap splits, sleep stages, heartbeat series, recovery vitals, cycle context, body composition, and nutrition to compute Recovery, Strain, Sleep, and private iCloud deltas.</string>
+	<string>Use selected Apple Health readings for your training, sleep, recovery, weight trends and nutrition.</string>
 	<key>NSHealthUpdateUsageDescription</key>
-	<string>Saves structured workouts, effort scores, and optional MCP dietary macro entries directly to Apple Health.</string>
+	<string>Save workouts, effort, weigh-ins, body measurements and nutrition you choose to record.</string>
 	<key>UIBackgroundModes</key>
 	<array>
 		<string>fetch</string>
 		<string>processing</string>
 		<string>remote-notification</string>
+		<string>bluetooth-central</string>
 	</array>
 	<key>UILaunchScreen</key>
 	<dict/>
@@ -58,5 +54,15 @@
 	<array>
 		<string>UIInterfaceOrientationPortrait</string>
 	</array>
+	<key>ChatGPTClientID</key>
+	<string>$(BALLAST_CHATGPT_CLIENT_ID)</string>
+	<key>ChatGPTCallbackURL</key>
+	<string>$(BALLAST_CHATGPT_CALLBACK)</string>
+	<key>NutritionAppGroup</key>
+	<string>group.$(BULKHEAD_BUNDLE_ID_PREFIX).gram</string>
+	<key>NutritionICloudContainer</key>
+	<string>iCloud.$(BULKHEAD_BUNDLE_ID_PREFIX).ballast</string>
+	<key>NSBluetoothAlwaysUsageDescription</key>
+	<string>Connects to your chosen scale to log weigh-ins while Ballast is in the background.</string>
 </dict>
 </plist>
