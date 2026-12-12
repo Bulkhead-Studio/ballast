@@ -10,7 +10,7 @@ Ballast brings Apple Health recovery, sleep and training together on iPhone. Tap
 - [Journal](Sources/Views/JournalView.swift) ranks frequent habits and compares the following day with days without each habit.
 - [Settings](Sources/Views/BallastSettingsView.swift) opens from the gear on Today. Agent Bridge & Diagnostics contains [Telegraph](../../tools/telegraph-mcp/README.md), private webhooks and sync status.
 
-**Change Status Access** in Agent Bridge & Diagnostics lets a private Telegraph client check its own proposed changes for 24 hours. Revoke it there or remove the Mac credential for immediate effect. Programme editing permissions are separate.
+Open **Settings → Agent Bridge & Diagnostics → Agents** on the managing iPhone. Choose a unique client ID, permissions, and optionally an expiration. Authorized actions run automatically. Check recent actions or revoke access there. **Change Status Access** is limited to looking up existing proposals for 24 hours.
 
 ## Body measurements and nightly patterns
 
@@ -22,7 +22,7 @@ Ballast brings Apple Health recovery, sleep and training together on iPhone. Tap
 
 - [Edit a session](Sources/Views/TrainEditor.swift) to move it, change future copies or set up intervals. Timed cardio syncs to Apple Watch for today and the next six days, within available space. Start a scheduled run in Workout on Apple Watch.
 - [Strength sessions](Sources/Views/TrainSessionDetail.swift) hold planned exercises, sets, rep ranges, weight, effort and rest. Link an existing Apple Health workout after training. Live set logging is deferred.
-- [Review Changes](Sources/Views/TrainingReview.swift) in Train accepts or declines a whole agent proposal. Use **… → Programme Changes** for delegation and undo. Manually edited sessions stay pinned until you choose **Allow Agent Edits**.
+- [Review Changes](Sources/Views/TrainingReview.swift) in Train accepts or declines a whole agent proposal. Use **… → Programme Changes** for Agents, decisions and undo. Manually edited sessions stay pinned until you choose **Allow Agent Edits**.
 - [Design decisions](../../DECISIONS.md#mixed-training-programmes-before-phase-2) explain the calendar, device scheduling and completion rules.
 
 Build and install with [Drydock](../../infra/drydock/README.md) from the repo root using `./infra/drydock/deploy-wifi.sh apps/ballast Ballast --release`.

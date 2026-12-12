@@ -1,5 +1,5 @@
 // StreamableHTTPTransport — private, single-request HTTP over Network.framework.
-// INVARIANT: Bind IPv4 loopback only. The full stdio dispatcher is unreachable from this listener.
+// INVARIANT: Bind IPv4 loopback only. Every request passes through the private endpoint.
 // WHY: Tailscale Serve handles private HTTPS. Each process owns one independent identity.
 
 import BulkheadHealth
@@ -13,8 +13,10 @@ public final class StreamableHTTPTransport: Sendable {
     private let slots = DispatchSemaphore(value: 32)
 
     public init(store: any HealthContainerStore, agentID: String, port: UInt16,
-                tokenFile: URL, origin: String?) throws {
-        endpoint = try PrivateEndpoint(store: store, agentID: agentID, tokenFile: tokenFile, origin: origin)
+                tokenFile: URL?, origin: String?, oauthFile: URL? = nil,
+                nudge: (any CloudKitPushCoordinating)? = nil) throws {
+        endpoint = try PrivateEndpoint(store: store, agentID: agentID, tokenFile: tokenFile, origin: origin,
+                                       oauthFile: oauthFile, nudge: nudge)
         guard let boundPort = NWEndpoint.Port(rawValue: port) else {
             throw TelegraphError.invalidArguments("Expected a TCP port.")
         }

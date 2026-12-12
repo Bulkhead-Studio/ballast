@@ -9,10 +9,14 @@ Every app in `bulkhead-studio/ios` follows a watertight privacy-by-architecture 
 
 ## Private Telegraph
 
-[Telegraph](tools/telegraph-mcp/README.md) keeps the complete catalogue on trusted local stdio. Its optional HTTP listener accepts loopback connections only. Use a separate bearer file and process for each private client. [Serve](https://tailscale.com/docs/features/tailscale-serve) provides tailnet reachability. The Mac checks the configured origin and credential before passing requests to the status-only dispatcher.
+[Telegraph](tools/telegraph-mcp/README.md) runs one Mac worker per client. The managing iPhone grants individual data categories and commands until the selected expiry or revocation. Both stdio and HTTP recheck the [same policy](tools/telegraph-mcp/Sources/TelegraphMCPCore/ToolAccess.swift) for discovery and invocation. Permission changes invalidate queued grant-bound requests when the writing app checks them. Calendar transfer clears the grants. The global switch pauses access. Turning it back on restores unexpired grants.
 
-Only the managing iPhone can grant access through the app. A grant lasts 24 hours, requires the global Telegraph switch, and authorizes only the status of that agent’s proposals. Revocation depends on iCloud propagation. Deleting the local credential blocks the next request. The host, account and iCloud container remain trusted. Anyone holding a valid token can act as that client within its grant.
+Private HTTP binds only to loopback. [Serve](https://tailscale.com/docs/features/tailscale-serve) can provide private HTTPS. Each worker requires a dedicated bearer file or [OAuth binding](tools/telegraph-mcp/Sources/TelegraphMCPCore/OAuthResource.swift). Introspection sends the access token to the configured authorization server, without tool arguments or results. A notes grant carries no Telegraph rights. Change Status Access remains a separate 24-hour permission to check existing proposals.
 
-Keep this endpoint off the public internet and out of hosted model connectors. Even the timing of a training decision can be private. The endpoint omits HealthKit data, prescriptions, comments, receipts and calendar details. It cannot submit or approve changes.
+The Mac account, launcher, iCloud container and client remain trusted. Anyone holding the credential can act within the grant. Stop the process or remove its local credential file for immediate cutoff of new HTTP requests. Revoking on the phone depends on iCloud propagation. Already returned results cannot be recalled. Recent Actions retains up to 24 command names, timestamps and opaque IDs per grant in the private container. It omits tool inputs, outputs and reads.
+
+Only use personal health data with local processing on your own Apple devices. A local client can still send results to a cloud model. Keep real endpoints off the public internet and out of hosted connectors. The operator must verify the client and its processing destination. Test other clients against isolated synthetic containers only.
+
+Before App Store distribution, review the existing app-managed health snapshots against [App Review Guidelines 5.1.3](https://developer.apple.com/app-store/review/guidelines/#health-and-health-research). Any third-party disclosure requires a separate decision under [Apple’s HealthKit privacy requirements](https://developer.apple.com/documentation/healthkit/protecting-user-privacy) and the explicit consent rules in section 5.1.2.
 
 Report security issues privately via GitHub Security Advisories on `bulkhead-studio/ios`.

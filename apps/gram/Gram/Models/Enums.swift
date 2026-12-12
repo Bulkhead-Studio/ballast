@@ -1,3 +1,4 @@
+import BulkheadHealth
 import Foundation
 
 /// Biological sex used for BMR calculation.
@@ -78,13 +79,9 @@ enum NutritionGoal: String, CaseIterable, Codable, Sendable {
 }
 
 /// Three training schedule archetypes used in weekly day distribution.
-enum DayType: String, CaseIterable, Codable, Identifiable, Sendable {
-    case training
-    case rest
-    case social
+typealias DayType = GramDayType
 
-    var id: String { rawValue }
-
+extension GramDayType {
     var displayName: String {
         switch self {
         case .training: "Training Day"

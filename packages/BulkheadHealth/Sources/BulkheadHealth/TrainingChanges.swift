@@ -15,12 +15,15 @@ extension TrainingError {
 }
 
 extension TrainingBatch {
-    func digest(agentID: String) throws -> String {
+    func digest(agentID: String, grantID: UUID? = nil) throws -> String {
         let encoder = JSONEncoder()
         encoder.outputFormatting = [.sortedKeys, .withoutEscapingSlashes]
         let data = try encoder.encode(self)
         guard data.count <= 1_048_576 else { throw TrainingError.invalid("actions", "Changes exceed 1 MB.") }
-        return SHA256.hash(data: Data(agentID.utf8) + [0] + data).map { String(format: "%02x", $0) }.joined()
+        // Include the exact delegation in the preview. Preserve the original digest for unbound proposals.
+        var binding = Data(agentID.utf8) + [0]
+        if let grantID { binding += Data(grantID.uuidString.utf8) + [0] }
+        return SHA256.hash(data: binding + data).map { String(format: "%02x", $0) }.joined()
     }
 
     func expanded() throws -> [TrainingAction] {
@@ -117,13 +120,23 @@ extension TrainingSlot {
 extension TrainingCalendar {
     static let agentActions = ["program", "put", "move", "skip", "cancel"]
 
-    func applying(_ batch: TrainingBatch, agentID: String?, now: Date, workouts: [WorkoutDeltaRecord] = []) throws
+    func validateTrainingGrant(_ grantID: UUID?, agentID: String?, now: Date) throws {
+        guard let grantID else { return }
+        guard let agentID, let current = activeAgentGrant(agentID, now: now), current.id == grantID,
+              current.allows(.trainingRead, now: now), current.allows(.trainingWrite, now: now) else {
+            throw TrainingError(code: "forbidden", field: "grant", message: "Training access changed or expired.")
+        }
+    }
+
+    func applying(_ batch: TrainingBatch, agentID: String?, now: Date, workouts: [WorkoutDeltaRecord] = [],
+                  grantID: UUID? = nil) throws
         -> (calendar: Self, preview: TrainingPreview) {
+        try validateTrainingGrant(grantID, agentID: agentID, now: now)
         guard revision == batch.baseRevision else {
             throw TrainingError.conflict("baseRevision", "Calendar changed. Refresh and review the new revision.")
         }
         var next = self
-        var preview = TrainingPreview(digest: try batch.digest(agentID: agentID ?? ""), baseRevision: revision)
+        var preview = TrainingPreview(digest: try batch.digest(agentID: agentID ?? "", grantID: grantID), baseRevision: revision)
         let actions = try batch.expanded()
         var changedPrograms = Set<UUID>()
         var authorized = agentID != nil && grant?.agentID == agentID
@@ -232,7 +245,7 @@ extension TrainingCalendar {
         }.count
         next.revision += 1
         next.undo = TrainingUndo(revision: next.revision, programs: programs, before: original, created: created)
-        preview.requiresApproval = !authorized
+        preview.requiresApproval = grantID == nil && !authorized
         return (next, preview)
     }
 

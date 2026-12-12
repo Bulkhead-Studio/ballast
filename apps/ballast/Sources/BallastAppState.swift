@@ -177,6 +177,7 @@ final class BallastAppState {
     func onBecomeActive() async {
         refreshSiblingDetection()
         aiAvailability = BallastAIService.availabilityReport()
+        if await consumeAgentSync() { return }
         if let outcome = await syncEngine.retryIfNeededOnUnlock() {
             syncStatus = outcome.status
         } else {
@@ -202,8 +203,23 @@ final class BallastAppState {
         guard cloudKitCoordinator.isBallastPlanNotification(userInfo: userInfo) else {
             return false
         }
-        await refreshTraining()
+        if !(await consumeAgentSync()) { await refreshTraining() }
         return true
+    }
+
+    private func consumeAgentSync() async -> Bool {
+        let router = commandRouter, device = trainingDeviceID
+        let requested = await Task.detached {
+            (try? router.needsAgentSync(deviceID: device)) == true
+        }.value
+        guard requested, !isSyncing else { return false }
+        await syncNow()
+        return true
+    }
+
+    func agentActivity(_ grant: TelegraphGrant) async -> [TelegraphActivity] {
+        let router = commandRouter
+        return await Task.detached { (try? router.recentActivity(for: grant)) ?? [] }.value
     }
 
     func handleDeepLink(_ url: URL) async {
@@ -353,6 +369,11 @@ final class BallastAppState {
         await readTraining()
     }
 
+    func changeAgentAccess(for agent: String, grant: TelegraphGrant?) async throws {
+        try await inboxProcessor.setAgentGrant(agentID: agent, grant: grant)
+        await readTraining()
+    }
+
     func changeDelegation(_ grant: TrainingGrant?) async throws {
         try await inboxProcessor.setGrant(grant)
         await readTraining()
@@ -380,7 +401,8 @@ final class BallastAppState {
             let rows = auth == .authorized ? await watchScheduler.scheduledPlans() : []
             guard generation == calendarRead else { return }
             training = snapshot.0
-            trainingRequests = snapshot.1.requests
+            // Grant-bound changes are resolved by the coordinator. Only proposals need a review button.
+            trainingRequests = snapshot.1.requests.filter { $0.grantID == nil }
             trainingUnreadable = snapshot.1.unreadable
             watchAuthState = auth
             scheduledWatchPlans = rows

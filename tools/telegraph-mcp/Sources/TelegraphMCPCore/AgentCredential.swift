@@ -35,15 +35,20 @@ public struct AgentCredential: Sendable {
         guard TrainingCalendar.validAgentID(agentID), digest() != nil else { throw Self.unavailable }
     }
 
-    private func digest() -> SHA256.Digest? {
+    static func privateData(_ file: URL, limit: Int) -> Data? {
         let fd = open(file.path, O_RDONLY | O_CLOEXEC | O_NONBLOCK | O_NOFOLLOW)
         guard fd >= 0 else { return nil }
         defer { close(fd) }
         var info = stat()
         guard fstat(fd, &info) == 0, info.st_uid == geteuid(), info.st_mode & S_IFMT == S_IFREG,
-              info.st_mode & 0o077 == 0, info.st_size == agentID.utf8.count + 65 else { return nil }
+              info.st_mode & 0o077 == 0, info.st_size > 0, info.st_size <= limit else { return nil }
         let file = FileHandle(fileDescriptor: fd, closeOnDealloc: false)
-        guard let data = try? file.read(upToCount: 130),
+        guard let data = try? file.read(upToCount: limit + 1), data.count == info.st_size else { return nil }
+        return data
+    }
+
+    private func digest() -> SHA256.Digest? {
+        guard let data = Self.privateData(file, limit: 129), data.count == agentID.utf8.count + 65,
               let token = String(data: data, encoding: .ascii), token.hasPrefix(agentID + "."),
               token.dropFirst(agentID.utf8.count + 1).wholeMatch(of: /[a-f0-9]{64}/) != nil else { return nil }
         return SHA256.hash(data: data)

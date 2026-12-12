@@ -142,6 +142,11 @@ private struct BridgeSettingsView: View {
                     set: { v in Task { await state.updateConfig(BallastConfigPatch(telegraphMCPScope: v)) } }
                 ))
                 NavigationLink {
+                    AgentAccessView(state: state)
+                } label: {
+                    Label("Agents", systemImage: "person.2.fill")
+                }
+                NavigationLink {
                     ChangeStatusAccessView(state: state)
                 } label: {
                     Label("Change Status Access", systemImage: "person.badge.clock")
@@ -285,12 +290,12 @@ private struct ChangeStatusAccessView: View {
                     .autocorrectionDisabled()
                 Button("Allow for 24 Hours") { confirming = true }
                     .disabled(!TrainingCalendar.validAgentID(agent) || active[agent] != nil ||
-                              !state.ownsCalendar || !state.config.scopes.telegraphMCP)
+                              state.training.agentGrants?[agent] != nil || !state.ownsCalendar || !state.config.scopes.telegraphMCP)
                     .confirmationDialog("Allow \(agent) to check its own changes?", isPresented: $confirming,
                                         titleVisibility: .visible) {
                         Button("Allow Status Checks") { change(agent, allowed: true) }
                     } message: {
-                        Text("For 24 hours, this agent can see whether its changes are queued, accepted or rejected. This gives it no editing rights.")
+                        Text("For 24 hours, this agent can check whether its existing changes are queued, accepted or rejected. This gives it no editing rights.")
                     }
             } header: {
                 Text("Private Telegraph")
@@ -301,6 +306,8 @@ private struct ChangeStatusAccessView: View {
                     Text("Telegraph is off. Turning it back on restores unexpired access.")
                 } else if !state.isICloudContainer {
                     Text("Saved only on this device. Connect private iCloud to sync with your Mac.")
+                } else if state.training.agentGrants?[agent] != nil {
+                    Text("Manage this agent’s permissions in Agents.")
                 } else {
                     Text("Enter the exact agent ID configured on your Mac. Use 1–64 letters, digits, dots, underscores or hyphens.")
                 }
@@ -326,7 +333,7 @@ private struct ChangeStatusAccessView: View {
                 } header: {
                     Text("Allowed agents")
                 } footer: {
-                    Text("Revocation takes effect when your Mac syncs. For immediate removal, delete the agent’s token file on your Mac.")
+                    Text("Revocation takes effect when your Mac syncs. For immediate removal, delete the agent’s credential file on your Mac.")
                 }
             }
             if let failure { Text(failure).foregroundStyle(.red) }

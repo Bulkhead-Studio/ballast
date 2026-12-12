@@ -16,10 +16,12 @@ public struct MCPRequest: Codable, Sendable {
 public struct MCPErrorObject: Codable, Equatable, Sendable {
     public let code: Int
     public let message: String
+    public let data: JSONValue?
 
-    public init(code: Int, message: String) {
+    public init(code: Int, message: String, data: JSONValue? = nil) {
         self.code = code
         self.message = message
+        self.data = data
     }
 }
 
@@ -46,10 +48,12 @@ public struct MCPResponse: Codable, Equatable, Sendable {
 
 public actor TelegraphMCPServer {
     public static let serverName = "telegraph-mcp"
-    public static let serverVersion = "0.5.1"
+    public static let serverVersion = "0.6.0"
+    /// Default for clients using the initialize handshake.
     public static let protocolVersion = "2025-11-25"
-
-    static let versions = ["2025-03-26", "2025-06-18", protocolVersion]
+    public static let modernVersion = "2026-07-28"
+    static let legacyVersions = [protocolVersion, "2025-06-18", "2025-03-26"]
+    static let versions = [modernVersion] + legacyVersions
 
     let router: BallastCommandRouter
     let agentID: String
@@ -74,7 +78,7 @@ public actor TelegraphMCPServer {
         do {
             request = try JSONDecoder().decode(MCPRequest.self, from: data)
         } catch {
-            let err = MCPResponse(id: .null, error: MCPErrorObject(code: -32700, message: "Parse error: \(error.localizedDescription)"))
+            let err = MCPResponse(id: .null, error: MCPErrorObject(code: -32700, message: "Parse error"))
             return try? encodeCompact(err)
         }
 
@@ -97,107 +101,143 @@ public actor TelegraphMCPServer {
             return nil
         }
 
-        if privateHTTP && request.method != "initialize" && request.method != "ping" {
-            return statusResponse(request, id: requestID)
+        guard request.jsonrpc == "2.0", requestID.intValue != nil || requestID.stringValue != nil,
+              request.params == nil || request.params?.objectValue != nil else {
+            return MCPResponse(id: .null, error: .init(code: -32600, message: "Invalid request"))
         }
+        if let error = request.protocolError {
+            return MCPResponse(id: requestID, error: error)
+        }
+        let modern = request.usesModernProtocol
+        let response: MCPResponse
         switch request.method {
-        case "initialize":
+        case "initialize" where !modern:
             let requested = request.params?.objectValue?["protocolVersion"]?.stringValue ?? ""
             return MCPResponse(id: requestID, result: .object([
-                "protocolVersion": .string(Self.versions.contains(requested) ? requested : Self.protocolVersion),
-                "capabilities": .object([
-                    "tools": .object(["listChanged": .bool(false)])
-                ]),
-                "serverInfo": .object([
-                    "name": .string(Self.serverName),
-                    "version": .string(Self.serverVersion)
-                ])
+                "protocolVersion": .string(Self.legacyVersions.contains(requested) ? requested : Self.protocolVersion),
+                "capabilities": Self.capabilities,
+                "serverInfo": Self.serverInfo
             ]))
-
-        case "ping":
+        case "ping" where !modern:
             return MCPResponse(id: requestID, result: .object([:]))
-
-        case "tools/list":
-            return MCPResponse(id: requestID, result: .object([
-                "tools": .array(Self.toolDefinitions())
+        case "server/discover" where modern:
+            response = MCPResponse(id: requestID, result: .object([
+                "supportedVersions": .array(Self.versions.map(JSONValue.string)),
+                "capabilities": Self.capabilities
             ]))
-
-        case "tools/call":
-            return await handleToolCall(id: requestID, params: request.params)
-
+        case "tools/list", "tools/call":
+            response = await handleAuthorized(request, id: requestID, privateHTTP: privateHTTP)
         default:
-            return MCPResponse(
-                id: requestID,
-                error: MCPErrorObject(code: -32601, message: "Method not found: \(request.method)")
-            )
+            return MCPResponse(id: requestID, error: .init(code: -32601, message: "Method not found"))
         }
+        return modern ? response.completeResult(for: request.method) : response
     }
 
     // MARK: - Tool Dispatch
 
-    private func handleToolCall(id: JSONValue, params: JSONValue?) async -> MCPResponse {
-        guard let obj = params?.objectValue,
-              let name = obj["name"]?.stringValue else {
-            return MCPResponse(id: id, error: MCPErrorObject(code: -32602, message: "Missing tool 'name'"))
-        }
+    func handleToolCall(id: JSONValue, name: String, params: ToolFields, grant: TelegraphGrant) async -> MCPResponse {
         do {
-            guard try router.getConfig().scopes.telegraphMCP else {
-                throw ToolIssue("telegraph_mcp_scope", "Enable Telegraph in Ballast Settings", code: "disabled")
-            }
-            guard let args = (obj["arguments"] ?? .object([:])).objectValue else {
+            guard let args = (params["arguments"] ?? .object([:])).objectValue else {
                 throw ToolIssue("arguments", "Expected an object")
             }
-            if TrainingSchemas.inputs[name] != nil {
-                let value = try await trainingTool(name, args)
+            guard let input = Self.inputs[name] else { throw ToolIssue("name", "Tool unavailable") }
+            try ToolSchemas.check(.object(args), against: input, field: "arguments")
+            if ToolSchemas.trainingNames.contains(name) {
+                let value = try await trainingTool(name, args, grant: grant)
                 return try reply(id: id, value: value, legacyArrayKey: name == "list_planned_workouts" ? "workouts" : nil)
             }
+            if name == "get_gram_targets" || name == "set_gram_targets" {
+                return try reply(id: id, value: gramTargetsTool(name, args, grant: grant))
+            }
+            let nutrition = grant.allows(.nutritionRead)
+            let day = args["date"]?.stringValue
+            let days = args["days"]?.intValue
+            let offset = args["offset"]?.intValue ?? 0
+            if day != nil && (days != nil || offset != 0) { throw ToolIssue("date", "Choose one date or a page of days.") }
             let payloadJSON: String
             switch name {
             case "get_cockpit_snapshot":
-                payloadJSON = try toolGetCockpitSnapshot(args: args)
+                payloadJSON = try encodePretty(grant.cockpit(router.cockpitSnapshot(day: day, includeGram: nutrition)))
             case "explain_recovery":
-                payloadJSON = try toolExplainRecovery(args: args)
+                payloadJSON = try encodePretty(router.explainRecovery(day: day))
             case "get_trends":
-                payloadJSON = try toolGetTrends(args: args)
+                payloadJSON = try encodePretty(grant.trends(router.trends(days: days ?? 30)))
+            case "get_body_trends":
+                let enabled = try router.getConfig().bodyOutlierDiscovery
+                payloadJSON = try encodePretty(router.store.loadBodyTrends()?.selecting(
+                    enabled: enabled, days: days ?? 30, through: args["through_day"]?.stringValue))
             case "get_workouts":
                 payloadJSON = try toolGetWorkouts(args: args)
             case "get_daily_summary":
-                payloadJSON = try toolGetDailySummary(args: args)
+                let rows = try router.dailySummaries(days: day == nil ? (days ?? 7) + offset : nil, exactDay: day)
+                payloadJSON = try encodePretty(rows.dropFirst(offset).map(grant.summary))
             case "get_medications":
                 payloadJSON = try toolGetMedications(args: args)
+            case "request_ballast_sync":
+                guard let id = args["change_id"]?.stringValue.flatMap(UUID.init(uuidString:)) else {
+                    throw ToolIssue("change_id", "Supply a stable request UUID")
+                }
+                let date = try await router.requestSync(id: id, grant: grant)
+                payloadJSON = try encodePretty(["requestedAt": date])
             case "get_sync_status":
-                payloadJSON = try encodePretty(try router.syncStatus())
+                payloadJSON = try syncStatus(grant)
             case "get_ballast_config":
-                payloadJSON = try encodePretty(try router.getConfig())
+                payloadJSON = try encodePretty(router.getConfig())
             case "set_ballast_config":
-                payloadJSON = try toolSetBallastConfig(args: args)
+                payloadJSON = try toolSetBallastConfig(args: args, grant: grant)
+            case "get_journal_entries":
+                let count = days ?? 30
+                let entries = try router.journalEntries(days: count + offset, exactDay: day, includeGram: nutrition)
+                payloadJSON = try encodePretty(Array(entries.dropFirst(offset).prefix(count)))
             case "log_journal_entry":
-                payloadJSON = try toolLogJournalEntry(args: args)
+                payloadJSON = try toolLogJournalEntry(args: args, grant: grant)
+            case "remove_journal_tags":
+                guard let day else { throw ToolIssue("date", "Choose a date") }
+                payloadJSON = try encodePretty(router.removeJournalTags(day: day,
+                    tags: args["tags"]?.arrayValue?.compactMap(\.stringValue) ?? [],
+                    clearNote: args["clear_note"]?.boolValue ?? false))
             case "get_journal_impacts":
-                payloadJSON = try toolGetJournalImpacts(args: args)
+                let weight = args["outcome"] == .string("weight")
+                guard grant.allows(weight ? .bodyRead : .recoveryRead) else {
+                    throw ToolIssue("outcome", "This outcome is not shared with this agent.", code: "forbidden")
+                }
+                let minimum = max(JournalImpactCalculator.minimumPairs, args["min_samples"]?.intValue ?? 3)
+                if weight {
+                    payloadJSON = try encodePretty(router.weightTagImpacts(days: days ?? 90, minSamplesPerGroup: minimum, includeGram: nutrition))
+                } else {
+                    payloadJSON = try encodePretty(router.journalImpacts(days: days ?? 90, minSamplesPerGroup: minimum, includeGram: nutrition))
+                }
             case "log_gram_meal":
-                payloadJSON = try toolLogGramMeal(args: args)
+                payloadJSON = try toolLogGramMeal(args: args, grant: grant)
             case "list_gram_meals":
-                payloadJSON = try toolListGramMeals(args: args)
+                let rows = try router.listGramMeals(status: args["status"]?.stringValue.flatMap(PlannedGramMealStatus.init(rawValue:)), date: day)
+                let mine = rows.lazy.filter { $0.delegation == TelegraphDelegation(grant) }
+                payloadJSON = try encodePretty(Array(mine.dropFirst(offset).prefix(args["limit"]?.intValue ?? 50)))
             case "cancel_gram_meal":
-                payloadJSON = try toolCancelGramMeal(args: args)
+                let mealID = try itemID(args)
+                guard let row = try router.store.loadGramMeal(id: mealID), row.delegation == TelegraphDelegation(grant)
+                else { throw Self.unavailableItem }
+                payloadJSON = try encodePretty(router.cancelGramMeal(id: mealID, delegation: TelegraphDelegation(grant)))
             case "log_dietary_macros":
-                payloadJSON = try toolLogDietaryMacros(args: args)
+                payloadJSON = try toolLogDietaryMacros(args: args, grant: grant)
             case "list_dietary_macros":
-                payloadJSON = try toolListDietaryMacros(args: args)
+                let rows = try router.listDietaryEntries(status: args["status"]?.stringValue.flatMap(PlannedDietaryEntryStatus.init(rawValue:)), date: day)
+                let mine = rows.lazy.filter { $0.delegation == TelegraphDelegation(grant) }
+                payloadJSON = try encodePretty(Array(mine.dropFirst(offset).prefix(args["limit"]?.intValue ?? 50)))
             case "cancel_dietary_macros":
-                payloadJSON = try toolCancelDietaryMacros(args: args)
+                let entryID = try itemID(args)
+                guard let row = try router.store.loadDietaryEntry(id: entryID), row.delegation == TelegraphDelegation(grant),
+                      row.status != .ingested else { throw Self.unavailableItem }
+                payloadJSON = try encodePretty(router.cancelDietaryEntry(id: entryID, delegation: TelegraphDelegation(grant)))
             default:
                 return MCPResponse(id: id, error: MCPErrorObject(code: -32602, message: "Unknown tool: \(name)"))
             }
 
+            let data = try JSONDecoder().decode(JSONValue.self, from: Data(payloadJSON.utf8))
+            let structured: JSONValue = data.objectValue == nil ? .object(["items": data]) : data
             return MCPResponse(id: id, result: .object([
-                "content": .array([
-                    .object([
-                        "type": .string("text"),
-                        "text": .string(payloadJSON)
-                    ])
-                ]),
+                "structuredContent": structured,
+                "content": .array([.object(["type": .string("text"), "text": .string(payloadJSON)])]),
                 "isError": .bool(false)
             ]))
         } catch {
@@ -209,63 +249,46 @@ public actor TelegraphMCPServer {
 
     // MARK: - Cockpit, Trends & Config Tools
 
-    private func toolGetCockpitSnapshot(args: [String: JSONValue]) throws -> String {
-        let day = args["date"]?.stringValue
-        return try encodePretty(try router.cockpitSnapshot(day: day))
+    private func syncStatus(_ grant: TelegraphGrant) throws -> String {
+        let status = try router.store.loadSyncStatus()
+        var fields: ToolFields = ["waitingForUnlock": .bool(status?.wasDatabaseInaccessible ?? false)]
+        if let date = status?.lastSuccessAt {
+            fields["lastSuccessAt"] = .string(ISO8601DateFormatter().string(from: date))
+        }
+        if grant.allows(.workoutsRead) {
+            fields["workoutsOnDisk"] = .int(try router.workouts(limit: nil).count)
+        }
+        if grant.allows(.recoveryRead) {
+            fields["dailyDaysOnDisk"] = .int(try router.dailySummaries(days: nil).count)
+        }
+        if grant.allows(.nutritionRead) {
+            fields["pendingGramMealsOnDisk"] = .int(try router.listGramMeals(status: .pending).filter {
+                $0.delegation == TelegraphDelegation(grant)
+            }.count)
+        }
+        return try encodePretty(fields)
     }
 
-    private func toolExplainRecovery(args: [String: JSONValue]) throws -> String {
-        let day = args["date"]?.stringValue
-        return try encodePretty(try router.explainRecovery(day: day))
-    }
-
-    private func toolGetTrends(args: [String: JSONValue]) throws -> String {
-        let days = args["days"]?.intValue ?? 30
-        return try encodePretty(try router.trends(days: days))
-    }
-
-    private func toolSetBallastConfig(args: [String: JSONValue]) throws -> String {
-        if let key = args.keys.sorted().first(where: {
-            $0 == "telegraph_mcp_scope" || $0 == "strength_scope" || $0.contains("grant") || $0.hasPrefix("training_")
-        }) {
-            throw ToolIssue(key, "Only Ballast can change agent or training access", code: "forbidden")
-        }
-        let scopes = try router.getConfig().scopes
-        for (field, granted) in [("journal_scope", scopes.journal), ("healthspan_scope", scopes.healthspan)] {
-            if !granted && args[field] == .bool(true) {
-                throw ToolIssue(field, "Re-enable this scope in Ballast Settings", code: "forbidden")
-            }
-        }
-        for key in ["body_outlier_discovery", "vitals_outlier_discovery", "journal_scope", "healthspan_scope"]
-        where args[key] != nil && args[key]?.boolValue == nil {
-            throw ToolIssue(key, "Expected a Boolean")
-        }
-        var aiMode: BallastAIMode?
-        if let rawMode = args["ai_mode"]?.stringValue, !rawMode.isEmpty {
-            guard let parsed = BallastAIMode(rawValue: rawMode) else {
-                throw TelegraphError.invalidArguments("Invalid ai_mode '\(rawMode)' (expected off, onDeviceOnly, applePrivateCloudCompute)")
-            }
-            aiMode = parsed
-        }
+    // Only non-authority preferences are accepted. The input schema rejects all other fields.
+    private func toolSetBallastConfig(args: ToolFields, grant: TelegraphGrant) throws -> String {
+        guard !args.isEmpty else { throw ToolIssue("arguments", "Supply a preference") }
         let patch = BallastConfigPatch(
-            journalScope: args["journal_scope"]?.boolValue,
-            privateWebhooksScope: args["private_webhooks_scope"]?.boolValue,
-            rawMacroMCPWriteScope: args["raw_macro_mcp_write_scope"]?.boolValue,
-            healthspanScope: args["healthspan_scope"]?.boolValue,
-            aiMode: aiMode,
-            sleepGoalHours: try optionalDouble(args, key: "sleep_goal_hours"),
-            maxHeartRateBPM: try optionalDouble(args, key: "max_heart_rate_bpm"),
+            sleepGoalHours: args["sleep_goal_hours"]?.doubleValue,
+            maxHeartRateBPM: args["max_heart_rate_bpm"]?.doubleValue,
             preferredSleepSource: args["preferred_sleep_source"]?.stringValue,
             bodyOutlierDiscovery: args["body_outlier_discovery"]?.boolValue,
-            vitalsOutlierDiscovery: args["vitals_outlier_discovery"]?.boolValue,
-            allowRawMacroWriteAlongsideGram: args["allow_raw_macro_write_alongside_gram"]?.boolValue
+            vitalsOutlierDiscovery: args["vitals_outlier_discovery"]?.boolValue
         )
-        return try encodePretty(try router.updateConfig(patch))
+        return try encodePretty(router.updatePreferences(patch, grant: grant))
     }
 
     // MARK: - Journal Tools
 
-    private func toolLogJournalEntry(args: [String: JSONValue]) throws -> String {
+    private func toolLogJournalEntry(args: ToolFields, grant: TelegraphGrant) throws -> String {
+        let read = grant.allows(.journalRead)
+        guard read || (args["note"] == nil && args["merge_existing"] != .bool(false)) else {
+            throw ToolIssue("arguments", "Only tags can be added with write-only access.", code: "forbidden")
+        }
         guard let rawTags = args["tags"]?.arrayValue, !rawTags.isEmpty else {
             throw TelegraphError.invalidArguments("Field 'tags' must be a non-empty array of tag strings or {tag, value, unit} objects")
         }
@@ -288,40 +311,23 @@ public actor TelegraphMCPServer {
             day: args["date"]?.stringValue,
             tags: tags,
             note: args["note"]?.stringValue,
-            mergeExisting: args["merge_existing"]?.boolValue ?? true
+            mergeExisting: args["merge_existing"]?.boolValue ?? true, appendOnly: !read
         )
+        if !read { return try encodePretty(["day": entry.day]) }
         return try encodePretty(entry)
-    }
-
-    private func toolGetJournalImpacts(args: [String: JSONValue]) throws -> String {
-        let days = args["days"]?.intValue ?? 90
-        let minimum = max(JournalImpactCalculator.minimumPairs, args["min_samples"]?.intValue ?? 3)
-        switch args["outcome"] {
-        case .string("weight"):
-            return try encodePretty(try router.weightTagImpacts(days: days, minSamplesPerGroup: minimum))
-        case nil, .string("recovery"):
-            return try encodePretty(try router.journalImpacts(days: days, minSamplesPerGroup: minimum))
-        default:
-            throw ToolIssue("outcome", "Choose recovery or weight")
-        }
     }
 
     // MARK: - Raw HealthKit Read Tools
 
     private func toolGetWorkouts(args: [String: JSONValue]) throws -> String {
+        let offset = args["offset"]?.intValue ?? 0
         let workouts = try router.workouts(
             days: args["days"]?.intValue,
             activityType: args["activity_type"]?.stringValue,
-            limit: args["limit"]?.intValue ?? 25,
+            limit: (args["limit"]?.intValue ?? 25) + offset,
             includeSegments: args["include_segments"]?.boolValue ?? true
         )
-        return try encodePretty(workouts)
-    }
-
-    private func toolGetDailySummary(args: [String: JSONValue]) throws -> String {
-        let exactDay = args["date"]?.stringValue
-        let days = args["days"]?.intValue ?? 7
-        return try encodePretty(try router.dailySummaries(days: exactDay == nil ? days : nil, exactDay: exactDay))
+        return try encodePretty(Array(workouts.dropFirst(offset)))
     }
 
     private func toolGetMedications(args: [String: JSONValue]) throws -> String {
@@ -332,21 +338,25 @@ public actor TelegraphMCPServer {
 
     // MARK: - Gram Meal Write Tools (Gram-Exclusive)
 
-    private func toolLogGramMeal(args: [String: JSONValue]) throws -> String {
+    private func toolLogGramMeal(args: ToolFields, grant: TelegraphGrant) throws -> String {
         guard let rawLabel = args["label"]?.stringValue else {
             throw TelegraphError.invalidArguments("Missing required string field 'label'")
         }
-        let mealID = try parseOptionalUUID(args["id"]?.stringValue)
-        let dateString = (args["date"]?.stringValue?.isEmpty == false)
-            ? args["date"]!.stringValue!
-            : BulkheadHealthCodec.dayString(from: Date())
+        let mealID = try itemID(args)
         let now = Date()
         let existing = try router.store.loadGramMeal(id: mealID)
+        let dateString = args["date"]?.stringValue ?? existing?.dateString ?? BulkheadHealthCodec.dayString(from: now)
+        if let existing {
+            guard existing.delegation == TelegraphDelegation(grant), existing.status != .cancelled, existing.status != .removed else {
+                throw Self.unavailableItem
+            }
+        }
         let emoji = args["emoji"]?.stringValue?.trimmingCharacters(in: .whitespacesAndNewlines)
         let note = args["note"]?.stringValue?.trimmingCharacters(in: .whitespacesAndNewlines)
 
         let meal = PlannedGramMeal(
             id: mealID,
+            delegation: TelegraphDelegation(grant),
             dateString: dateString,
             proteinPoints: try optionalDouble(args, key: "protein_points") ?? 0,
             carbPoints: try optionalDouble(args, key: "carb_points") ?? 0,
@@ -362,46 +372,35 @@ public actor TelegraphMCPServer {
             createdAt: existing?.createdAt ?? now,
             updatedAt: now
         )
-        return try encodePretty(try router.logGramMeal(meal))
-    }
-
-    private func toolListGramMeals(args: [String: JSONValue]) throws -> String {
-        let statusFilter: PlannedGramMealStatus?
-        if let raw = args["status"]?.stringValue, !raw.isEmpty {
-            guard let parsed = PlannedGramMealStatus(rawValue: raw) else {
-                throw TelegraphError.invalidArguments("Invalid status '\(raw)' (expected pending, ingested, cancelled)")
-            }
-            statusFilter = parsed
-        } else {
-            statusFilter = nil
+        if let existing {
+            let same = existing.withStatus(.pending, updatedAt: now) == meal
+            if same { return try itemReceipt(mealID) }
+            guard grant.allows(.nutritionRead) else { throw Self.unavailableItem }
         }
-        return try encodePretty(try router.listGramMeals(status: statusFilter, date: args["date"]?.stringValue))
-    }
-
-    private func toolCancelGramMeal(args: [String: JSONValue]) throws -> String {
-        guard let rawID = args["id"]?.stringValue, let id = UUID(uuidString: rawID) else {
-            throw TelegraphError.invalidArguments("Missing or invalid UUID 'id'")
-        }
-        let hardDelete = args["hard_delete"]?.boolValue ?? false
-        return try encodePretty(try router.cancelGramMeal(id: id, hardDelete: hardDelete))
+        _ = try router.logGramMeal(meal, replacing: existing)
+        return try itemReceipt(mealID)
     }
 
     // MARK: - Option B: Raw-Macro Dietary Entry Tools (Ballast-Owned)
 
-    private func toolLogDietaryMacros(args: [String: JSONValue]) throws -> String {
+    private func toolLogDietaryMacros(args: ToolFields, grant: TelegraphGrant) throws -> String {
         guard let rawLabel = args["label"]?.stringValue else {
             throw TelegraphError.invalidArguments("Missing required string field 'label'")
         }
-        let entryID = try parseOptionalUUID(args["id"]?.stringValue)
-        let dateString = (args["date"]?.stringValue?.isEmpty == false)
-            ? args["date"]!.stringValue!
-            : BulkheadHealthCodec.dayString(from: Date())
+        let entryID = try itemID(args)
         let now = Date()
         let existing = try router.store.loadDietaryEntry(id: entryID)
+        let dateString = args["date"]?.stringValue ?? existing?.dateString ?? BulkheadHealthCodec.dayString(from: now)
+        if let existing {
+            guard existing.delegation == TelegraphDelegation(grant), existing.status != .cancelled, existing.status != .removed else {
+                throw Self.unavailableItem
+            }
+        }
         let note = args["note"]?.stringValue?.trimmingCharacters(in: .whitespacesAndNewlines)
 
         let entry = PlannedDietaryEntry(
             id: entryID,
+            delegation: TelegraphDelegation(grant),
             dateString: dateString,
             label: rawLabel.trimmingCharacters(in: .whitespacesAndNewlines),
             energyKcal: try optionalDouble(args, key: "energy_kcal"),
@@ -410,45 +409,33 @@ public actor TelegraphMCPServer {
             fatGrams: try optionalDouble(args, key: "fat_grams"),
             fiberGrams: try optionalDouble(args, key: "fiber_grams"),
             waterMilliliters: try optionalDouble(args, key: "water_milliliters"),
-            loggedAt: now,
+            loggedAt: existing?.dateString == dateString ? existing?.loggedAt :
+                (dateString == BulkheadHealthCodec.dayString(from: now) ? now : nil),
             note: (note?.isEmpty == false) ? note : nil,
             status: .pending,
             syncVersion: (existing?.syncVersion ?? 0) + 1,
             createdAt: existing?.createdAt ?? now,
             updatedAt: now
         )
-        return try encodePretty(try router.logDietaryEntry(entry))
+        if let existing {
+            if existing.withStatus(.pending, updatedAt: now) == entry { return try itemReceipt(entryID) }
+            guard grant.allows(.nutritionRead), existing.status != .ingested else { throw Self.unavailableItem }
+        }
+        _ = try router.logDietaryEntry(entry, replacing: existing)
+        return try itemReceipt(entryID)
     }
 
-    private func toolListDietaryMacros(args: [String: JSONValue]) throws -> String {
-        let statusFilter: PlannedDietaryEntryStatus?
-        if let raw = args["status"]?.stringValue, !raw.isEmpty {
-            guard let parsed = PlannedDietaryEntryStatus(rawValue: raw) else {
-                throw TelegraphError.invalidArguments("Invalid status '\(raw)' (expected pending, ingested, cancelled)")
-            }
-            statusFilter = parsed
-        } else {
-            statusFilter = nil
-        }
-        return try encodePretty(try router.listDietaryEntries(status: statusFilter, date: args["date"]?.stringValue))
+    private static let unavailableItem = ToolIssue("id", "Item unavailable for this action.", code: "unavailable")
+
+    private func itemReceipt(_ id: UUID) throws -> String {
+        try encodePretty(["id": id.uuidString, "status": "submitted"])
     }
 
-    private func toolCancelDietaryMacros(args: [String: JSONValue]) throws -> String {
-        guard let rawID = args["id"]?.stringValue, let id = UUID(uuidString: rawID) else {
-            throw TelegraphError.invalidArguments("Missing or invalid UUID 'id'")
+    private func itemID(_ args: ToolFields) throws -> UUID {
+        guard let raw = args["id"]?.stringValue, let id = UUID(uuidString: raw) else {
+            throw ToolIssue("id", "Supply a stable UUID")
         }
-        let hardDelete = args["hard_delete"]?.boolValue ?? false
-        return try encodePretty(try router.cancelDietaryEntry(id: id, hardDelete: hardDelete))
-    }
-
-    // MARK: - Parsing Helpers
-
-    private func parseOptionalUUID(_ raw: String?) throws -> UUID {
-        guard let raw, !raw.isEmpty else { return UUID() }
-        guard let parsed = UUID(uuidString: raw) else {
-            throw TelegraphError.invalidArguments("Invalid UUID 'id': \(raw)")
-        }
-        return parsed
+        return id
     }
 
     private func optionalDouble(_ args: [String: JSONValue], key: String) throws -> Double? {
@@ -473,228 +460,15 @@ public actor TelegraphMCPServer {
 
     // MARK: - MCP Tool Schema Registry
 
+    private static let inputs = Dictionary(uniqueKeysWithValues: toolDefinitions().compactMap {
+        definition -> (String, JSONValue)? in
+        guard let fields = definition.objectValue, let name = fields["name"]?.stringValue,
+              let input = fields["inputSchema"] else { return nil }
+        return (name, input)
+    })
+
     public static func toolDefinitions() -> [JSONValue] {
-        let health: [JSONValue] = [
-            .object([
-                "name": .string("get_cockpit_snapshot"),
-                "description": .string("Return scores, Health Monitor, latest measured body values and trend estimates, daily timeline, and permitted Healthspan and Journal details."),
-                "inputSchema": .object([
-                    "type": .string("object"),
-                    "properties": .object([
-                        "date": .object(["type": .string("string"), "description": .string("Optional YYYY-MM-DD target day (defaults to latest synced day)")])
-                    ])
-                ])
-            ]),
-            .object([
-                "name": .string("explain_recovery"),
-                "description": .string("Explain Recovery from the day's readings and preceding 60-day baselines, including samples withheld by vitals discovery."),
-                "inputSchema": .object([
-                    "type": .string("object"),
-                    "properties": .object([
-                        "date": .object(["type": .string("string"), "description": .string("Optional YYYY-MM-DD day")])
-                    ])
-                ])
-            ]),
-            .object([
-                "name": .string("get_trends"),
-                "description": .string("Return 1–365 days of scores, body trends, cardio records and permitted Healthspan data. Vitals discovery adds markers, raw and typical means and weekly rhythms."),
-                "inputSchema": .object([
-                    "type": .string("object"),
-                    "properties": .object([
-                        "days": .object(["type": .string("integer"), "minimum": .int(1), "maximum": .int(365), "default": .int(30)])
-                    ])
-                ])
-            ]),
-            .object([
-                "name": .string("get_workouts"),
-                "description": .string("Read synced Apple Health workouts with per-lap workoutActivities segments, HR, running dynamics, and effort score."),
-                "inputSchema": .object([
-                    "type": .string("object"),
-                    "properties": .object([
-                        "days": .object(["type": .string("integer"), "description": .string("Lookback window in days (optional)")]),
-                        "activity_type": .object(["type": .string("string"), "description": .string("Filter by canonical activity type, e.g. running, cycling, strength_training")]),
-                        "limit": .object(["type": .string("integer"), "default": .int(25)]),
-                        "include_segments": .object(["type": .string("boolean"), "default": .bool(true)])
-                    ])
-                ])
-            ]),
-            .object([
-                "name": .string("get_daily_summary"),
-                "description": .string("Read daily Apple Health rollups: deduped sleep stages, nocturnal HRV, RHR, VO2max, breathing disturbances, hypertension events, activity, Tare body composition, and dietary nutrition."),
-                "inputSchema": .object([
-                    "type": .string("object"),
-                    "properties": .object([
-                        "days": .object(["type": .string("integer"), "default": .int(7)]),
-                        "date": .object(["type": .string("string"), "description": .string("Exact YYYY-MM-DD day to fetch")])
-                    ])
-                ])
-            ]),
-            .object([
-                "name": .string("get_medications"),
-                "description": .string("Read synced Apple Health medications (iOS 26 HKUserAnnotatedMedication) and recent dose adherence logs (HKMedicationDoseEvent) for clinical confounder context."),
-                "inputSchema": .object([
-                    "type": .string("object"),
-                    "properties": .object([
-                        "include_archived": .object(["type": .string("boolean"), "default": .bool(false)]),
-                        "dose_days": .object(["type": .string("integer"), "default": .int(30)])
-                    ])
-                ])
-            ]),
-            .object([
-                "name": .string("get_sync_status"),
-                "description": .string("Read Ballast iPhone sync health, last sync timestamps, locked-phone deferral flag, active config, and local iCloud container counts."),
-                "inputSchema": .object(["type": .string("object"), "properties": .object([:])])
-            ]),
-            .object([
-                "name": .string("get_ballast_config"),
-                "description": .string("Read Ballast scopes, independent body and vitals discovery modes, calibration, AI mode and nutrition safeguards."),
-                "inputSchema": .object(["type": .string("object"), "properties": .object([:])])
-            ]),
-            .object([
-                "name": .string("set_ballast_config"),
-                "description": .string("Patch discovery modes, AI mode, calibration and sharing preferences. Restore disabled Journal or Healthspan access on iPhone."),
-                "inputSchema": .object([
-                    "type": .string("object"),
-                    "properties": .object([
-                        "body_outlier_discovery": .object(["type": .string("boolean"), "description": .string("Use Tare’s robust trend and flag unusual measurements. Off by default.")]),
-                        "vitals_outlier_discovery": .object(["type": .string("boolean"), "description": .string("Protect Recovery baselines and report weekly patterns. Off by default.")]),
-                        "journal_scope": .object(["type": .string("boolean")]),
-                        "private_webhooks_scope": .object(["type": .string("boolean")]),
-                        "raw_macro_mcp_write_scope": .object(["type": .string("boolean")]),
-                        "healthspan_scope": .object(["type": .string("boolean")]),
-                        "ai_mode": .object([
-                            "type": .string("string"),
-                            "enum": .array([.string("off"), .string("onDeviceOnly"), .string("applePrivateCloudCompute")])
-                        ]),
-                        "sleep_goal_hours": .object(["type": .string("number")]),
-                        "max_heart_rate_bpm": .object(["type": .string("number")]),
-                        "preferred_sleep_source": .object(["type": .string("string")]),
-                        "allow_raw_macro_write_alongside_gram": .object(["type": .string("boolean")])
-                    ])
-                ])
-            ]),
-            .object([
-                "name": .string("log_journal_entry"),
-                "description": .string("Log daily lifestyle Journal tags (e.g. caffeine, alcohol, sauna, magnesium, late_meal) for paired Recovery/Sleep/HRV impact tracking."),
-                "inputSchema": .object([
-                    "type": .string("object"),
-                    "required": .array([.string("tags")]),
-                    "properties": .object([
-                        "date": .object(["type": .string("string"), "description": .string("Optional YYYY-MM-DD day (defaults to today)")]),
-                        "tags": .object(["type": .string("array"), "description": .string("Array of tag strings or {tag, value?, unit?} objects")]),
-                        "note": .object(["type": .string("string")]),
-                        "merge_existing": .object(["type": .string("boolean"), "default": .bool(true)])
-                    ])
-                ])
-            ]),
-            .object([
-                "name": .string("get_journal_impacts"),
-                "description": .string("Compare next-day readings by Journal and Gram tags. Weight requires body discovery and compares logged days by mean residual (kg) and confirmed spike rates (0–1). Associations do not establish cause."),
-                "inputSchema": .object([
-                    "type": .string("object"),
-                    "properties": .object([
-                        "days": .object(["type": .string("integer"), "default": .int(90)]),
-                        "outcome": .object(["type": .string("string"), "enum": .array([.string("recovery"), .string("weight")]), "default": .string("recovery")]),
-                        "min_samples": .object(["type": .string("integer"), "minimum": .int(3), "default": .int(3)])
-                    ])
-                ])
-            ]),
-            .object([
-                "name": .string("log_gram_meal"),
-                "description": .string("Validate macro points (P=200kcal/22.5g, C=200kcal/50g, F=120kcal/13g, A=200kcal, X=200kcal) and enqueue a PlannedGramMeal into iCloud inbox/gram-meals/ for idempotent Gram ingest."),
-                "inputSchema": .object([
-                    "type": .string("object"),
-                    "required": .array([.string("label")]),
-                    "properties": .object([
-                        "id": .object(["type": .string("string"), "description": .string("Optional UUID for idempotent upsert/updates")]),
-                        "date": .object(["type": .string("string"), "description": .string("Local YYYY-MM-DD day string (defaults to today)")]),
-                        "label": .object(["type": .string("string"), "description": .string("Concise meal title")]),
-                        "protein_points": .object(["type": .string("number"), "default": .int(0)]),
-                        "carb_points": .object(["type": .string("number"), "default": .int(0)]),
-                        "fat_points": .object(["type": .string("number"), "default": .int(0)]),
-                        "alcohol_points": .object(["type": .string("number"), "default": .int(0)]),
-                        "cheat_points": .object(["type": .string("number"), "default": .int(0)]),
-                        "fiber_grams": .object(["type": .string("number")]),
-                        "water_milliliters": .object(["type": .string("number")]),
-                        "emoji": .object(["type": .string("string")]),
-                        "note": .object(["type": .string("string")])
-                    ])
-                ])
-            ]),
-            .object([
-                "name": .string("list_gram_meals"),
-                "description": .string("List planned Gram meals in iCloud inbox/gram-meals/ with optional status and date filters."),
-                "inputSchema": .object([
-                    "type": .string("object"),
-                    "properties": .object([
-                        "status": .object([
-                            "type": .string("string"),
-                            "enum": .array([.string("pending"), .string("ingested"), .string("cancelled")])
-                        ]),
-                        "date": .object(["type": .string("string")])
-                    ])
-                ])
-            ]),
-            .object([
-                "name": .string("cancel_gram_meal"),
-                "description": .string("Mark a planned Gram meal cancelled so Gram removes its ingested entries and resyncs Apple Health (or hard-delete immediately)."),
-                "inputSchema": .object([
-                    "type": .string("object"),
-                    "required": .array([.string("id")]),
-                    "properties": .object([
-                        "id": .object(["type": .string("string")]),
-                        "hard_delete": .object(["type": .string("boolean"), "default": .bool(false)])
-                    ])
-                ])
-            ]),
-            .object([
-                "name": .string("log_dietary_macros"),
-                "description": .string("Option B raw-macro fallback: enqueue kcal/grams into Ballast-owned inbox/dietary-entries/ for non-Gram Apple Health Dietary* sync (guarded against double-write if Gram is installed)."),
-                "inputSchema": .object([
-                    "type": .string("object"),
-                    "required": .array([.string("label")]),
-                    "properties": .object([
-                        "id": .object(["type": .string("string")]),
-                        "date": .object(["type": .string("string"), "description": .string("Local YYYY-MM-DD day string (defaults to today)")]),
-                        "label": .object(["type": .string("string")]),
-                        "energy_kcal": .object(["type": .string("number")]),
-                        "protein_grams": .object(["type": .string("number")]),
-                        "carbohydrates_grams": .object(["type": .string("number")]),
-                        "fat_grams": .object(["type": .string("number")]),
-                        "fiber_grams": .object(["type": .string("number")]),
-                        "water_milliliters": .object(["type": .string("number")]),
-                        "note": .object(["type": .string("string")])
-                    ])
-                ])
-            ]),
-            .object([
-                "name": .string("list_dietary_macros"),
-                "description": .string("List Option B raw-macro dietary entries in inbox/dietary-entries/ with optional status and date filters."),
-                "inputSchema": .object([
-                    "type": .string("object"),
-                    "properties": .object([
-                        "status": .object([
-                            "type": .string("string"),
-                            "enum": .array([.string("pending"), .string("ingested"), .string("cancelled")])
-                        ]),
-                        "date": .object(["type": .string("string")])
-                    ])
-                ])
-            ]),
-            .object([
-                "name": .string("cancel_dietary_macros"),
-                "description": .string("Mark an Option B raw-macro dietary entry cancelled (or hard-delete immediately)."),
-                "inputSchema": .object([
-                    "type": .string("object"),
-                    "required": .array([.string("id")]),
-                    "properties": .object([
-                        "id": .object(["type": .string("string")]),
-                        "hard_delete": .object(["type": .string("boolean"), "default": .bool(false)])
-                    ])
-                ])
-            ])
-        ]
-        return health + TrainingSchemas.definitions
+        ToolSchemas.healthDefinitions + ToolSchemas.training + [statusTool] + gramTargetsDefinitions
     }
 }
 

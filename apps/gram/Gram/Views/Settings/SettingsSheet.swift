@@ -35,6 +35,10 @@ struct SettingsSheet: View {
             List {
                 if let goals {
                     QuickGoalsSection(goals: goals, onOpenWizard: { showGoalWizard = true })
+                        .onChange(of: goals.baseTargets) {
+                            goals.targetsRevision = UUID()
+                            goals.updatedAt = .now
+                        }
 
                     Section("Cheat Meal") {
                         NavigationLink {

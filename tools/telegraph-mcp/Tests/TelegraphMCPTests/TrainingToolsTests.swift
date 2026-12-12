@@ -17,6 +17,7 @@ private func invoke(
     let request = #"{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"\#(tool)","arguments":\#(arguments)}}"#
     let data = try #require(await server.handleJSONData(Data(request.utf8)))
     let response = try JSONDecoder().decode(MCPResponse.self, from: data)
+    if fails, response.error == MCPErrorObject(code: -32602, message: "Tool unavailable") { return [:] }
     let result = try #require(response.result?.objectValue, "\(String(describing: response.error))")
     let output = try #require(result["structuredContent"]?.objectValue)
     #expect(result["isError"] == .bool(fails), "\(output)")
@@ -48,6 +49,7 @@ private func invoke(
     let dir = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
     defer { try? FileManager.default.removeItem(at: dir) }
     let store = CoordinatedContainerFileStore(rootURL: dir)
+    let phone = try await grantAccess(store)
     let server = TelegraphMCPServer(store: store)
     let changeID = UUID().uuidString
     let programID = UUID().uuidString
@@ -65,7 +67,7 @@ private func invoke(
     let digest = try #require(preview["digest"]?.stringValue)
     #expect(preview["created"] == .int(16))
     #expect(preview["affected_ids"]?.arrayValue?.count == 16)
-    #expect(preview["requires_approval"] == .bool(true))
+    #expect(preview["requires_approval"] == .bool(false))
     let before = try await invoke(server, "get_training_program")
     #expect(before["sessions"] == .array([]))
     let wrong = "{\(body),\"digest\":\"\(String(repeating: "0", count: 64))\"}"
@@ -80,9 +82,7 @@ private func invoke(
     #expect(lookup["receipt"] == .object(receipt))
     #expect(lookup["sessions"] == .array([]))
     #expect(try store.loadPlannedWorkouts().isEmpty)
-    let phone = WorkoutInboxProcessor(store: store, scheduler: OfflineWatch())
-    let id = try #require(UUID(uuidString: changeID))
-    try await phone.review(id, digest: digest, approve: true, now: Date())
+    _ = try await phone.processInbox()
     let query = #"{"program_id":"\#(programID)","from_day":"\#(start)","through_day":"\#(start)","detail":true,"limit":1}"#
     let page = try await invoke(server, "get_training_program", query)
     #expect(page["total"] == .int(2))
@@ -112,6 +112,7 @@ private func invoke(
     let interval = try #require(first["slot"]?.objectValue?["blocks"]?.arrayValue?.first?.objectValue)
     #expect(interval["work"]?.objectValue?["goal_kind"] == .string("distanceMeters"))
     #expect(interval["recovery"]?.objectValue?["goal_value"] == .int(90))
+    try await grantAccess(store, agentID: "other")
     let other = TelegraphMCPServer(store: store, agentID: "other")
     _ = try await invoke(other, "get_training_program", #"{"change_id":"\#(changeID)"}"#, fails: true)
 }
@@ -119,7 +120,9 @@ private func invoke(
 @Test func unsupportedOrAmbiguousRequestsFailBeforeQueueing() async throws {
     let dir = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
     defer { try? FileManager.default.removeItem(at: dir) }
-    let server = TelegraphMCPServer(store: CoordinatedContainerFileStore(rootURL: dir))
+    let store = CoordinatedContainerFileStore(rootURL: dir)
+    try await grantAccess(store)
+    let server = TelegraphMCPServer(store: store)
     let prefix = #""change_id":"\#(UUID().uuidString)","base_revision":0"#
     for action in [
         #"{"kind":"unlock","id":"\#(UUID().uuidString)"}"#,
@@ -139,6 +142,7 @@ private func invoke(
     defer { try? FileManager.default.removeItem(at: dir) }
     let store = CoordinatedContainerFileStore(rootURL: dir)
     let args = #"{"kind":"singleGoal","display_name":"Easy","activity_type":"running","single_goal":{"goal_kind":"timeSeconds","goal_value":1200}}"#
+    try await grantAccess(store)
     let first = try await invoke(TelegraphMCPServer(store: store), "schedule_watch_workout", args)
     let replay = try await invoke(TelegraphMCPServer(store: store), "schedule_watch_workout", args)
     #expect(first == replay)
@@ -150,8 +154,8 @@ private func invoke(
     let dir = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
     defer { try? FileManager.default.removeItem(at: dir) }
     let store = CoordinatedContainerFileStore(rootURL: dir)
+    let phone = try await grantAccess(store)
     let server = TelegraphMCPServer(store: store)
-    let phone = WorkoutInboxProcessor(store: store, scheduler: OfflineWatch())
     let id = UUID().uuidString
     let original = #"{"id":"\#(id)","kind":"singleGoal","activity_type":"running","display_name":"Steady"}"#
     let proposed = try await invoke(server, "schedule_watch_workout", original)
@@ -179,6 +183,7 @@ private func invoke(
     let dir = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
     defer { try? FileManager.default.removeItem(at: dir) }
     let store = CoordinatedContainerFileStore(rootURL: dir)
+    try await grantAccess(store, agentID: "planner")
     let server = TelegraphMCPServer(store: store, agentID: "planner")
     let context = try await invoke(server, "get_training_context")
     #expect(context["agent_id"] == .string("planner"))
@@ -193,7 +198,9 @@ private func invoke(
 @Test func programMetadataCanBePreviewedWithoutCreatingSessions() async throws {
     let dir = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
     defer { try? FileManager.default.removeItem(at: dir) }
-    let server = TelegraphMCPServer(store: CoordinatedContainerFileStore(rootURL: dir))
+    let store = CoordinatedContainerFileStore(rootURL: dir)
+    try await grantAccess(store)
+    let server = TelegraphMCPServer(store: store)
     let body = """
     {"change_id":"\(UUID().uuidString)","base_revision":0,"actions":[
         {"kind":"program","program":{"id":"\(UUID().uuidString)","name":"Base","start_day":"\(BulkheadHealthCodec.dayString(from: Date()))","time_zone":"UTC","weeks":4}}
@@ -204,6 +211,15 @@ private func invoke(
     #expect(preview["digest"]?.stringValue?.isEmpty == false)
     let calendar = try await invoke(server, "get_training_program")
     #expect(calendar["programs"] == .array([]))
+}
+
+@discardableResult
+func grantAccess(_ store: any HealthContainerStore, agentID: String = "local",
+                 capabilities: Set<TelegraphCapability> = Set(TelegraphCapability.allCases)) async throws -> WorkoutInboxProcessor {
+    let device = try BallastCommandRouter(store: store).trainingCalendar().ownerID ?? UUID()
+    let phone = WorkoutInboxProcessor(store: store, scheduler: OfflineWatch(), deviceID: device)
+    try await phone.setAgentGrant(agentID: agentID, grant: TelegraphGrant(agentID: agentID, capabilities: capabilities))
+    return phone
 }
 
 private struct OfflineWatch: WatchWorkoutScheduling {

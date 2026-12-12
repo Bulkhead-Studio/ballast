@@ -18,6 +18,7 @@ private func query(
     let sent = try JSONEncoder().encode(request)
     let reply = await server.handleJSONData(sent)
     let decoded = try JSONDecoder().decode(MCPResponse.self, from: #require(reply))
+    if fails, decoded.error == MCPErrorObject(code: -32602, message: "Tool unavailable") { return Data() }
     let result = try #require(decoded.result?.objectValue)
     #expect(result["isError"] == .bool(fails))
     let text = try #require(result["content"]?.arrayValue?.first?.objectValue?["text"]?.stringValue)
@@ -29,6 +30,7 @@ private func query(
     defer { try? FileManager.default.removeItem(at: dir) }
     let store = CoordinatedContainerFileStore(rootURL: dir)
     let router = BallastCommandRouter(store: store, timeZone: .gmt)
+    try await grantAccess(store)
     let server = TelegraphMCPServer(router: router)
     var calendar = Calendar(identifier: .gregorian)
     calendar.timeZone = .gmt
@@ -119,8 +121,7 @@ private func query(
     let scopedTrends = try await query(server, "get_trends")
     #expect(try decoder.decode(BallastTrendsReport.self, from: scopedTrends).healthspan == nil)
     for arguments in [[:], weightQuery] {
-        let disabled = try await query(server, "get_journal_impacts", arguments)
-        #expect(try decoder.decode(JSONValue.self, from: disabled) == .array([]))
+        _ = try await query(server, "get_journal_impacts", arguments, fails: true)
     }
     _ = try await query(server, "log_journal_entry", ["tags": .array([.string("sauna")])], fails: true)
     _ = try await query(server, "set_ballast_config", ["journal_scope": .bool(true)], fails: true)

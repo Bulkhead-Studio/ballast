@@ -2,7 +2,18 @@ import BulkheadHealth
 import Foundation
 import SwiftData
 import Testing
+import WorkoutKit
 @testable import Gram
+
+private struct NoWatch: WatchWorkoutScheduling {
+    let capacity = 0
+    func isSupported() -> Bool { false }
+    func authorizationState() async -> WatchSchedulerAuthState { .unsupported }
+    func requestAuthorization() async -> WatchSchedulerAuthState { .unsupported }
+    func scheduledPlans() async -> [ScheduledWatchPlanSummary] { [] }
+    func remove(_ planned: PlannedWatchWorkout) async throws { Issue.record("Unexpected Watch removal") }
+    func schedule(_ planned: PlannedWatchWorkout) async throws -> WorkoutPlan { throw GramTargetError.disabled }
+}
 
 @Suite("GramInboxIngestor")
 @MainActor
@@ -28,6 +39,55 @@ struct GramInboxIngestorTests {
         let defaults = UserDefaults(suiteName: suiteName)!
         defaults.removePersistentDomain(forName: suiteName)
         return (defaults, suiteName)
+    }
+
+    @Test("Gram saves only delegated targets and drops stale meal authority")
+    func delegatedTargetsAndMeals() async throws {
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let (defaults, suite) = makeIsolatedDefaults()
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let container = try makeTestContainer()
+        let context = container.mainContext
+        let goals = UserGoals()
+        goals.heightCm = 180
+        goals.age = 37
+        goals.useWeeklyDistribution = true
+        goals.dayTypeAssignments = [1: .training, 2: .rest]
+        goals.dayTypeTargets = [.rest: DayTargets(protein: 5, carb: 3.5, fat: 4)]
+        context.insert(goals)
+        try context.save()
+
+        let store = CoordinatedContainerFileStore(rootURL: directory)
+        let ingest = GramInboxIngestor(store: store, defaults: defaults)
+        let processor = WorkoutInboxProcessor(store: store, scheduler: NoWatch(), deviceID: UUID())
+        let draft = TelegraphGrant(agentID: "food", capabilities: [.nutritionRead, .nutritionWrite])
+        let issued = try await processor.setAgentGrant(agentID: draft.agentID, grant: draft)
+        let caller = TelegraphDelegation(try #require(issued))
+        try ingest.reconcileTargets(in: context)
+        let inbox = GramTargetsInbox(store: store)
+        let targets = try inbox.targets(for: caller).0
+        let json = #"{"base":{"carb":5.5},"profiles":{"rest":{"protein":6}},"assignments":{"7":"rest"}}"#
+        let patch = try JSONDecoder().decode(GramTargetPatch.self, from: Data(json.utf8))
+        let id = UUID()
+        _ = try inbox.submit(patch, id: id, baseRevision: targets.revision, caller: caller)
+        try ingest.reconcileTargets(in: context)
+
+        let fresh = ModelContext(container)
+        let saved = try #require(try fresh.fetch(FetchDescriptor<UserGoals>()).first)
+        #expect(saved.carbTarget == 5.5 && saved.proteinTarget == 7)
+        #expect(saved.heightCm == 180 && saved.age == 37)
+        #expect(saved.dayTypeAssignments == [1: .training, 2: .rest, 7: .rest])
+        #expect(saved.dayTypeTargets[.rest] == .init(protein: 6, carb: 3.5, fat: 4))
+        #expect(try inbox.targets(for: caller, changeID: id).1 == .applied)
+
+        let meal = PlannedGramMeal(id: UUID(), delegation: caller, dateString: "2027-02-01",
+                                   proteinPoints: 2, carbPoints: 1, fatPoints: 2, label: "Meal")
+        try store.saveGramMeal(meal)
+        try await processor.setAgentGrant(agentID: draft.agentID, grant: draft)
+        let ignored = try ingest.reconcile(in: context)
+        #expect(ignored.ingestedIDs.isEmpty)
+        #expect(try context.fetch(FetchDescriptor<DailyLog>()).isEmpty)
     }
 
     @Test("Ingests pending meal, idempotently replaces on upsert, and removes on cancel")

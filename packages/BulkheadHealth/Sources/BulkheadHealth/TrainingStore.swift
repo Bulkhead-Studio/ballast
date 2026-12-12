@@ -12,10 +12,11 @@ extension BallastCommandRouter {
         requestsURL.appendingPathComponent(id.uuidString.lowercased() + ".json")
     }
 
-    private func checkAccess(_ agentID: String) throws {
+    private func checkAccess(_ agentID: String, grantID: UUID? = nil) throws {
+        let enabled = try store.loadConfig()?.scopes.telegraphMCP
         guard !agentID.isEmpty, agentID.count <= 80, agentID == agentID.trimmingCharacters(in: .whitespacesAndNewlines),
               !agentID.unicodeScalars.contains(where: { CharacterSet.controlCharacters.contains($0) }),
-              try getConfig().scopes.telegraphMCP else {
+              enabled ?? (grantID == nil) else {
             throw TrainingError(code: "disabled", field: "agentID", message: "Check the agent identity and Telegraph permission.")
         }
     }
@@ -47,7 +48,8 @@ extension BallastCommandRouter {
     private func request(_ id: UUID) throws -> TrainingRequest? {
         guard let data = try trainingFiles.readData(from: requestURL(id)) else { return nil }
         let request = try BulkheadHealthCodec.makeDecoder().decode(TrainingRequest.self, from: data)
-        guard request.id == id, try request.batch.digest(agentID: request.agentID) == request.digest else {
+        guard request.id == id,
+              try request.batch.digest(agentID: request.agentID, grantID: request.grantID) == request.digest else {
             throw TrainingError.conflict("digest", "Change content does not match its preview.")
         }
         return request
@@ -93,6 +95,13 @@ extension BallastCommandRouter {
         return calendar.statusExpirations(now: now)[agentID] != nil
     }
 
+    /// Only explicit, readable, phone-owned grants can authorize a delegated client.
+    public func telegraphGrant(agentID: String, now: Date = Date()) -> TelegraphGrant? {
+        guard (try? store.loadConfig()?.scopes.telegraphMCP) == true,
+              let calendar = try? trainingCalendar() else { return nil }
+        return calendar.activeAgentGrant(agentID, now: now)
+    }
+
     public func trainingReceipt(id: UUID, agentID: String) throws -> TrainingReceipt? {
         try checkAccess(agentID)
         if let receipt = try trainingCalendar().receipts.first(where: { $0.id == id }) {
@@ -102,16 +111,19 @@ extension BallastCommandRouter {
         return request.queued
     }
 
-    public func trainingPreview(_ batch: TrainingBatch, agentID: String) throws -> TrainingPreview {
-        try checkAccess(agentID)
-        return try trainingCalendar().applying(batch, agentID: agentID, now: Date()).preview
+    public func trainingPreview(_ batch: TrainingBatch, agentID: String, grantID: UUID? = nil) throws -> TrainingPreview {
+        try checkAccess(agentID, grantID: grantID)
+        return try trainingCalendar().applying(batch, agentID: agentID, now: Date(), grantID: grantID).preview
     }
 
-    public func submitTraining(_ batch: TrainingBatch, digest: String, agentID: String) async throws -> TrainingReceipt {
-        try checkAccess(agentID)
+    public func submitTraining(_ batch: TrainingBatch, digest: String, agentID: String,
+                               grantID: UUID? = nil) async throws -> TrainingReceipt {
+        try checkAccess(agentID, grantID: grantID)
         let mismatch = TrainingError.conflict("digest", "Preview this exact change before submitting it.")
-        guard try batch.digest(agentID: agentID) == digest else { throw mismatch }
+        guard try batch.digest(agentID: agentID, grantID: grantID) == digest else { throw mismatch }
         let calendar = try trainingCalendar()
+        // A replay may return an existing receipt without passing through applying(_:…).
+        try calendar.validateTrainingGrant(grantID, agentID: agentID, now: Date())
         if let previous = calendar.receipts.first(where: { $0.id == batch.id }) {
             guard previous.agentID == agentID, previous.digest == digest else { throw mismatch }
             return previous
@@ -120,8 +132,8 @@ extension BallastCommandRouter {
             guard prior.digest == digest, prior.agentID == agentID else { throw mismatch }
             return prior.queued
         }
-        _ = try calendar.applying(batch, agentID: agentID, now: Date())
-        let change = TrainingRequest(batch: batch, agentID: agentID, digest: digest, submittedAt: Date())
+        _ = try calendar.applying(batch, agentID: agentID, now: Date(), grantID: grantID)
+        let change = TrainingRequest(batch: batch, agentID: agentID, digest: digest, submittedAt: Date(), grantID: grantID)
         do {
             try trainingFiles.writeJSON(change, to: requestURL(batch.id), immutable: true)
         } catch {

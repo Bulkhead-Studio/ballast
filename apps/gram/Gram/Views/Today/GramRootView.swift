@@ -226,7 +226,11 @@ struct GramRootView: View {
             }
             .presentationDragIndicator(.visible)
         }
-        .sheet(isPresented: $showSettings) {
+        .sheet(isPresented: $showSettings, onDismiss: {
+            _ = try? GramInboxIngestor.makeDefault().reconcileTargets(in: context)
+            syncSharedSnapshot(for: currentLog)
+            Task { await refreshScheduledReminders() }
+        }) {
             SettingsSheet()
                 .presentationDragIndicator(.visible)
         }
@@ -825,6 +829,8 @@ struct GramRootView: View {
 
     private func reconcileExternalMealsAndInbox() {
         var touchedByDate: [String: DailyLog] = [:]
+        let inbox = GramInboxIngestor.makeDefault()
+        let editedTargets = !showSettings && (try? inbox.reconcileTargets(in: context)) == true
 
         if let externalLogs = try? GramInboxIngestor.reconcilePendingExternalMeals(in: context) {
             for log in externalLogs {
@@ -832,14 +838,15 @@ struct GramRootView: View {
             }
         }
 
-        if let inboxResult = try? GramInboxIngestor.makeDefault().reconcile(in: context) {
+        if let inboxResult = try? inbox.reconcile(in: context) {
             for log in inboxResult.touchedLogs {
                 touchedByDate[log.dateString] = log
             }
         }
 
-        guard !touchedByDate.isEmpty else { return }
+        guard editedTargets || !touchedByDate.isEmpty else { return }
         syncSharedSnapshot(for: touchedByDate[Date().isoDateString] ?? currentLog)
+        if editedTargets { Task { await refreshScheduledReminders() } }
         for log in touchedByDate.values {
             healthKit.scheduleNutritionWrite(log: log)
         }

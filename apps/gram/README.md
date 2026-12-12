@@ -10,6 +10,10 @@ Frictionless native iOS 26/27 macro-point nutrition tracker (`(P × 200) + (C ×
 - **Zero duplicate weight DB:** Reads `bodyMass` live from Apple Health (written by `Tare` or scales) for 10-day EMA trend charts ([`HealthKitService.swift`](Gram/Services/HealthKitService.swift)).
 - **Privacy:** Zero network calls, zero network entitlements, zero telemetry ("Data Not Collected").
 
+## Telegraph
+
+Enable nutrition access for an agent in Ballast and open Gram. The [inbox](Gram/Services/GramInboxIngestor.swift) handles that agent’s meals and publishes point targets. Agents with nutrition read and write access can update targets by revision, including weekday assignments and training, rest and social profiles. Manual changes take precedence over an older request. Body profile fields stay local.
+
 ## Build & Test
 
 ```sh

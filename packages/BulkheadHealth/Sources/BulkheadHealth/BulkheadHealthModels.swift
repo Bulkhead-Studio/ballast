@@ -896,10 +896,12 @@ public enum PlannedGramMealStatus: String, Codable, Equatable, Sendable {
     case pending
     case ingested
     case cancelled
+    case removed
 }
 
 public struct PlannedGramMeal: Codable, Equatable, Identifiable, Sendable {
     public let id: UUID
+    public let delegation: TelegraphDelegation?
     public let dateString: String
     public let proteinPoints: Double
     public let carbPoints: Double
@@ -917,6 +919,7 @@ public struct PlannedGramMeal: Codable, Equatable, Identifiable, Sendable {
 
     public init(
         id: UUID = UUID(),
+        delegation: TelegraphDelegation? = nil,
         dateString: String,
         proteinPoints: Double = 0,
         carbPoints: Double = 0,
@@ -933,6 +936,7 @@ public struct PlannedGramMeal: Codable, Equatable, Identifiable, Sendable {
         updatedAt: Date? = nil
     ) {
         self.id = id
+        self.delegation = delegation
         self.dateString = dateString
         self.proteinPoints = proteinPoints
         self.carbPoints = carbPoints
@@ -952,6 +956,7 @@ public struct PlannedGramMeal: Codable, Equatable, Identifiable, Sendable {
     public init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
         id = try c.decode(UUID.self, forKey: .id)
+        delegation = try c.decodeIfPresent(TelegraphDelegation.self, forKey: .delegation)
         dateString = try c.decode(String.self, forKey: .dateString)
         proteinPoints = try c.decodeIfPresent(Double.self, forKey: .proteinPoints) ?? 0
         carbPoints = try c.decodeIfPresent(Double.self, forKey: .carbPoints) ?? 0
@@ -977,9 +982,15 @@ public struct PlannedGramMeal: Codable, Equatable, Identifiable, Sendable {
         (cheatPoints * 200)
     }
 
+    /// Keep only identity and terminal state so a delayed retry cannot restore a cancelled item.
+    public var removalReceipt: Self {
+        Self(id: id, delegation: delegation, dateString: "", label: "", status: .removed)
+    }
+
     public func withStatus(_ newStatus: PlannedGramMealStatus, updatedAt: Date = Date()) -> PlannedGramMeal {
         PlannedGramMeal(
             id: id,
+            delegation: delegation,
             dateString: dateString,
             proteinPoints: proteinPoints,
             carbPoints: carbPoints,

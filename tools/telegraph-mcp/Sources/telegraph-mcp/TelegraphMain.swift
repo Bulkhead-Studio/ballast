@@ -17,6 +17,7 @@ struct TelegraphMain {
         var origin: String?
         var tokenFile: URL?
         var issueFile: URL?
+        var oauthFile: URL?
         var enableCloudKitNudge = false
 
         var idx = 0
@@ -43,7 +44,7 @@ struct TelegraphMain {
                     exit(2)
                 }
                 agentID = args[idx]
-            case "--origin", "--token-file", "--issue-token":
+            case "--origin", "--token-file", "--issue-token", "--oauth-file":
                 let option = args[idx]
                 idx += 1
                 guard idx < args.count, !args[idx].isEmpty else {
@@ -53,6 +54,7 @@ struct TelegraphMain {
                 switch option {
                 case "--origin": origin = args[idx]
                 case "--token-file": tokenFile = URL(fileURLWithPath: args[idx])
+                case "--oauth-file": oauthFile = URL(fileURLWithPath: args[idx])
                 default: issueFile = URL(fileURLWithPath: args[idx])
                 }
             case "--http":
@@ -72,32 +74,32 @@ struct TelegraphMain {
         }
 
         if let issueFile {
-            guard let agentID, httpBind == nil, tokenFile == nil, origin == nil,
+            guard let agentID, httpBind == nil, tokenFile == nil, oauthFile == nil, origin == nil,
                   containerOverride == nil, !enableCloudKitNudge else { usageError() }
             do { try AgentCredential.issue(to: issueFile, agentID: agentID) }
             catch { writeStderr("telegraph-mcp: could not create a new private token file\n"); exit(1) }
             return
         }
         let store = CoordinatedContainerFileStore(rootURL: resolveContainerURL(overridePath: containerOverride))
+        let nudge: (any CloudKitPushCoordinating)? = enableCloudKitNudge ? LiveCloudKitPushCoordinator() : nil
         if let httpBind {
             let parts = httpBind.split(separator: ":", omittingEmptySubsequences: false)
-            guard parts.count == 2, parts[0] == "127.0.0.1", let port = UInt16(parts[1]), port > 0,
-                  let agentID, let tokenFile, !enableCloudKitNudge else { usageError() }
+            guard parts.count == 2, parts[0] == "127.0.0.1", let port = UInt16(parts[1]),
+                  let agentID, (tokenFile == nil) != (oauthFile == nil), oauthFile == nil || origin != nil else { usageError() }
             do {
                 let transport = try StreamableHTTPTransport(store: store, agentID: agentID, port: port,
-                                                           tokenFile: tokenFile, origin: origin)
+                                                           tokenFile: tokenFile, origin: origin, oauthFile: oauthFile, nudge: nudge)
                 defer { transport.stop() }
                 for try await bound in transport.listen() {
-                    writeStderr("telegraph-mcp: private status endpoint ready on 127.0.0.1:\(bound)/mcp\n")
+                    writeStderr("telegraph-mcp: private endpoint ready on 127.0.0.1:\(bound)/mcp\n")
                 }
             } catch {
-                writeStderr("telegraph-mcp: check the listener port, private token file and HTTPS origin\n")
+                writeStderr("telegraph-mcp: check the listener port, credential and HTTPS origin\n")
                 exit(1)
             }
         } else {
-            guard origin == nil, tokenFile == nil else { usageError() }
-            let nudge: (any CloudKitPushCoordinating)? = enableCloudKitNudge ? LiveCloudKitPushCoordinator() : nil
-            let server = TelegraphMCPServer(store: store, cloudKitNudge: nudge, agentID: agentID ?? "local")
+            guard let agentID, origin == nil, tokenFile == nil, oauthFile == nil else { usageError() }
+            let server = TelegraphMCPServer(store: store, cloudKitNudge: nudge, agentID: agentID)
             writeStderr("telegraph-mcp: stdio ready\n")
             await runStdioLoop(server: server)
         }
@@ -138,16 +140,17 @@ struct TelegraphMain {
 
     private static func printUsage() {
         print("""
-        Usage: telegraph-mcp [options]
+        Usage: telegraph-mcp --agent-id <id> [options]
 
         Local Mac MCP server bridging Bulkhead Ballast's private iCloud container to AI agents.
 
         Options:
           --container <dir>   Override iCloud container Documents directory (or set TELEGRAPH_CONTAINER_DIR)
-          --agent-id <id>     Fixed planning identity for this server (default local)
+          --agent-id <id>     Required phone-authorized identity for this server
           --issue-token <file>  Create a private local credential for --agent-id and exit
-          --http 127.0.0.1:<port>  Status-only HTTP. Requires --agent-id and --token-file
+          --http 127.0.0.1:<port>  Phone-authorized HTTP. Requires a fixed agent ID and credential
           --token-file <file>  Current credential for this worker (mode 0600)
+          --oauth-file <file>  Private OAuth binding, instead of --token-file (requires --origin)
           --origin <origin>    Pin the Tailscale Serve HTTPS origin (default direct loopback)
           --cloudkit-nudge    Attempt Private CloudKit silent push record nudge after writing Watch plans
           --version           Print version and exit

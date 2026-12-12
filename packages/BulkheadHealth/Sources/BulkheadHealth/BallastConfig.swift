@@ -214,10 +214,12 @@ public enum PlannedDietaryEntryStatus: String, Codable, Equatable, Sendable {
     case pending
     case ingested
     case cancelled
+    case removed
 }
 
 public struct PlannedDietaryEntry: Codable, Equatable, Identifiable, Sendable {
     public let id: UUID
+    public let delegation: TelegraphDelegation?
     public let dateString: String
     public let label: String
     public let energyKcal: Double?
@@ -235,6 +237,7 @@ public struct PlannedDietaryEntry: Codable, Equatable, Identifiable, Sendable {
 
     public init(
         id: UUID = UUID(),
+        delegation: TelegraphDelegation? = nil,
         dateString: String,
         label: String,
         energyKcal: Double? = nil,
@@ -251,6 +254,7 @@ public struct PlannedDietaryEntry: Codable, Equatable, Identifiable, Sendable {
         updatedAt: Date? = nil
     ) {
         self.id = id
+        self.delegation = delegation
         self.dateString = dateString
         self.label = label
         self.energyKcal = energyKcal
@@ -270,6 +274,7 @@ public struct PlannedDietaryEntry: Codable, Equatable, Identifiable, Sendable {
     public init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
         id = try c.decode(UUID.self, forKey: .id)
+        delegation = try c.decodeIfPresent(TelegraphDelegation.self, forKey: .delegation)
         dateString = try c.decode(String.self, forKey: .dateString)
         label = try c.decode(String.self, forKey: .label)
         energyKcal = try c.decodeIfPresent(Double.self, forKey: .energyKcal)
@@ -286,9 +291,15 @@ public struct PlannedDietaryEntry: Codable, Equatable, Identifiable, Sendable {
         updatedAt = try c.decodeIfPresent(Date.self, forKey: .updatedAt)
     }
 
+    /// Keep only identity and terminal state so a delayed retry cannot restore a cancelled item.
+    public var removalReceipt: Self {
+        Self(id: id, delegation: delegation, dateString: "", label: "", status: .removed)
+    }
+
     public func withStatus(_ newStatus: PlannedDietaryEntryStatus, updatedAt: Date = Date()) -> PlannedDietaryEntry {
         PlannedDietaryEntry(
             id: id,
+            delegation: delegation,
             dateString: dateString,
             label: label,
             energyKcal: energyKcal,
@@ -470,10 +481,15 @@ public actor DietaryInboxProcessor {
         var failedIDs: [UUID: String] = [:]
 
         for entry in entries {
+            if let delegation = entry.delegation, !delegation.isCurrent(in: store, for: .nutritionWrite) { continue }
             switch entry.status {
             case .cancelled:
                 do {
-                    try store.deleteDietaryEntry(id: entry.id)
+                    if entry.delegation != nil {
+                        try store.saveDietaryEntry(entry.removalReceipt)
+                    } else {
+                        try store.deleteDietaryEntry(id: entry.id)
+                    }
                     cancelledIDs.append(entry.id)
                 } catch {
                     failedIDs[entry.id] = error.localizedDescription
@@ -494,7 +510,7 @@ public actor DietaryInboxProcessor {
                     failedIDs[entry.id] = error.localizedDescription
                 }
 
-            case .ingested:
+            case .ingested, .removed:
                 continue
             }
         }

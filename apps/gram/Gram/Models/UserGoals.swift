@@ -9,6 +9,8 @@ final class UserGoals {
     var proteinTarget: Double = 7.0
     var carbTarget: Double = 3.5
     var fatTarget: Double = 3.5
+    // Saved atomically with point changes so inbox retries can acknowledge a prior commit.
+    var targetsRevision: UUID?
 
     // MARK: - Body stats (used for goal wizard)
     var heightCm: Double?

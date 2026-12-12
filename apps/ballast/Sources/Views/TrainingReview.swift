@@ -161,22 +161,16 @@ struct TrainingReviewSheet: View {
 
     @ViewBuilder private var permissions: some View {
         Section {
+            NavigationLink("Agents") { AgentAccessView(state: state) }
             if let grant = state.training.grant {
                 let name = state.training.programs.first { $0.id == grant.programID }?.name ?? "this programme"
-                Text("\(grant.agentID) can edit and move sessions in \(name) through \(grant.throughDay).")
+                Text("\(grant.agentID) can apply existing queued edits in \(name) through \(grant.throughDay).")
                 Button("Revoke Access", role: .destructive) { perform { try await state.changeDelegation(nil) } }
-            } else if !state.training.programs.isEmpty && !state.training.receipts.isEmpty {
-                let agents = Set(state.training.receipts.filter { $0.status == "accepted" }.map(\.agentID))
-                ForEach(agents.sorted(), id: \.self) { agent in
-                    NavigationLink("Delegate to \(agent)") {
-                        TrainingGrantView(state: state, agent: agent)
-                    }
-                }
             }
         } header: {
-            Text("Agent Access")
+            Text("Programme Delegation")
         } footer: {
-            Text("By default, each batch needs approval here. Pinned workouts always stay protected.")
+            Text("Use Agents for automatic changes across programmes. Pinned workouts always stay protected.")
         }
     }
 
@@ -188,41 +182,5 @@ struct TrainingReviewSheet: View {
             do { try await operation() }
             catch { failure = error.localizedDescription }
         }
-    }
-}
-
-private struct TrainingGrantView: View {
-    let state: BallastAppState
-    let agent: String
-    @State private var programID: UUID?
-    @State private var end = Date()
-    @State private var error: String?
-    @Environment(\.dismiss) private var dismiss
-
-    var body: some View {
-        Form {
-            Picker("Programme", selection: $programID) {
-                Text("Choose").tag(UUID?.none)
-                ForEach(state.training.programs) { program in
-                    Text(program.name).tag(Optional(program.id))
-                }
-            }
-            DatePicker("Through", selection: $end, in: Calendar.current.startOfDay(for: .now)..., displayedComponents: .date)
-            Text("Allow \(agent) to add, edit and move future sessions in this programme. Skips and cancellations still need review.")
-            Button("Allow Programme Edits") {
-                guard let programID else { return }
-                let grant = TrainingGrant(agentID: agent, programID: programID,
-                    throughDay: BulkheadHealthCodec.dayString(from: end), actions: ["put", "move"])
-                Task {
-                    do {
-                        try await state.changeDelegation(grant)
-                        dismiss()
-                    } catch { self.error = error.localizedDescription }
-                }
-            }
-            .disabled(programID == nil)
-            if let error { Text(error).foregroundStyle(.red) }
-        }
-        .navigationTitle("Agent Access")
     }
 }

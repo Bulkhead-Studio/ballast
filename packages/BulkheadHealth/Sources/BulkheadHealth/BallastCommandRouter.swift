@@ -131,14 +131,31 @@ public struct BallastCommandRouter: Sendable {
         return updated
     }
 
+    /// An agent can only change calibration. Never recreate, enable or overwrite a missing or stale permission.
+    public func updatePreferences(_ patch: BallastConfigPatch, grant: TelegraphGrant) throws -> BallastConfig {
+        guard let previous = try store.loadConfig(), previous.scopes.telegraphMCP,
+              let current = telegraphGrant(agentID: grant.agentID), current.id == grant.id,
+              current.allows(.settingsRead), current.allows(.settingsWrite),
+              patch.journalScope == nil, patch.strengthScope == nil, patch.telegraphMCPScope == nil,
+              patch.privateWebhooksScope == nil, patch.rawMacroMCPWriteScope == nil,
+              patch.healthspanScope == nil, patch.aiMode == nil, patch.allowRawMacroWriteAlongsideGram == nil else {
+            throw TrainingError.invalid("preferences", "Only the managing phone can change permissions.")
+        }
+        let file = store.rootURL.appendingPathComponent(BulkheadContainerLayout.configDirectory)
+            .appendingPathComponent(BulkheadContainerLayout.configFilename)
+        let next = previous.applying(patch)
+        try trainingFiles.replaceJSON(next, at: file, replacing: previous)
+        return next
+    }
+
     // MARK: - Physiology Cockpit, Explanations & Trends
 
-    public func cockpitSnapshot(day: String? = nil, referenceDate: Date = Date()) throws -> BallastCockpitSnapshot {
+    public func cockpitSnapshot(day: String? = nil, referenceDate: Date = Date(), includeGram: Bool = true) throws -> BallastCockpitSnapshot {
         let config = try getConfig()
         let (targetDay, dailies) = try history(through: day, referenceDate: referenceDate)
 
         let workouts = try store.loadWorkouts(since: nil, activityType: nil, limit: nil)
-        let journal = config.scopes.journal ? try mergedJournalEntries(days: nil, exactDay: targetDay) : []
+        let journal = config.scopes.journal ? try mergedJournalEntries(days: nil, exactDay: targetDay, includeGram: includeGram) : []
         let status = try? store.loadSyncStatus()
         let limitedWarning: String? = {
             guard let truncated = status?.limitedAccessTruncatedDays, truncated < 30 else { return nil }
@@ -301,6 +318,7 @@ public struct BallastCommandRouter: Sendable {
         tags: [JournalTagEntry],
         note: String? = nil,
         mergeExisting: Bool = true,
+        appendOnly: Bool = false,
         now: Date = Date()
     ) throws -> JournalEntry {
         guard try getConfig().scopes.journal else { throw BallastCommandError.journalDisabled }
@@ -320,8 +338,9 @@ public struct BallastCommandRouter: Sendable {
         }
 
         var mergedTags: [String: JournalTagEntry] = [:]
-        var mergedNote = note
-        if mergeExisting, let existing = try store.loadJournalEntries(days: nil, exactDay: resolvedDay).first {
+        let prior = try store.loadJournalEntries(days: nil, exactDay: resolvedDay).first
+        var mergedNote = appendOnly ? nil : note
+        if mergeExisting || appendOnly, let existing = prior {
             for t in existing.tags {
                 mergedTags[t.tag] = t
             }
@@ -329,7 +348,7 @@ public struct BallastCommandRouter: Sendable {
                 mergedNote = existing.note
             }
         }
-        for t in cleanTags {
+        for t in cleanTags where !appendOnly || mergedTags[t.tag] == nil {
             mergedTags[t.tag] = t
         }
 
@@ -339,8 +358,30 @@ public struct BallastCommandRouter: Sendable {
             note: mergedNote,
             updatedAt: now
         )
-        try store.saveJournalEntry(entry)
+        if let prior, prior.tags == entry.tags, prior.note == entry.note { return prior }
+        try saveJournal(entry, replacing: prior)
         return entry
+    }
+
+    private func saveJournal(_ entry: JournalEntry, replacing previous: JournalEntry?) throws {
+        let file = store.rootURL.appendingPathComponent(BulkheadContainerLayout.journalDirectory)
+            .appendingPathComponent("\(entry.day).json")
+        try trainingFiles.replaceJSON(entry, at: file, replacing: previous)
+    }
+
+    /// Explicit removal is safe to retry. Toggling twice would restore the original tag.
+    public func removeJournalTags(day: String, tags: [String], clearNote: Bool, now: Date = Date()) throws -> JournalEntry? {
+        guard try getConfig().scopes.journal else { throw BallastCommandError.journalDisabled }
+        guard GramMealValidator.isValidDayString(day) else { throw BallastCommandError.invalidDay(day) }
+        let removing = Set(tags.map(JournalTagEntry.canonicalTag)).subtracting([""])
+        guard clearNote || !removing.isEmpty else { throw BallastCommandError.emptyTags }
+        guard let original = try store.loadJournalEntries(days: nil, exactDay: day).first else { return nil }
+        let remaining = original.tags.filter { !removing.contains($0.tag) }
+        let note = clearNote ? nil : original.note
+        guard remaining != original.tags || note != original.note else { return original }
+        let updated = JournalEntry(day: day, tags: remaining, note: note, updatedAt: now)
+        try saveJournal(updated, replacing: original)
+        return updated
     }
 
     public func toggleJournalTag(_ tag: String, now: Date = Date()) throws {
@@ -362,22 +403,22 @@ public struct BallastCommandRouter: Sendable {
         ))
     }
 
-    public func journalEntries(days: Int? = 30, exactDay: String? = nil) throws -> [JournalEntry] {
+    public func journalEntries(days: Int? = 30, exactDay: String? = nil, includeGram: Bool = true) throws -> [JournalEntry] {
         guard try getConfig().scopes.journal else { return [] }
         if let exactDay, !exactDay.isEmpty {
             guard GramMealValidator.isValidDayString(exactDay) else {
                 throw BallastCommandError.invalidDay(exactDay)
             }
-            return try mergedJournalEntries(days: nil, exactDay: exactDay)
+            return try mergedJournalEntries(days: nil, exactDay: exactDay, includeGram: includeGram)
         }
-        return try mergedJournalEntries(days: days)
+        return try mergedJournalEntries(days: days, includeGram: includeGram)
     }
 
-    public func journalImpacts(days: Int = 90, minSamplesPerGroup: Int = 3) throws -> [JournalTagImpact] {
+    public func journalImpacts(days: Int = 90, minSamplesPerGroup: Int = 3, includeGram: Bool = true) throws -> [JournalTagImpact] {
         let config = try getConfig()
         guard config.scopes.journal else { return [] }
         let days = min(365, max(1, days))
-        let entries = try mergedJournalEntries(days: days + 1)
+        let entries = try mergedJournalEntries(days: days + 1, includeGram: includeGram)
         guard !entries.isEmpty else { return [] }
         let dailies = try store.loadDailySummaries(days: days + 81, exactDay: nil)
         let workouts = try store.loadWorkouts(since: nil, activityType: nil, limit: nil)
@@ -392,7 +433,7 @@ public struct BallastCommandRouter: Sendable {
         )
     }
 
-    public func weightTagImpacts(days: Int = 90, minSamplesPerGroup: Int = 3) throws -> [WeightTagImpact] {
+    public func weightTagImpacts(days: Int = 90, minSamplesPerGroup: Int = 3, includeGram: Bool = true) throws -> [WeightTagImpact] {
         let config = try getConfig()
         guard config.scopes.journal, config.bodyOutlierDiscovery,
               let snapshot = try store.loadBodyTrends()?.selecting(enabled: true),
@@ -400,7 +441,7 @@ public struct BallastCommandRouter: Sendable {
               let date = BulkheadHealthCodec.date(fromDayString: end, timeZone: .gmt) else { return [] }
         let window = min(365, max(1, days))
         let start = BulkheadHealthCodec.dayString(from: date.addingTimeInterval(-Double(window - 1) * 86400), timeZone: .gmt)
-        let entries = try mergedJournalEntries(days: nil, includeMealDays: true, timeZone: snapshot.calendar.timeZone)
+        let entries = try mergedJournalEntries(days: nil, includeMealDays: true, timeZone: snapshot.calendar.timeZone, includeGram: includeGram)
         return JournalImpactCalculator.weightImpacts(
             entries: entries, points: weight.points.filter { $0.day >= start }, minSamplesPerGroup: minSamplesPerGroup
         )
@@ -408,12 +449,19 @@ public struct BallastCommandRouter: Sendable {
 
     // MARK: - Gram Meal Inbox (Gram-Exclusive)
 
-    public func logGramMeal(_ meal: PlannedGramMeal) throws -> LogGramMealResult {
+    public func logGramMeal(_ meal: PlannedGramMeal, replacing prior: PlannedGramMeal? = nil) throws -> LogGramMealResult {
         try GramMealValidator.validate(meal)
-        try store.saveGramMeal(meal)
         let inboxFile = store.rootURL
             .appendingPathComponent(BulkheadContainerLayout.gramMealsInboxDirectory, isDirectory: true)
             .appendingPathComponent("\(meal.id.uuidString.lowercased()).json")
+        if let caller = meal.delegation {
+            guard caller.isCurrent(in: store, for: .nutritionWrite), prior == nil || prior?.delegation == caller else {
+                throw TrainingError.conflict("id", "Item unavailable.")
+            }
+            try trainingFiles.replaceJSON(meal, at: inboxFile, replacing: prior)
+        } else {
+            try store.saveGramMeal(meal)
+        }
         return LogGramMealResult(
             enqueued: true,
             inboxPath: inboxFile.path,
@@ -433,28 +481,49 @@ public struct BallastCommandRouter: Sendable {
         return meals
     }
 
-    public func cancelGramMeal(id: UUID, hardDelete: Bool = false) throws -> CancelItemResult {
+    public func cancelGramMeal(id: UUID, hardDelete: Bool = false, delegation: TelegraphDelegation? = nil) throws -> CancelItemResult {
         guard let existing = try store.loadGramMeal(id: id) else {
             throw ContainerStoreError.mealNotFound(id)
+        }
+        if let delegation {
+            guard !hardDelete, delegation == existing.delegation, delegation.isCurrent(in: store, for: .nutritionWrite) else {
+                throw TrainingError.conflict("id", "Item unavailable.")
+            }
         }
         if hardDelete {
             try store.deleteGramMeal(id: id)
             return CancelItemResult(id: id, action: "deleted", status: nil)
         }
+        if existing.status == .removed || existing.status == .cancelled {
+            return CancelItemResult(id: id, action: "cancelled", status: existing.status.rawValue)
+        }
         let cancelled = existing.withStatus(.cancelled)
-        try store.saveGramMeal(cancelled)
+        if delegation != nil {
+            let path = store.rootURL.appendingPathComponent(BulkheadContainerLayout.gramMealsInboxDirectory)
+                .appendingPathComponent("\(id.uuidString.lowercased()).json")
+            try trainingFiles.replaceJSON(cancelled, at: path, replacing: existing)
+        } else {
+            try store.saveGramMeal(cancelled)
+        }
         return CancelItemResult(id: id, action: "marked_cancelled_for_gram_removal", status: PlannedGramMealStatus.cancelled.rawValue)
     }
 
     // MARK: - Option B: Ballast Raw-Macro Dietary Entries Inbox
 
-    public func logDietaryEntry(_ entry: PlannedDietaryEntry) throws -> LogDietaryEntryResult {
+    public func logDietaryEntry(_ entry: PlannedDietaryEntry, replacing prior: PlannedDietaryEntry? = nil) throws -> LogDietaryEntryResult {
         try DietaryEntryValidator.validate(entry)
-        try store.saveDietaryEntry(entry)
         let config = try getConfig()
         let inboxFile = store.rootURL
             .appendingPathComponent(BulkheadContainerLayout.dietaryEntriesInboxDirectory, isDirectory: true)
             .appendingPathComponent("\(entry.id.uuidString.lowercased()).json")
+        if let caller = entry.delegation {
+            guard caller.isCurrent(in: store, for: .nutritionWrite), prior == nil || prior?.delegation == caller else {
+                throw TrainingError.conflict("id", "Item unavailable.")
+            }
+            try trainingFiles.replaceJSON(entry, at: inboxFile, replacing: prior)
+        } else {
+            try store.saveDietaryEntry(entry)
+        }
         return LogDietaryEntryResult(
             enqueued: true,
             inboxPath: inboxFile.path,
@@ -474,16 +543,30 @@ public struct BallastCommandRouter: Sendable {
         return entries
     }
 
-    public func cancelDietaryEntry(id: UUID, hardDelete: Bool = false) throws -> CancelItemResult {
+    public func cancelDietaryEntry(id: UUID, hardDelete: Bool = false, delegation: TelegraphDelegation? = nil) throws -> CancelItemResult {
         guard let existing = try store.loadDietaryEntry(id: id) else {
             throw ContainerStoreError.dietaryEntryNotFound(id)
+        }
+        if let delegation {
+            guard !hardDelete, delegation == existing.delegation, delegation.isCurrent(in: store, for: .nutritionWrite), existing.status != .ingested else {
+                throw TrainingError.conflict("id", "Item unavailable.")
+            }
         }
         if hardDelete {
             try store.deleteDietaryEntry(id: id)
             return CancelItemResult(id: id, action: "deleted", status: nil)
         }
+        if existing.status == .removed || existing.status == .cancelled {
+            return CancelItemResult(id: id, action: "cancelled", status: existing.status.rawValue)
+        }
         let cancelled = existing.withStatus(.cancelled)
-        try store.saveDietaryEntry(cancelled)
+        if delegation != nil {
+            let path = store.rootURL.appendingPathComponent(BulkheadContainerLayout.dietaryEntriesInboxDirectory)
+                .appendingPathComponent("\(id.uuidString.lowercased()).json")
+            try trainingFiles.replaceJSON(cancelled, at: path, replacing: existing)
+        } else {
+            try store.saveDietaryEntry(cancelled)
+        }
         return CancelItemResult(id: id, action: "marked_cancelled_for_ballast_removal", status: PlannedDietaryEntryStatus.cancelled.rawValue)
     }
 
@@ -501,11 +584,12 @@ public struct BallastCommandRouter: Sendable {
     /// Merges manual journal entries with optional read-only `GramSiblingDailyContext` auto-tags
     /// (`alcohol`, `late_meal`) so sibling nutrition context enriches Journal impacts without dual writers.
     private func mergedJournalEntries(
-        days: Int?, exactDay: String? = nil, includeMealDays: Bool = false, timeZone: TimeZone? = nil
+        days: Int?, exactDay: String? = nil, includeMealDays: Bool = false, timeZone: TimeZone? = nil, includeGram: Bool = true
     ) throws -> [JournalEntry] {
         let manual = try store.loadJournalEntries(days: days, exactDay: exactDay).filter {
             !$0.tags.isEmpty || !($0.note ?? "").trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
         }
+        guard includeGram else { return manual }
         let gramContexts = (try? store.loadGramSiblingContexts(days: days, exactDay: exactDay)) ?? []
         if gramContexts.isEmpty {
             return manual
