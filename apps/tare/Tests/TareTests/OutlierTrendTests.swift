@@ -2,6 +2,7 @@
 // INVARIANT: All measurements are synthetic. No HealthKit reads, writes, or device clocks.
 // WHY: Pin symmetric damping, sparse calendar behavior, and transparent weekly centers.
 
+import BulkheadSignals
 import Foundation
 import Testing
 @testable import Tare
@@ -27,7 +28,7 @@ struct OutlierTrendTests {
     }
 
     private func weight(_ rows: [HealthWeighIn], settings: TrendOutlierSettings? = nil) -> MetricTrendAnalysis {
-        MetricTrendEngine.analyze(rows, metric: .weight, calendar: calendar, outlierSettings: settings ?? robust)
+        BodyMeasurementTrendEngine.analyze(rows.map(\.measurement), metric: .weight, calendar: calendar, outlierSettings: settings ?? robust)
     }
 
     @Test func classicRemainsDefaultForAllFiveMetrics() throws {
@@ -36,11 +37,11 @@ struct OutlierTrendTests {
             let bump = i == 34 ? 7.0 : 0
             return entry(i, 80 + bump, fat: 20 + bump, lean: 64 + bump, bmi: 25 + bump, waist: 85 + bump)
         }
-        let defaults = MetricTrendEngine.analyzeAll(rows, calendar: calendar)
+        let defaults = BodyMeasurementTrendEngine.analyzeAll(rows.map(\.measurement), calendar: calendar)
         let disabled = TrendOutlierSettings(manualOverrides: ["2026-02-08": .outlier])
         for metric in ChartMetric.allCases {
             let analysis = try #require(defaults[metric])
-            let off = MetricTrendEngine.analyze(rows, metric: metric, calendar: calendar, outlierSettings: disabled)
+            let off = BodyMeasurementTrendEngine.analyze(rows.map(\.measurement), metric: metric, calendar: calendar, outlierSettings: disabled)
             let base = try #require(metric.value(from: rows[0]))
             #expect(!analysis.isRobustMode && analysis.weeklyRhythm == nil)
             #expect(analysis.dailyPoints.allSatisfy { $0.outlier == nil })
@@ -126,7 +127,7 @@ struct OutlierTrendTests {
     @Test func metricSpecificThresholdsAndCalendarGaps() throws {
         let baseline = (0..<12).map { entry($0, 80) }
         let rows = baseline + [entry(12, 81.4, fat: 18.5, lean: 65.6, bmi: 25.5, waist: 87), entry(13, 80)]
-        let all = MetricTrendEngine.analyzeAll(rows, calendar: calendar, outlierSettings: robust)
+        let all = BodyMeasurementTrendEngine.analyzeAll(rows.map(\.measurement), calendar: calendar, outlierSettings: robust)
         for metric in ChartMetric.allCases {
             let analysis = try #require(all[metric])
             let info = try #require(analysis.dailyPoints[12].outlier)
@@ -136,7 +137,7 @@ struct OutlierTrendTests {
             #expect(analysis.flaggedOutlierCount == 1)
         }
         let tape = [0, 7, 21, 28, 42, 49, 63].map { entry($0, 80, waist: $0 == 42 ? 89 : 85) }
-        let waist = MetricTrendEngine.analyze(tape, metric: .waist, calendar: calendar, outlierSettings: robust)
+        let waist = BodyMeasurementTrendEngine.analyze(tape.map(\.measurement), metric: .waist, calendar: calendar, outlierSettings: robust)
         let gap = try #require(waist.dailyPoints[4].outlier)
         #expect(gap.kind == .spike && gap.confirmation == .pending)
         #expect(abs(gap.dampingWeight - 0.9 * sqrt(14.0 / 3) / 4) < 1e-9)
@@ -161,11 +162,11 @@ struct OutlierTrendTests {
 
     @Test func localOverridesShareOneDayPreserveRawMeansAndClearToAuto() throws {
         let rows = (0..<9).map { entry($0, 80) } + [entry(9, 80.2), entry(10, 80.4), entry(11, 82)]
-        let key = MetricTrendEngine.dayKey(for: rows[11].date, calendar: calendar)
+        let key = BodyMeasurementTrendEngine.dayKey(for: rows[11].date, calendar: calendar)
         #expect(key == "2026-01-16")
         var settings = robust
         settings.manualOverrides[key] = .outlier
-        let all = MetricTrendEngine.analyzeAll(rows, calendar: calendar, outlierSettings: settings)
+        let all = BodyMeasurementTrendEngine.analyzeAll(rows.map(\.measurement), calendar: calendar, outlierSettings: settings)
         for metric in ChartMetric.allCases {
             #expect(all[metric]?.latestOutlier?.confirmation == .manualOutlier)
             #expect(all[metric]?.latestOutlier?.dampingWeight == 0)
@@ -200,7 +201,7 @@ struct OutlierTrendTests {
     @Test func longRangesUseScaledTauAndRetainRealOverrideDays() throws {
         let rows = (0..<200).map { entry($0, $0 == 103 ? 82 : 80) }
         var settings = robust
-        let manualKey = MetricTrendEngine.dayKey(for: rows[111].date, calendar: calendar)
+        let manualKey = BodyMeasurementTrendEngine.dayKey(for: rows[111].date, calendar: calendar)
         settings.manualOverrides[manualKey] = .normal
         let analysis = weight(rows, settings: settings)
         let six = analysis.window(for: .sixMonths, calendar: calendar)
@@ -209,7 +210,7 @@ struct OutlierTrendTests {
         #expect(manual.outlier?.confirmation == .manualNormal)
         #expect(manual.date == calendar.startOfDay(for: rows[111].date))
         let retained = try #require(six.points.first { $0.outlier?.isFlagged == true })
-        #expect(retained.dayKey == MetricTrendEngine.dayKey(for: rows[103].date, calendar: calendar))
+        #expect(retained.dayKey == BodyMeasurementTrendEngine.dayKey(for: rows[103].date, calendar: calendar))
         #expect(retained.rawValue == 82)
         #expect(abs(retained.rollingAverage - 80 - (1 - exp(-1.0 / 12)) * 0.55) < 1e-9)
         let paged = analysis.window(for: .threeMonths, pageOffset: 1, calendar: calendar)
@@ -269,7 +270,7 @@ struct OutlierTrendTests {
     @Test func localCalendarKeysAndSettingsCodable() throws {
         var local = calendar
         local.timeZone = TimeZone(secondsFromGMT: -9 * 3600)!
-        #expect(MetricTrendEngine.dayKey(for: entry(0, 80).date, calendar: local) == "2026-01-04")
+        #expect(BodyMeasurementTrendEngine.dayKey(for: entry(0, 80).date, calendar: local) == "2026-01-04")
         let settings = TrendOutlierSettings(isEnabled: true, manualOverrides: ["2026-01-04": .normal, "2026-01-05": .outlier])
         let data = try JSONEncoder().encode(settings)
         #expect(try JSONDecoder().decode(TrendOutlierSettings.self, from: data) == settings)
@@ -279,7 +280,7 @@ struct OutlierTrendTests {
     private func excluding(_ rows: [HealthWeighIn]) -> TrendOutlierSettings {
         var settings = robust
         for row in rows {
-            settings.manualOverrides[MetricTrendEngine.dayKey(for: row.date, calendar: calendar)] = .outlier
+            settings.manualOverrides[BodyMeasurementTrendEngine.dayKey(for: row.date, calendar: calendar)] = .outlier
         }
         return settings
     }
@@ -291,7 +292,7 @@ struct OutlierTrendTests {
             local.timeZone = calendar.timeZone
             for key in [first, last] {
                 let date = try Date("\(key)T12:00:00Z", strategy: .iso8601)
-                #expect(MetricTrendEngine.dayKey(for: date, calendar: local) == key)
+                #expect(BodyMeasurementTrendEngine.dayKey(for: date, calendar: local) == key)
             }
         }
         var ny = calendar
@@ -300,9 +301,9 @@ struct OutlierTrendTests {
             let start = ny.startOfDay(for: try Date("\(day)T12:00:00Z", strategy: .iso8601))
             let end = ny.startOfDay(for: try Date("\(next)T12:00:00Z", strategy: .iso8601))
             #expect(end.timeIntervalSince(start) == Double(hours * 3600))
-            #expect(MetricTrendEngine.dayOrdinal(of: end, relativeTo: start) == 1)
-            #expect(MetricTrendEngine.dayKey(for: end.addingTimeInterval(-1), calendar: ny) == day)
-            #expect(MetricTrendEngine.dayKey(for: end, calendar: ny) == next)
+            #expect(BodyMeasurementTrendEngine.dayOrdinal(of: end, relativeTo: start) == 1)
+            #expect(BodyMeasurementTrendEngine.dayKey(for: end.addingTimeInterval(-1), calendar: ny) == day)
+            #expect(BodyMeasurementTrendEngine.dayKey(for: end, calendar: ny) == next)
         }
     }
 
@@ -461,8 +462,8 @@ struct OutlierTrendTests {
             entry(i * 10, x, fat: x, lean: x, bmi: x, waist: x)
         }
         for settings in [robust, .default] {
-            let clean = MetricTrendEngine.analyzeAll(good, calendar: calendar, outlierSettings: settings)
-            let mixed = MetricTrendEngine.analyzeAll(good + bad, calendar: calendar, outlierSettings: settings)
+            let clean = BodyMeasurementTrendEngine.analyzeAll(good.map(\.measurement), calendar: calendar, outlierSettings: settings)
+            let mixed = BodyMeasurementTrendEngine.analyzeAll((good + bad).map(\.measurement), calendar: calendar, outlierSettings: settings)
             #expect(clean == mixed)
         }
     }
@@ -483,7 +484,7 @@ struct OutlierTrendTests {
         engine.setRobustTrendsEnabled(true)
         engine.setOutlierOverride(.normal, for: date)
         engine.setOutlierOverride(.outlier, for: date)
-        let expected = TrendOutlierSettings(isEnabled: true, manualOverrides: [MetricTrendEngine.dayKey(for: date): .outlier])
+        let expected = TrendOutlierSettings(isEnabled: true, manualOverrides: [BodyMeasurementTrendEngine.dayKey(for: date): .outlier])
         #expect(engine.health.loadOutlierSettings() == expected)
         #expect(engine.archiveVersion == version)
         #expect(engine.outlierSettings == initial)

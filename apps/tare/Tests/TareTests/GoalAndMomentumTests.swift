@@ -2,6 +2,7 @@
 // INVARIANT: Uses strictly synthetic datasets and fixed UTC calendar dates (zero personal health data or HealthKit queries).
 // WHY: Proves every v0.6.0 domain calculation deterministically before UI & hardware deployment.
 
+import BulkheadSignals
 import Foundation
 import Testing
 @testable import Tare
@@ -53,7 +54,7 @@ struct GoalAndMomentumTests {
             entries.append(makeEntry(date: day, weight: weight))
         }
 
-        let analysis = MetricTrendEngine.analyze(entries, metric: .weight, calendar: utcCalendar)
+        let analysis = BodyMeasurementTrendEngine.analyze(entries.map(\.measurement), metric: .weight, calendar: utcCalendar)
         let w30 = analysis.window(for: .thirtyDays, calendar: utcCalendar)
         let w180 = analysis.window(for: .sixMonths, calendar: utcCalendar)
 
@@ -77,7 +78,7 @@ struct GoalAndMomentumTests {
             entries.append(makeEntry(date: day, weight: w))
         }
 
-        let analysis = MetricTrendEngine.analyze(entries, metric: .weight, calendar: utcCalendar)
+        let analysis = BodyMeasurementTrendEngine.analyze(entries.map(\.measurement), metric: .weight, calendar: utcCalendar)
         #expect(analysis.weeklyAverages.count == 4)
 
         let thisWeek = analysis.weeklyAverages[0]
@@ -109,7 +110,7 @@ struct GoalAndMomentumTests {
             entries.append(makeEntry(date: day, weight: base + whoosh))
         }
 
-        let analysis = MetricTrendEngine.analyze(entries, metric: .weight, calendar: utcCalendar)
+        let analysis = BodyMeasurementTrendEngine.analyze(entries.map(\.measurement), metric: .weight, calendar: utcCalendar)
         let rate = analysis.momentum?.ratePerWeek ?? -99
         #expect(rate < -0.35 && rate > -0.75)
     }
@@ -124,7 +125,7 @@ struct GoalAndMomentumTests {
             entries.append(makeEntry(date: day, weight: 78.0 + wave))
         }
 
-        let analysis = MetricTrendEngine.analyze(entries, metric: .weight, calendar: utcCalendar)
+        let analysis = BodyMeasurementTrendEngine.analyze(entries.map(\.measurement), metric: .weight, calendar: utcCalendar)
         #expect(analysis.momentum?.state == .plateau)
         #expect(abs(analysis.momentum?.ratePerWeek ?? 99) < 0.1)
     }
@@ -140,7 +141,7 @@ struct GoalAndMomentumTests {
             entries.append(makeEntry(date: day, weight: w))
         }
 
-        let analysis = MetricTrendEngine.analyze(entries, metric: .weight, calendar: utcCalendar)
+        let analysis = BodyMeasurementTrendEngine.analyze(entries.map(\.measurement), metric: .weight, calendar: utcCalendar)
 
         // Auto -> Cutting
         let cutGoal = WeightGoal(isEnabled: true, targetWeightKg: 75.0, startDate: goalStart, phasePreference: .auto)

@@ -2,6 +2,7 @@
 // INVARIANT: Zero duplicate chart UI on Scale tab (BPINP); Liquid Glass stays on hero dial, glance strip, bottom TabView, and floating chrome.
 // WHY: Gives Scale an unobstructed hardware readout with a 1-tap glance bridge to Trends, plus haptic & crisp native tab transitions.
 
+import BulkheadSignals
 import BulkheadUI
 import SwiftUI
 
@@ -49,14 +50,13 @@ struct ContentView: View {
 
     @AppStorage(TareOnboarding.hasSeenKey) private var hasSeenWelcome = false
 
-    @State private var selectedTab: TareTab = .scale
-    @State private var trendsMetric: ChartMetric = .weight
+    @State private var navigation = TareNavigation()
     @State private var showLogSheet = false
     @State private var showSettings = false
     @State private var showHeldSheet = false
     @State private var showWelcomeSheet = false
 
-    @State private var cachedWeightAnalysis: MetricTrendAnalysis = MetricTrendEngine.analyze([], metric: .weight)
+    @State private var cachedWeightAnalysis: MetricTrendAnalysis = BodyMeasurementTrendEngine.analyze([], metric: .weight)
     @State private var cachedPill: OutlierPillSnapshot?
     @State private var cachedGoalProgress: GoalProgressSummary?
     @State private var cachedSparklineValues: [Double] = []
@@ -145,16 +145,16 @@ struct ContentView: View {
     }
 
     var body: some View {
-        TabView(selection: $selectedTab) {
+        TabView(selection: $navigation.selectedTab) {
             Tab("Scale", systemImage: "scalemass.fill", value: TareTab.scale) {
                 scaleTabView
             }
 
             Tab("Trends", systemImage: "chart.xyaxis.line", value: TareTab.trends) {
                 MetricTrendsSheet(
-                    initialMetric: trendsMetric,
+                    initialMetric: navigation.trendsMetric,
                     isEmbeddedTab: true,
-                    externalMetricSelection: $trendsMetric,
+                    externalMetricSelection: $navigation.trendsMetric,
                     onOpenSettings: { showSettings = true }
                 )
             }
@@ -168,7 +168,8 @@ struct ContentView: View {
             .badge(engine.heldWeighIns.count)
         }
         .tint(BulkheadPalette.gaugeEmerald)
-        .sensoryFeedback(.selection, trigger: selectedTab)
+        .onOpenURL { navigation.open($0) }
+        .sensoryFeedback(.selection, trigger: navigation.selectedTab)
         .sensoryFeedback(.success, trigger: engine.syncCount)
         .sensoryFeedback(.warning, trigger: engine.holdCount)
         .sensoryFeedback(.impact(flexibility: .soft), trigger: engine.phase == .measuring)
@@ -188,7 +189,7 @@ struct ContentView: View {
                 onPrimaryAction: { hasSeenWelcome = true },
                 onSecondaryAction: engine.isPaired ? nil : {
                     hasSeenWelcome = true
-                    selectedTab = .scale
+                    navigation.selectedTab = .scale
                     engine.startPairing()
                 }
             )
@@ -461,8 +462,7 @@ struct ContentView: View {
         .contentShape(Circle())
         .onTapGesture {
             if engine.phase != .pairing && engine.phase != .measuring && !engine.weighIns.isEmpty {
-                trendsMetric = .weight
-                selectedTab = .trends
+                navigation.showTrends(.weight)
             }
         }
         .accessibilityAddTraits(engine.weighIns.isEmpty ? [] : .isButton)
@@ -483,8 +483,7 @@ struct ContentView: View {
         let trendTint = ChartMetric.weight.trendLineColor(for: colorScheme)
 
         return Button {
-            trendsMetric = .weight
-            selectedTab = .trends
+            navigation.showTrends(.weight)
         } label: {
             HStack(spacing: 12) {
                 // Left: Goal Progress or 30D Change
@@ -636,8 +635,7 @@ struct ContentView: View {
 
     private func metricColumn(icon: String, label: String, value: String, tint: Color, metric: ChartMetric) -> some View {
         Button {
-            trendsMetric = metric
-            selectedTab = .trends
+            navigation.showTrends(metric)
         } label: {
             VStack(spacing: 3) {
                 HStack(spacing: 4) {

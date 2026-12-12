@@ -1,7 +1,8 @@
 // MetricTrendsSheet.swift — Native iOS 26/27 Liquid Glass Trends cockpit across all 5 Apple Health Body Measurements.
-// INVARIANT: All MetricTrendEngine calculations stay memoized in @State snapshot (zero recompute during 120 Hz scrubbing); zero stacked glass on scrolling rows.
+// INVARIANT: All BodyMeasurementTrendEngine calculations stay memoized in @State snapshot (zero recompute during 120 Hz scrubbing); zero stacked glass on scrolling rows.
 // WHY: Delivers crisp, icon-first, pixel-aligned Trends, Goal tracking, smoothed Weekly Pace, and Smart Body Fat visibility.
 
+import BulkheadSignals
 import BulkheadUI
 import Charts
 import SwiftUI
@@ -65,8 +66,8 @@ struct MetricTrendsSheet: View {
         var filteredLogs: [MetricLogItem]
 
         static let empty = MetricTrendsSnapshot(
-            analysis: MetricTrendEngine.analyze([], metric: .weight),
-            window: MetricTrendEngine.analyze([], metric: .weight).window(for: .thirtyDays, pageOffset: 0),
+            analysis: BodyMeasurementTrendEngine.analyze([], metric: .weight),
+            window: BodyMeasurementTrendEngine.analyze([], metric: .weight).window(for: .thirtyDays, pageOffset: 0),
             goalProgress: nil,
             yDomain: 0...100,
             metricEntries: [],

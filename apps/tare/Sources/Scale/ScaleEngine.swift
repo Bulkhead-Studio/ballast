@@ -3,6 +3,7 @@
 // WHY: Stays suspended at 0% CPU between weigh-ins, wakes silently when stepping on the scale, and re-arms on disconnect.
 
 import BulkheadCore
+import BulkheadSignals
 import Foundation
 @preconcurrency import CoreBluetooth
 import Observation
@@ -118,7 +119,7 @@ final class ScaleEngine: NSObject {
     /// O(1) access to the pre-warmed MetricTrendAnalysis for any metric (populated off-main during archive reloads).
     func trendAnalysis(for metric: ChartMetric) -> MetricTrendAnalysis {
         // Before the first archive arrives only an empty placeholder is needed.
-        cachedAnalyses[metric] ?? MetricTrendEngine.analyze([], metric: metric, outlierSettings: outlierSettings)
+        cachedAnalyses[metric] ?? BodyMeasurementTrendEngine.analyze([], metric: metric, outlierSettings: outlierSettings)
     }
 
     func setRobustTrendsEnabled(_ enabled: Bool) {
@@ -126,7 +127,7 @@ final class ScaleEngine: NSObject {
     }
 
     func setOutlierOverride(_ override: OutlierOverride?, for date: Date) {
-        updateOutlierSettings { $0.manualOverrides[MetricTrendEngine.dayKey(for: date)] = override }
+        updateOutlierSettings { $0.manualOverrides[BodyMeasurementTrendEngine.dayKey(for: date)] = override }
     }
 
     func clearAllOutlierOverrides() {
@@ -145,7 +146,7 @@ final class ScaleEngine: NSObject {
         trendRefresh = Task { [weak self, entries = weighIns, settings, generation = recomputeGeneration] in
             guard !Task.isCancelled else { return }
             let analyses = await Task.detached(priority: .userInitiated) {
-                MetricTrendEngine.analyzeAll(entries, outlierSettings: settings)
+                BodyMeasurementTrendEngine.analyzeAll(entries.map(\.measurement), outlierSettings: settings)
             }.value
             guard let self, !Task.isCancelled, generation == self.recomputeGeneration else { return }
             self.cachedAnalyses = analyses
@@ -184,7 +185,7 @@ final class ScaleEngine: NSObject {
         repeat {
             generation = recomputeGeneration
             analyses = await Task.detached(priority: .userInitiated) { [settings = requestedOutlierSettings] in
-                MetricTrendEngine.analyzeAll(entries, outlierSettings: settings)
+                BodyMeasurementTrendEngine.analyzeAll(entries.map(\.measurement), outlierSettings: settings)
             }.value
         } while generation != recomputeGeneration
 

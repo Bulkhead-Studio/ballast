@@ -2,6 +2,7 @@
 // INVARIANT: Uses standard lazy List (no stacked glass on rows); only Tare-owned rows permit swipe delete.
 // WHY: Leads immediately with Held weigh-ins and actual records (source breakdown moved to Settings diagnostics).
 
+import BulkheadSignals
 import BulkheadUI
 import SwiftUI
 
@@ -43,7 +44,7 @@ struct HistorySheet: View {
             point.outlier.map { (point.dayKey, $0) }
         }, uniquingKeysWith: { _, latest in latest })
         return entries.map { item in
-            let info = statuses.isEmpty ? nil : statuses[MetricTrendEngine.dayKey(for: item.date, calendar: calendar)]
+            let info = statuses.isEmpty ? nil : statuses[BodyMeasurementTrendEngine.dayKey(for: item.date, calendar: calendar)]
             return Row(item: item, info: info)
         }
     }

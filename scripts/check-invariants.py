@@ -14,6 +14,7 @@ import argparse
 import ast
 import json
 import os
+import plistlib
 import re
 import subprocess
 import sys
@@ -21,6 +22,7 @@ import tempfile
 import time
 from pathlib import Path
 from typing import Any, Callable
+from xml.parsers.expat import ExpatError
 
 
 def run_cmd(argv: list[str], *, cwd: Path | None = None, env: dict[str, str] | None = None) -> subprocess.CompletedProcess[str]:
@@ -227,8 +229,309 @@ def check_messanen_no_classification_ui(root: Path) -> tuple[str, str]:
     return "pass", f"apps/messanen has no zero-server classification-ui extension ({scanned} files)"
 
 
+# Exact product and import boundaries. Test targets do not ship in the app.
+TARE_MODULES = {
+    "apps/tare/Sources": {"BulkheadCore", "BulkheadSignals", "BulkheadUI", "Charts", "CoreBluetooth",
+                          "Foundation", "HealthKit", "Observation", "SwiftUI", "UIKit", "UserNotifications"},
+    "packages/BulkheadCore/Sources/BulkheadCore": {"Foundation", "Security"},
+    "packages/BulkheadCore/Sources/BulkheadSignals": {"Foundation"},
+    "packages/BulkheadUI/Sources/BulkheadUI": {"BulkheadCore", "Foundation", "SwiftUI"},
+}
+SWIFT_IMPORT = re.compile(r"\bimport\s+(?:(?:typealias|struct|class|enum|protocol|let|var|func|operator)\s+)?(\w+)")
+OFFLINE_API = re.compile(
+    r"\b(?:Network|CloudKit|AuthenticationServices|CFNetwork|FoundationNetworking|NWConnection\w*|NWListener|"
+    r"(?:NS)?URL(?:Session\w*|Request|Connection|Protocol|Cache)|NSUbiquitousKeyValueStore|"
+    r"CKContainer|CKDatabase|NSPersistentCloudKitContainer|urlForUbiquityContainerIdentifier|"
+    r"(?:NS)?(?:Data|String)\s*(?:\.\s*init\s*)?\(\s*contentsOf(?=\s*:)|"
+    r"socket|dlopen\w*|dlsym|dlclose|dladdr|NSClassFromString|NSSelectorFromString|"
+    r"objc_\w+|class_get\w+|CFBundle\w*|_silgen_name|_dlsym|_dyld_\w+|_typeByName|unsafeBitCast)\b"
+)
+SIGNALS_API = re.compile(
+    r"\b(?:Security|HealthKit|WorkoutKit|(?:NS)?(?:FileManager|UserDefaults|Bundle|ProcessInfo|FileHandle|"
+    r"FileWrapper|InputStream|OutputStream|URL|URLComponents)|NotificationCenter|withContentsOfFile|"
+    r"getenv|fopen|NSHomeDirectory|NSTemporaryDirectory)\b"
+)
+
+
+def swift_code(source: str) -> str:
+    """Retain Swift code, including interpolations, with whitespace between separated tokens."""
+    code: list[str] = []
+
+    def block_comment(i: int) -> int:
+        depth = 1
+        while i < len(source):
+            if source.startswith("/*", i):
+                depth += 1
+                i += 2
+            elif source.startswith("*/", i):
+                depth -= 1
+                i += 2
+                if not depth:
+                    return i
+            else:
+                i += 1
+        raise ValueError("unterminated Swift block comment")
+
+    def string(i: int, hashes: str) -> int:
+        quotes = '"""' if source.startswith('"""', i) else '"'
+        end, escape = quotes + hashes, "\\" + hashes
+        i += len(quotes)
+        while i < len(source):
+            if source.startswith(end, i):
+                return i + len(end)
+            if source.startswith(escape, i):
+                i += len(escape)
+                if source.startswith("(", i):
+                    code.append("(")
+                    i = scan(i + 1, interpolation=True)
+                else:
+                    i += 1  # Escaped quote, backslash or other escape.
+            else:
+                i += 1
+        raise ValueError("unterminated Swift string")
+
+    def scan(i: int, interpolation: bool = False) -> int:
+        depth = 1 if interpolation else 0
+        while i < len(source):
+            if source.startswith("//", i):
+                i = source.find("\n", i)
+                if i < 0:
+                    break
+            elif source.startswith("/*", i):
+                code.append(" ")
+                i = block_comment(i + 2)
+            elif source[i] in '#"':
+                start = i
+                while source.startswith("#", i):
+                    i += 1
+                if source.startswith('"', i):
+                    code.append(" ")
+                    i = string(i, source[start:i])
+                    code.append(" ")
+                else:
+                    code.append(source[start:i])  # e.g. #if, #available
+            else:
+                char = source[i]
+                code.append(char)
+                i += 1
+                if interpolation and char == "(":
+                    depth += 1
+                elif interpolation and char == ")":
+                    depth -= 1
+                    if not depth:
+                        return i
+        if interpolation:
+            raise ValueError("unterminated Swift interpolation")
+        return len(source)
+
+    scan(0)
+    return "".join(code)
+
+
+def check_tare_sources(root: Path) -> tuple[str, str]:
+    count = 0
+    for rel, allowed in TARE_MODULES.items():
+        directory = root / rel
+        files = sorted(directory.rglob("*.swift"))
+        if not files or directory.resolve() != directory:
+            return "fail", f"missing or redirected Swift source tree: {rel}"
+        for path in files:
+            if path.resolve() != path or not path.is_file():
+                return "fail", f"invalid Swift source: {path}"
+            count += 1
+            code = swift_code(path.read_text(encoding="utf-8"))
+            for match in re.finditer(r"\bimport\b", code):
+                module = SWIFT_IMPORT.match(code, match.start())
+                if not module or module[1] not in allowed:
+                    name = module[1] if module else "<unrecognized>"
+                    return "fail", f"{path.relative_to(root)}: forbidden import {name}"
+            forbidden = OFFLINE_API.search(code)
+            if directory.name == "BulkheadSignals":
+                forbidden = forbidden or SIGNALS_API.search(code)
+            if forbidden:
+                return "fail", f"{path.relative_to(root)}: forbidden API {forbidden[0]}"
+    return "pass", f"Tare HealthKit only, verified product graphs and imports ({count} Swift files)"
+
+
+def resolved_json(command: list[str], directory: Path) -> Any:
+    result = run_cmd(command, cwd=directory)
+    if result.returncode != 0:
+        raise ValueError(f"cannot resolve {directory.name} via {command[0]} (exit {result.returncode})")
+    return json.loads(result.stdout)
+
+
+def verify_tare_package(root: Path, name: str, graph: dict[str, list[str]]) -> None:
+    package = resolved_json(["swift", "package", "dump-package"], root / "packages" / name)
+    deps = package["dependencies"]
+    if name == "BulkheadUI":
+        if len(deps) != 1 or deps[0]["fileSystem"][0]["path"] != str(root / "packages/BulkheadCore"):
+            raise ValueError("BulkheadUI requires only local BulkheadCore")
+    elif deps:
+        raise ValueError("BulkheadCore must have no package dependencies")
+    products = {p["name"]: p["targets"] for p in package["products"] if "library" in p["type"]}
+    if (products != {n: [n] for n in graph} or len(package["products"]) != len(graph)
+            or any(p.get("settings") for p in package["products"])):
+        raise ValueError(f"{name} library products changed")
+    targets = {t["name"]: t for t in package["targets"] if t["type"] != "test"}
+    if set(targets) != set(graph):
+        raise ValueError(f"{name} production targets changed")
+    for target, expected in graph.items():
+        t = targets[target]
+        if (t["type"] != "regular" or t["dependencies"] != [{"byName": [n, None]} for n in expected]
+                or any(t.get(k) for k in ("path", "sources", "settings", "pluginUsages", "resources", "exclude"))):
+            raise ValueError(f"{target} target dependencies, source layout or build settings changed")
+
+
+def check_tare_closure(root: Path) -> tuple[str, str]:
+    """Use XcodeGen and SwiftPM themselves to resolve YAML and executable manifests."""
+    try:
+        app = root / "apps/tare"
+        project = resolved_json(["xcodegen", "dump", "-t", "json", "-s", "project.yml"], app)
+        packages = {"BulkheadCore": ["BulkheadCore", "BulkheadSignals"], "BulkheadUI": ["BulkheadUI"]}
+        if project["packages"] != {p: {"path": f"../../packages/{p}"} for p in packages}:
+            raise ValueError("Tare must use only local BulkheadCore and BulkheadUI")
+        expected = [{"package": p, "product": product} for p, products in packages.items() for product in products]
+        targets = project["targets"]
+        for name in ("Tare", "TareTests"):
+            required = expected if name == "Tare" else [{"target": "Tare"}, *expected]
+            deps = targets[name]["dependencies"]
+            if len(deps) != len(required) or any(dep not in deps for dep in required):
+                raise ValueError(f"{name} dependencies differ from allowed products")
+        tare = targets["Tare"]
+        if tare["sources"] != [{"path": "Sources"}, {"path": "Resources"}]:
+            raise ValueError("Tare source roots changed")
+        if any((app / "Resources").rglob("*.swift")):
+            raise ValueError("Tare Swift must live under Sources")
+        if re.search(r'"(?:OTHER_LDFLAGS|OTHER_SWIFT_FLAGS|CODE_SIGN_ENTITLEMENTS|preBuildScripts|'
+                     r'postBuildScripts|buildToolPlugins)', json.dumps([project.get("settings"), tare])):
+            raise ValueError("Tare cannot override linking, scripts or entitlements")
+        expected_keys = {"com.apple.developer.healthkit": True, "com.apple.developer.healthkit.access": []}
+        if (tare["entitlements"] != {"path": "Tare.entitlements", "properties": expected_keys}
+                or tare["entitlements"]["properties"]["com.apple.developer.healthkit"] is not True):
+            raise ValueError("Tare project entitlements must be HealthKit only")
+        entitlements = plistlib.loads((app / "Tare.entitlements").read_bytes())
+        if entitlements != expected_keys or entitlements["com.apple.developer.healthkit"] is not True:
+            raise ValueError("Tare.entitlements must be HealthKit only")
+        verify_tare_package(root, "BulkheadCore", {"BulkheadCore": [], "BulkheadSignals": []})
+        verify_tare_package(root, "BulkheadUI", {"BulkheadUI": ["BulkheadCore"]})
+        return check_tare_sources(root)
+    except (OSError, ValueError, KeyError, TypeError, AttributeError, IndexError, ExpatError, plistlib.InvalidFileException) as exc:
+        return "fail", f"invalid Tare dependency closure: {exc}"
+
+
+def tare_closure_controls(root: Path, fixture: Path) -> list[str]:
+    """One defect per probe. A missing input or broken parser cannot satisfy a control."""
+    errors = []
+    for rel in ("apps/tare/project.yml", "apps/tare/Tare.entitlements", "packages/BulkheadCore/Package.swift",
+                "packages/BulkheadUI/Package.swift"):
+        path = fixture / rel
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_bytes((root / rel).read_bytes())
+    for rel in TARE_MODULES:
+        directory = fixture / rel
+        directory.mkdir(parents=True)
+        (directory / "Clean.swift").write_text("import Foundation\n")
+    status, detail = check_tare_closure(fixture)
+    if status != "pass":
+        return [f"valid Tare fixture rejected: {detail}"]
+
+    # Exercise the same source scanner without re-evaluating manifests for every token.
+    probe = fixture / "packages/BulkheadCore/Sources/BulkheadSignals/Probe.swift"
+    probe.write_text('let a = "/*"; import Security; let b = "*/"\n')
+    status, detail = check_tare_closure(fixture)
+    if status != "fail" or "forbidden import Security" not in detail:
+        errors.append(f"string delimiters hid a real import: {detail}")
+
+    probe.write_text(r'''func collect(_ items: [Int]) -> [Int] {
+    var all: [Int] = []
+    all.append(contentsOf: items)
+    return all
+}
+let label = "Network"
+let n = 1 // No UserDefaults needed
+/* outer /* inner */ import Security */
+let escaped = "\"CloudKit\" \\(UserDefaults)"
+let multiline = """
+import Security \(String("Network"))
+"""
+let raw = #"Network " /* \#(1 + (2)) \#""#
+let block = ##"""
+UserDefaults """# \#(Security)
+"""##
+''')
+    status, detail = check_tare_closure(fixture)
+    if status != "pass":
+        errors.append(f"valid Swift comments, literals or collection operations rejected: {detail}")
+
+    for expression in (r'"\(String(describing: UserDefaults.self))"',
+                       r'#"value \#((1 + 2)) \#(UserDefaults.self)"#',
+                       '##"""\n\\##("nested \\(UserDefaults.self)")\n"""##'):
+        probe.write_text(f"import Foundation\nlet label = {expression}\n")
+        status, detail = check_tare_sources(fixture)
+        if status != "fail" or "forbidden API UserDefaults" not in detail:
+            errors.append(f"missed interpolated API in {expression}: {detail}")
+    for name in ("Data", "String", "NSData", "NSString"):
+        probe.write_text(f"import Foundation\nlet value = {name}(contentsOf: location)\n")
+        status, detail = check_tare_sources(fixture)
+        if status != "fail" or "contentsOf" not in detail:
+            errors.append(f"missed {name}(contentsOf:): {detail}")
+
+    for module in ("Security", "URLSession", "FileManager", "UserDefaults", "Bundle", "ProcessInfo", "CloudKit", "Network", "AuthenticationServices", "HealthKit",
+                   "WorkoutKit", "FoundationNetworking", "SwiftUI", "BulkheadCore"):
+        probe.write_text(f"@preconcurrency import {module}\n")
+        status, detail = check_tare_sources(fixture)
+        if status != "fail" or f"import {module}" not in detail:
+            errors.append(f"missed Signals import {module}")
+    for symbol in ("URLSession", "dlclose", "dladdr", "unsafeBitCast", "_typeByName", "CloudKit", "Network", "AuthenticationServices", "HealthKit", "WorkoutKit",
+                   "Security", "FileManager", "UserDefaults", "Bundle", "ProcessInfo", "dlopen", "dlsym",
+                   "NSClassFromString", "NSSelectorFromString", "objc_getClass", "CFBundleLoadExecutable",
+                   "NSUbiquitousKeyValueStore", "URLRequest", "NSURLConnection", "_silgen_name"):
+        probe.write_text(f"import Foundation\nlet probe = {symbol}.self\n")
+        status, detail = check_tare_sources(fixture)
+        if status != "fail" or symbol not in detail:
+            errors.append(f"missed Signals symbol {symbol}")
+    probe.unlink()
+    for rel in TARE_MODULES:
+        probe = fixture / rel / "Probe.swift"
+        probe.write_text("import Foundation; import class Foundation.URLSession\n")
+        status, detail = check_tare_sources(fixture)
+        if status != "fail" or "URLSession" not in detail:
+            errors.append(f"missed scoped URLSession in {rel}")
+        probe.unlink()
+
+    def reject(rel: str, data: bytes, reason: str) -> None:
+        path = fixture / rel
+        original = path.read_bytes()
+        path.write_bytes(data)
+        status, detail = check_tare_closure(fixture)
+        path.write_bytes(original)
+        if status != "fail" or reason not in detail:
+            errors.append(f"missed {reason} in {rel}: {detail}")
+
+    project = "apps/tare/project.yml"
+    spec = (fixture / project).read_bytes()
+    reject(project, spec.replace(b"product: BulkheadSignals", b"product: BulkheadHealth", 1), "Tare dependencies")
+    cloud = "com.apple.developer.icloud-services"
+    reject(project, spec.replace(b"        com.apple.developer.healthkit: true",
+                                 f"        com.apple.developer.healthkit: true\n        {cloud}: [CloudKit]".encode()),
+           "project entitlements")
+    plist = "apps/tare/Tare.entitlements"
+    original = plistlib.loads((fixture / plist).read_bytes())
+    reject(plist, plistlib.dumps({**original, cloud: ["CloudKit"]}), "Tare.entitlements")
+    for package, target in (("BulkheadCore", "BulkheadSignals"), ("BulkheadUI", "BulkheadUI")):
+        rel = f"packages/{package}/Package.swift"
+        manifest = (fixture / rel).read_bytes()
+        bad = (manifest.replace(b'.target(name: "BulkheadSignals")',
+                                b'.target(name: "BulkheadSignals", dependencies: ["BulkheadCore"])')
+               if package == "BulkheadCore" else manifest.replace(b'["BulkheadCore"]', b'["BulkheadSignals"]'))
+        reject(rel, bad, f"{target} target")
+    return errors
+
+
 def selftest_controls(root: Path) -> tuple[str, str]:
     errors: list[str] = []
+    with tempfile.TemporaryDirectory() as td:
+        errors.extend(tare_closure_controls(root, Path(td).resolve()))
     # 1. Verify bundled check-docs & check-private negative controls
     for name in ("check-docs.sh", "check-private.sh"):
         gate = root / "scripts" / name
@@ -283,7 +586,7 @@ def selftest_controls(root: Path) -> tuple[str, str]:
             errors.append("check_xcconfig_override_order false-failed valid include-last xcconfig")
     if errors:
         return "fail", "; ".join(errors)
-    return "pass", "self-tests ok (docs, private, syntax, makefile, xcconfig-override-order, offline-vessels-zero-network, messanen-zero-network, messanen-no-classification-ui negative controls)"
+    return "pass", "self-tests ok (docs, private, syntax, makefile, xcconfig-override-order, offline-vessels-zero-network, messanen-zero-network, messanen-no-classification-ui, tare-dependency-closure positive and negative controls)"
 
 
 def main() -> int:
@@ -301,6 +604,7 @@ def main() -> int:
         ("check-private", check_private),
         ("makefile-fail-closed", check_makefile_fail_closed),
         ("xcconfig-override-order", check_xcconfig_override_order),
+        ("tare-dependency-closure", check_tare_closure),
         ("offline-vessels-zero-network", check_offline_vessels_zero_network),
         ("messanen-zero-network", check_messanen_zero_network),
         ("messanen-no-classification-ui", check_messanen_no_classification_ui),

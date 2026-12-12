@@ -2,6 +2,7 @@
 // INVARIANT: Uses strictly synthetic deterministic UTC fixtures (zero personal health records).
 // WHY: Proves exact Bevel-equivalent trend math across all 5 Apple Health Body Measurements and prevents fabricated projections on short histories.
 
+import BulkheadSignals
 import Foundation
 import Testing
 @testable import Tare
@@ -69,7 +70,7 @@ struct MetricTrendEngineTests {
             makeEntry(dayOffset: -1, hourOffset: 8, weightKg: 78.5)
         ]
 
-        let analysis = MetricTrendEngine.analyze(entries, metric: .weight, calendar: cal)
+        let analysis = BodyMeasurementTrendEngine.analyze(entries.map(\.measurement), metric: .weight, calendar: cal)
         #expect(analysis.dailyPoints.count == 4)
 
         // Day -7: daily avg = 80.0 (3 samples), rolling window [-13...-7] -> [80.0] = 80.0
@@ -102,7 +103,7 @@ struct MetricTrendEngineTests {
             return makeEntry(dayOffset: offset, weightKg: w)
         }
 
-        let analysis = MetricTrendEngine.analyze(entries, metric: .weight, calendar: cal)
+        let analysis = BodyMeasurementTrendEngine.analyze(entries.map(\.measurement), metric: .weight, calendar: cal)
         #expect(analysis.latestPoint != nil)
         #expect(abs((analysis.latestPoint?.rollingAverage ?? 0) - 78.0) < 1e-6)
         #expect(analysis.overallDirection == .decreasing)
@@ -142,11 +143,11 @@ struct MetricTrendEngineTests {
             )
         }
 
-        let weightAnalysis = MetricTrendEngine.analyze(entries, metric: .weight, calendar: cal)
-        let fatAnalysis = MetricTrendEngine.analyze(entries, metric: .bodyFat, calendar: cal)
-        let leanAnalysis = MetricTrendEngine.analyze(entries, metric: .leanMass, calendar: cal)
-        let bmiAnalysis = MetricTrendEngine.analyze(entries, metric: .bmi, calendar: cal)
-        let waistAnalysis = MetricTrendEngine.analyze(entries, metric: .waist, calendar: cal)
+        let weightAnalysis = BodyMeasurementTrendEngine.analyze(entries.map(\.measurement), metric: .weight, calendar: cal)
+        let fatAnalysis = BodyMeasurementTrendEngine.analyze(entries.map(\.measurement), metric: .bodyFat, calendar: cal)
+        let leanAnalysis = BodyMeasurementTrendEngine.analyze(entries.map(\.measurement), metric: .leanMass, calendar: cal)
+        let bmiAnalysis = BodyMeasurementTrendEngine.analyze(entries.map(\.measurement), metric: .bmi, calendar: cal)
+        let waistAnalysis = BodyMeasurementTrendEngine.analyze(entries.map(\.measurement), metric: .waist, calendar: cal)
 
         // Every dense metric computes all 5 standard periods and non-empty sparklines.
         for analysis in [weightAnalysis, fatAnalysis, leanAnalysis, bmiAnalysis] {
@@ -171,7 +172,7 @@ struct MetricTrendEngineTests {
         let cal = Self.utcCalendar
 
         // Empty input.
-        let empty = MetricTrendEngine.analyze([], metric: .weight, calendar: cal)
+        let empty = BodyMeasurementTrendEngine.analyze([], metric: .weight, calendar: cal)
         #expect(empty.dailyPoints.isEmpty)
         #expect(empty.latestPoint == nil)
         #expect(empty.projected30DayValue == nil)
@@ -179,14 +180,14 @@ struct MetricTrendEngineTests {
         #expect(empty.periods.allSatisfy { $0.delta == nil && $0.sparklinePoints.isEmpty })
 
         // Single day -> no deltas, no projection.
-        let single = MetricTrendEngine.analyze([makeEntry(dayOffset: 0, weightKg: 75.0)], metric: .weight, calendar: cal)
+        let single = BodyMeasurementTrendEngine.analyze([makeEntry(dayOffset: 0, weightKg: 75.0)].map(\.measurement), metric: .weight, calendar: cal)
         #expect(single.dailyPoints.count == 1)
         #expect(single.projected30DayValue == nil)
         #expect(single.periods.allSatisfy { $0.delta == nil })
 
         // 5-day span (days -5...0): 3-day and 7-day fallback (>=4d) exist, 14/30/90-day are nil, projection is nil (<6d).
         let fiveDays: [HealthWeighIn] = (-5...0).map { makeEntry(dayOffset: $0, weightKg: 78.0 - 0.1 * Double($0 + 5)) }
-        let shortAnalysis = MetricTrendEngine.analyze(fiveDays, metric: .weight, calendar: cal)
+        let shortAnalysis = BodyMeasurementTrendEngine.analyze(fiveDays.map(\.measurement), metric: .weight, calendar: cal)
         #expect(shortAnalysis.projected30DayValue == nil)
         #expect(shortAnalysis.periods.first { $0.periodDays == 3 }?.delta != nil)
         #expect(shortAnalysis.periods.first { $0.periodDays == 7 }?.delta != nil)
@@ -196,14 +197,14 @@ struct MetricTrendEngineTests {
 
         // 7-day span (days -7...0): falls back to 7-day period for projection; 30/90-day remain nil.
         let sevenDays: [HealthWeighIn] = (-7...0).map { makeEntry(dayOffset: $0, weightKg: 78.0 - 0.1 * Double($0 + 7)) }
-        let weekAnalysis = MetricTrendEngine.analyze(sevenDays, metric: .weight, calendar: cal)
+        let weekAnalysis = BodyMeasurementTrendEngine.analyze(sevenDays.map(\.measurement), metric: .weight, calendar: cal)
         #expect(weekAnalysis.projected30DayValue != nil)
         #expect(weekAnalysis.periods.first { $0.periodDays == 30 }?.delta == nil)
         #expect(weekAnalysis.periods.first { $0.periodDays == 90 }?.delta == nil)
 
         // 14-day span (days -14...0): falls back to 14-day period for projection; 30/90-day remain nil.
         let fourteenDays: [HealthWeighIn] = (-14...0).map { makeEntry(dayOffset: $0, weightKg: 78.0 - 0.05 * Double($0 + 14)) }
-        let twoWeekAnalysis = MetricTrendEngine.analyze(fourteenDays, metric: .weight, calendar: cal)
+        let twoWeekAnalysis = BodyMeasurementTrendEngine.analyze(fourteenDays.map(\.measurement), metric: .weight, calendar: cal)
         #expect(twoWeekAnalysis.projected30DayValue != nil)
         #expect(twoWeekAnalysis.periods.first { $0.periodDays == 30 }?.delta == nil)
 
@@ -212,7 +213,7 @@ struct MetricTrendEngineTests {
             makeEntry(dayOffset: -7, weightKg: 100.0),
             makeEntry(dayOffset: 0, weightKg: 25.0)
         ]
-        let glitchAnalysis = MetricTrendEngine.analyze(glitch, metric: .weight, calendar: cal)
+        let glitchAnalysis = BodyMeasurementTrendEngine.analyze(glitch.map(\.measurement), metric: .weight, calendar: cal)
         #expect(glitchAnalysis.projected30DayValue == ChartMetric.weight.physiologicalBounds.lowerBound)
     }
 
@@ -254,7 +255,7 @@ struct MetricTrendEngineTests {
             let jitter = (offset % 2 == 0) ? 0.04 : -0.04
             return makeEntry(dayOffset: offset, weightKg: 78.0 + jitter)
         }
-        let plateau = MetricTrendEngine.analyze(plateauEntries, metric: .weight, calendar: cal)
+        let plateau = BodyMeasurementTrendEngine.analyze(plateauEntries.map(\.measurement), metric: .weight, calendar: cal)
         #expect(plateau.overallDirection == .steady)
 
         let reversalEntries: [HealthWeighIn] = (-36...0).map { offset in
@@ -268,7 +269,7 @@ struct MetricTrendEngineTests {
             }
             return makeEntry(dayOffset: offset, weightKg: w)
         }
-        let reversal = MetricTrendEngine.analyze(reversalEntries, metric: .weight, calendar: cal)
+        let reversal = BodyMeasurementTrendEngine.analyze(reversalEntries.map(\.measurement), metric: .weight, calendar: cal)
         #expect(reversal.overallDirection == .increasing)
     }
 
@@ -278,7 +279,7 @@ struct MetricTrendEngineTests {
         let mediumEntries: [HealthWeighIn] = (-74...0).map { offset in
             makeEntry(dayOffset: offset, weightKg: 78.0 + Double(offset) * 0.02)
         }
-        let medium = MetricTrendEngine.analyze(mediumEntries, metric: .weight, calendar: cal)
+        let medium = BodyMeasurementTrendEngine.analyze(mediumEntries.map(\.measurement), metric: .weight, calendar: cal)
 
         let page0 = medium.window(for: .thirtyDays, pageOffset: 0, calendar: cal)
         #expect(page0.points.count == 31) // inclusive [latest - 30, latest]
@@ -308,7 +309,7 @@ struct MetricTrendEngineTests {
         let longEntries: [HealthWeighIn] = stride(from: -600, through: 0, by: 2).map { offset in
             makeEntry(dayOffset: offset, weightKg: 80.0 - Double(offset + 600) * 0.005)
         }
-        let longAnalysis = MetricTrendEngine.analyze(longEntries, metric: .weight, calendar: cal)
+        let longAnalysis = BodyMeasurementTrendEngine.analyze(longEntries.map(\.measurement), metric: .weight, calendar: cal)
 
         let allWindow = longAnalysis.window(for: .all, pageOffset: 0, calendar: cal)
         #expect(allWindow.isDownsampled)
@@ -334,7 +335,7 @@ struct MetricTrendEngineTests {
             makeEntry(dayOffset: -1, weightKg: 78.2),
             makeEntry(dayOffset: 0, weightKg: 78.0)
         ]
-        let analysis = MetricTrendEngine.analyze(entries, metric: .weight, calendar: cal)
+        let analysis = BodyMeasurementTrendEngine.analyze(entries.map(\.measurement), metric: .weight, calendar: cal)
         #expect(analysis.periods.allSatisfy { $0.delta == nil && $0.direction == nil })
         #expect(analysis.projected30DayValue == nil)
     }

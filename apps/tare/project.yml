@@ -37,6 +37,8 @@ targets:
     dependencies:
       - package: BulkheadCore
         product: BulkheadCore
+      - package: BulkheadCore
+        product: BulkheadSignals
       - package: BulkheadUI
         product: BulkheadUI
     entitlements:
@@ -48,6 +50,9 @@ targets:
       path: Info.plist
       properties:
         CFBundleDisplayName: Tare
+        CFBundleURLTypes:
+          - CFBundleURLName: $(PRODUCT_BUNDLE_IDENTIFIER)
+            CFBundleURLSchemes: [tare]
         CFBundleShortVersionString: $(MARKETING_VERSION)
         CFBundleVersion: $(CURRENT_PROJECT_VERSION)
         ITSAppUsesNonExemptEncryption: false
@@ -80,6 +85,8 @@ targets:
       - target: Tare
       - package: BulkheadCore
         product: BulkheadCore
+      - package: BulkheadCore
+        product: BulkheadSignals
       - package: BulkheadUI
         product: BulkheadUI
     settings:
