@@ -65,7 +65,18 @@ final class BallastAppState {
     var morningBrief: BallastMorningBrief?
     var syncStatus: SyncStatusRecord = SyncStatusRecord()
     var recentWorkouts: [WorkoutDeltaRecord] = []
-    var latestDailySummary: DailyHealthSummary?
+    var healthNutrition: NutritionSummary?
+    private(set) var hrvHistory: [Double?] = []
+    private(set) var restingHistory: [Double?] = []
+    private(set) var reportRevision = 0
+    private(set) var journalReadError: String?
+    private var entriesRevision: Int?
+    var canEditHabits: Bool { entriesRevision == reportRevision && features.recovery && config.scopes.journal }
+    var journalLoaded: Bool { journalRevision == reportRevision }
+    private(set) var trendsUnavailable = false
+    private var journalRevision: Int?
+    private var trendsRevision: Int?
+    private var loadingFeatures = false
     private(set) var healthSetup: HealthSetup?
     private(set) var healthError: String?
     private(set) var snapshotError: String?
@@ -98,8 +109,7 @@ final class BallastAppState {
     var scheduledWatchPlans: [ScheduledWatchPlanSummary] = []
     var trainingError: String?
     var trainingSchedule: [TrainingSession] {
-        TrainingSession.schedule(entries: training.entries.filter { features.allows($0.slot) },
-                                 watch: features.running ? scheduledWatchPlans : [])
+        TrainingSession.upcomingSchedule(entries: training.entries, watch: scheduledWatchPlans, features: features)
     }
 
     // Webhook settings (non-secret fields only)
@@ -128,12 +138,14 @@ final class BallastAppState {
     private var trendsWindowDays: Int = 30
     private var snapshotRead = 0
 
-    init() {
+    nonisolated static func resolveStorage() -> (url: URL, isICloudBacked: Bool) {
+        let bundleID = Bundle.main.bundleIdentifier ?? "studio.bulkhead.dev.ballast"
+        return CoordinatedContainerFileStore.resolveDefaultContainerURL(ubiquityContainerIdentifier: "iCloud.\(bundleID)")
+    }
+
+    init(resolved: (url: URL, isICloudBacked: Bool) = BallastAppState.resolveStorage()) {
         let bundleID = Bundle.main.bundleIdentifier ?? "studio.bulkhead.dev.ballast"
         let ubiquityID = "iCloud.\(bundleID)"
-        let resolved = CoordinatedContainerFileStore.resolveDefaultContainerURL(
-            ubiquityContainerIdentifier: ubiquityID
-        )
         self.containerURL = resolved.url
         self.isICloudContainer = resolved.isICloudBacked
         self.containerStore = CoordinatedContainerFileStore(rootURL: resolved.url)
@@ -179,7 +191,10 @@ final class BallastAppState {
     func bootstrap() async {
         guard !didBootstrap else { return }
         didBootstrap = true
-        config = (try? commandRouter.getConfig()) ?? BallastConfig()
+        let router = commandRouter
+        if let stored = await Task.detached(priority: .userInitiated, operation: { try? router.getConfig() }).value {
+            config = stored
+        }
         if let data = UserDefaults.standard.data(forKey: "ballast.features"),
            let local = try? JSONDecoder().decode(BallastFeatures.self, from: data), local.active {
             features = local
@@ -211,6 +226,9 @@ final class BallastAppState {
             recoveryExplanation = nil
             journalEntries = []
             trendsReport = nil
+            entriesRevision = nil
+            journalRevision = nil
+            trendsRevision = nil
             cockpit = nil
         }
         if clearingRuns && !features.training && !config.aiEnabled {
@@ -222,6 +240,8 @@ final class BallastAppState {
     }
 
     private func activateFeatures() async {
+        loadingFeatures = true
+        defer { loadingFeatures = false }
         await healthSource.configure(features: features)
         if !features.usesHealthSummary { BallastAppDelegate.cancelBackgroundRefresh() }
         NutritionRuntime.setEnabled(features.nutrition == .points, agentsEnabled: config.aiEnabled)
@@ -234,12 +254,13 @@ final class BallastAppState {
         if !config.scopes.privateWebhooks || !features.training {
             await webhookDispatcher.updateConfiguration(.init())
         } else { await webhookDispatcher.updateConfiguration(Self.loadWebhookConfiguration(keychain)) }
-        if features.usesHealthSummary { await restoreHealth() }
+        async let health: Void = restoreSelectedHealth()
         if features.training || config.aiEnabled { await refreshTraining() }
         if features.strength {
             await LiftHealthRecorder.shared.restore(in: training)
             if training.entries.contains(where: { $0.lift?.active == true }) { selectedTab = .train }
         }
+        await health
         if config.aiEnabled && isICloudContainer {
             cloudKitResult = await cloudKitCoordinator.ensurePrivateSubscription()
             await syncEngine.setCloudKitSubscriptionActive(cloudKitResult.state == .active)
@@ -248,19 +269,25 @@ final class BallastAppState {
         drainReviews()
     }
 
+    private func restoreSelectedHealth() async {
+        if features.usesHealthSummary { await restoreHealth() }
+    }
+
     private func restoreHealth() async {
         healthSetup = nil
         waitingForUnlock = false
         healthError = nil
+        async let firstDisplay: Void = refreshLocalSnapshot()
         let setup = await syncEngine.resumeObserversIfConnected { [weak self] result in
             await self?.refreshAfterObserver(result)
         }
         if setup == .firstRequest { healthSetup = setup }
-        await refreshLocalSnapshot()
+        await firstDisplay
         guard healthSetup == nil else { return }
         healthSetup = setup
         // One bounded recovery on launch. No consent request, dietary writes or polling.
-        if setup == .reviewed && !hasDailyData && !isSyncing && snapshotError == nil {
+        if setup == .reviewed && !hasDailyData && !isSyncing && snapshotError == nil &&
+            (features.recovery || (features.nutrition == .health && healthNutrition == nil)) {
             isSyncing = true
             defer { isSyncing = false }
             do {
@@ -285,7 +312,7 @@ final class BallastAppState {
     private func refreshAfterObserver(_ result: SyncRunOutcome) async {
         recordHealthResult(result)
         guard UIApplication.shared.applicationState == .active else { return }
-        await refreshLocalSnapshot()
+        await refreshAfterSync()
     }
 
     private func recordHealthResult(_ outcome: SyncRunOutcome) {
@@ -302,13 +329,15 @@ final class BallastAppState {
     }
 
     func onBecomeActive() async {
-        guard ready, UserDefaults.standard.bool(forKey: "ballast.hasSeenWelcome") else { return }
-        if let current = try? commandRouter.getConfig() {
+        guard ready, !loadingFeatures, UserDefaults.standard.bool(forKey: "ballast.hasSeenWelcome") else { return }
+        let router = commandRouter
+        let startingConfig = config
+        if let current = await Task.detached(priority: .userInitiated, operation: { try? router.getConfig() }).value, config == startingConfig {
             if !current.scopes.privateWebhooks && config.scopes.privateWebhooks {
                 webhookEnabled = false
                 await webhookDispatcher.updateConfiguration(.init())
             }
-            config = current
+            if config != current { config = current }
         }
         if features.scale { await ScaleRuntime.becameActive() }
         if features.nutrition == .points { NutritionRuntime.reconcile() }
@@ -322,10 +351,12 @@ final class BallastAppState {
         if await consumeAgentSync() { return }
         if let outcome = await syncEngine.retryIfNeededOnUnlock() {
             recordHealthResult(outcome)
+            await refreshAfterSync()
         } else {
+            async let display: Void = refreshLocalSnapshot()
             await refreshTraining()
+            await display
         }
-        await refreshLocalSnapshot()
         pendingWebhookCount = await webhookDispatcher.pendingDeliveries().count
     }
 
@@ -336,13 +367,13 @@ final class BallastAppState {
         if healthSetup == .locked { await restoreHealth(); return }
         guard let outcome = await syncEngine.retryIfNeededOnUnlock() else { return }
         recordHealthResult(outcome)
-        await refreshLocalSnapshot()
+        await refreshAfterSync()
     }
 
     func performBackgroundRefresh() async {
         guard ready, features.usesHealthSummary, UserDefaults.standard.bool(forKey: "ballast.hasSeenWelcome") else { return }
         recordHealthResult(await syncEngine.syncNow(dailyLookbackDays: nil, preferBackgroundWebhook: true))
-        await refreshLocalSnapshot()
+        if UIApplication.shared.applicationState == .active { await refreshAfterSync() }
     }
 
     func handleRemoteNotification(userInfo: [AnyHashable: Any]) async -> Bool {
@@ -423,8 +454,8 @@ final class BallastAppState {
         } else {
             statusMessage = "Synced \(outcome.syncedWorkouts.count) new workouts · \(outcome.syncedDailySummaries.count) days"
         }
-        await refreshLocalSnapshot()
-        if !hasDailyData && !outcome.deferredUntilUnlock && outcome.status.lastError == nil {
+        await refreshAfterSync()
+        if features.recovery && !hasDailyData && !outcome.deferredUntilUnlock && outcome.status.lastError == nil {
             statusMessage = "No data available yet. Check Ballast’s access in the Health app."
         }
         pendingWebhookCount = await webhookDispatcher.pendingDeliveries().count
@@ -444,8 +475,10 @@ final class BallastAppState {
                 }
                 await webhookDispatcher.updateConfiguration(.init())
             }
-            if features.usesHealthSummary { await refreshLocalSnapshot() }
-            else if config.aiEnabled { await readTraining() }
+            if patch.healthspanScope != nil || patch.bodyOutlierDiscovery != nil || patch.vitalsOutlierDiscovery != nil ||
+                patch.sleepGoalHours != nil || patch.maxHeartRateBPM != nil || patch.journalScope != nil {
+                await refreshLocalSnapshot()
+            } else if config.aiEnabled { await readTraining() }
             statusMessage = "Ballast configuration saved"
         } catch {
             statusMessage = error.localizedDescription
@@ -453,24 +486,70 @@ final class BallastAppState {
     }
 
     func reloadTrends(days: Int) async {
-        trendsWindowDays = max(7, days)
+        guard features.recovery, trendsRevision != reportRevision || days != trendsWindowDays else { return }
+        let version = reportRevision
+        trendsRevision = nil
+        trendsWindowDays = days
         let router = commandRouter
         let report = await Task.detached(priority: .userInitiated) {
             try? router.trends(days: days)
         }.value
-        guard days == trendsWindowDays, let report, report.vitals == nil || config.vitalsOutlierDiscovery else { return }
+        guard !Task.isCancelled, version == reportRevision, days == trendsWindowDays, features.recovery else { return }
         trendsReport = report
+        trendsUnavailable = report == nil
+        if report != nil { trendsRevision = version }
+    }
+
+    func loadJournal() async {
+        guard features.recovery, config.scopes.journal, journalRevision != reportRevision else { return }
+        let version = reportRevision
+        let router = commandRouter
+        let points = features.nutrition == .points
+        journalReadError = nil
+        do {
+            let entries = try await Task.detached(priority: .userInitiated) {
+                try router.journalEntries(days: 60, includeGram: points)
+            }.value
+            guard !Task.isCancelled, version == reportRevision, config.scopes.journal else { return }
+            journalEntries = entries
+            entriesRevision = version
+        } catch {
+            guard !Task.isCancelled, version == reportRevision else { return }
+            entriesRevision = nil
+            journalReadError = "Couldn’t read your habits. Your saved entries are unchanged."
+            return
+        }
+        let effects = await Task.detached(priority: .utility) {
+            ((try? router.journalImpacts(days: 90, includeGram: points)) ?? [],
+             (try? router.weightTagImpacts(days: 90, includeGram: points)) ?? [])
+        }.value
+        guard !Task.isCancelled, version == reportRevision, config.scopes.journal else { return }
+        journalImpacts = effects.0
+        weightTagImpacts = effects.1
+        journalRevision = version
     }
 
     func logJournalQuickInput(_ text: String) async throws {
         let day = BulkheadHealthCodec.dayString(from: Date())
         let tags = BallastAIService.deterministicKeywordTags(from: text)
-        _ = try commandRouter.logJournalEntry(day: day, tags: tags, note: text, mergeExisting: true)
+        let router = commandRouter
+        _ = try await Task.detached(priority: .userInitiated) {
+            try router.logJournalEntry(day: day, tags: tags, note: text, mergeExisting: true)
+        }.value
         await refreshLocalSnapshot()
     }
 
     func toggleJournalTag(_ tag: String) async throws {
-        try commandRouter.toggleJournalTag(tag)
+        guard canEditHabits else { throw CocoaError(.fileReadUnknown) }
+        entriesRevision = nil
+        let router = commandRouter
+        do {
+            try await Task.detached(priority: .userInitiated) { try router.toggleJournalTag(tag) }.value
+        } catch {
+            journalRevision = nil
+            await loadJournal()
+            throw error
+        }
         await refreshLocalSnapshot()
     }
 
@@ -562,9 +641,7 @@ final class BallastAppState {
 
     func performLift(_ operation: LiftOperation) async throws {
         do {
-            try await inboxProcessor.performLift(operation)
-            let router = commandRouter
-            let snapshot = try await Task.detached(priority: .userInitiated) { try router.trainingCalendar() }.value
+            let snapshot = try await inboxProcessor.performLift(operation)
             if snapshot.revision >= training.revision {
                 calendarRead += 1
                 training = snapshot
@@ -624,9 +701,9 @@ final class BallastAppState {
         let router = commandRouter
         do {
             let snapshot = try await Task.detached(priority: .userInitiated) {
-                (try router.trainingCalendar(), try router.trainingReviewMailbox())
+                try router.trainingReviewSnapshot()
             }.value
-            let auth = await watchScheduler.authorizationState()
+            let auth = features.running ? await watchScheduler.authorizationState() : .notDetermined
             let rows = auth == .authorized ? await watchScheduler.scheduledPlans() : []
             guard generation == calendarRead else { return }
             training = snapshot.0
@@ -715,50 +792,52 @@ final class BallastAppState {
 
     // MARK: - Private Helpers
 
+    // The observer has already processed training requests. Do not re-run the inbox.
+    private func refreshAfterSync() async {
+        async let display: Void = refreshLocalSnapshot()
+        if features.training || config.aiEnabled { await readTraining() }
+        await display
+    }
+
+    // First paint depends on the active features only. Trend and journal windows are
+    // invalidated here, then computed lazily when their views become visible.
     private func refreshLocalSnapshot() async {
         snapshotRead += 1
         let read = snapshotRead
         let store = containerStore
         let router = commandRouter
-        let days = trendsWindowDays
+        let selected = features
+        let startingConfig = config
         let snapshot = await Task.detached(priority: .userInitiated) {
             let status = (try? store.loadSyncStatus()) ?? SyncStatusRecord()
-            let loadedConfig = (try? router.getConfig()) ?? BallastConfig()
-            let workouts = (try? store.loadWorkouts(since: nil, activityType: nil, limit: 25)) ?? []
-            let dailies = (try? store.loadDailySummaries(days: 1, exactDay: nil)) ?? []
-            let cockpitResult = Result { try router.cockpitSnapshot() }
-            let computedExplain = try? router.explainRecovery()
-            let computedTrends = try? router.trends(days: days)
-            let loadedJournal = (try? router.journalEntries(days: 60)) ?? []
-            let computedImpacts = (try? router.journalImpacts(days: 90)) ?? []
-            let weightImpacts = (try? router.weightTagImpacts(days: 90)) ?? []
-            return (status, loadedConfig, workouts, dailies.first, cockpitResult, computedExplain, computedTrends, loadedJournal, computedImpacts, weightImpacts)
+            let loadedConfig = try? router.getConfig()
+            let result = Result { try selected.recovery ? router.todayData(includeGram: selected.nutrition == .points) : nil }
+            let today = try? result.get()
+            let workouts = selected.training
+                ? (today?.recent ?? (try? store.loadWorkouts(since: nil, activityType: nil, limit: 25)) ?? [])
+                : []
+            let nutrition = selected.nutrition == .health
+                ? (today?.cockpit.nutrition ?? (try? store.loadDailySummaries(days: 1, exactDay: nil).first?.nutrition))
+                : nil
+            return (status, loadedConfig, workouts, result, nutrition)
         }.value
-
-        guard read == snapshotRead else { return }
+        guard read == snapshotRead, selected == features else { return }
         syncStatus = snapshot.0
-        config = snapshot.1
-        recentWorkouts = snapshot.2
-        latestDailySummary = snapshot.3
-        switch snapshot.4 {
-        case .success(let loaded):
+        if let current = snapshot.1, config == startingConfig, config != current { config = current }
+        if recentWorkouts != snapshot.2 { recentWorkouts = snapshot.2 }
+        healthNutrition = snapshot.4
+        switch snapshot.3 {
+        case .success(let today):
             snapshotError = nil
-            cockpit = loaded
-        case .failure(let error): snapshotError = error.localizedDescription
+            cockpit = today?.cockpit
+            hrvHistory = today?.hrv ?? []
+            restingHistory = today?.resting ?? []
+            recoveryExplanation = today.map { BallastPhysiologyEngine.explanation(for: $0.cockpit) }
+            morningBrief = today.map { BallastAIService.deterministicMorningBrief(for: $0.cockpit) }
+        case .failure(let error):
+            snapshotError = error.localizedDescription
         }
-        recoveryExplanation = snapshot.5
-        if days == trendsWindowDays { trendsReport = snapshot.6 }
-        journalEntries = snapshot.7
-        journalImpacts = snapshot.8
-        weightTagImpacts = snapshot.9
-
-        if features.training || config.aiEnabled { await readTraining() }
-        if features.recovery, case .success(let computedCockpit) = snapshot.4 {
-            let brief = BallastAIService.deterministicMorningBrief(for: computedCockpit)
-            if read == snapshotRead { morningBrief = brief }
-        } else {
-            morningBrief = nil
-        }
+        reportRevision += 1
     }
 
     private static func loadWebhookConfiguration(_ keychain: any KeychainStore) -> WebhookConfiguration {

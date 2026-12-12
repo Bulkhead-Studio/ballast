@@ -161,3 +161,48 @@ import BulkheadHealth
     #expect(view(.reviewed, error: "Could not read") == .failure("Could not read"))
     #expect(view(.unavailable) != .connect)
 }
+
+@Test func staleWatchPlansNeverResurrectFinishedOrSkippedRuns() throws {
+    let slot = TrainingSlot(day: "2027-09-08", time: "11:15", timeZone: "UTC", title: "Intervals")
+    let date = try #require(slot.date)
+    let row = ScheduledWatchPlanSummary(id: slot.id, displayName: slot.title, activityType: slot.activity,
+                                       scheduledDate: date, isComplete: false)
+    let original = try JSONEncoder().encode(TrainingEntry(slot: slot))
+    let decoder = JSONDecoder()
+    let now = date.addingTimeInterval(-600)
+    for status in [TrainingStatus.planned, .skipped, .cancelled, .completed] {
+        var object = try #require(JSONSerialization.jsonObject(with: original) as? [String: Any])
+        object["status"] = status.rawValue
+        let entry = try decoder.decode(TrainingEntry.self, from: JSONSerialization.data(withJSONObject: object))
+        let rows = TrainingSession.upcomingSchedule(entries: [entry], watch: [row], features: .init())
+        #expect(rows.contains(where: { $0.isUpcoming(at: now) }) == (status == .planned))
+        #expect(TrainingSession.upcomingSchedule(entries: [entry], watch: [row], features: .init(running: false)).isEmpty)
+    }
+}
+
+@MainActor @Test func aCancelledWindowChangeCanBeRetriedWithTheSamePeriod() async throws {
+    let directory = FileManager.default.temporaryDirectory.appending(path: UUID().uuidString)
+    defer { try? FileManager.default.removeItem(at: directory) }
+    let state = BallastAppState(resolved: (directory, false))
+    await state.reloadTrends(days: 30)
+    #expect(state.trendsReport?.daysRequested == 30)
+    let switching = Task { await state.reloadTrends(days: 60) }
+    switching.cancel()
+    await switching.value
+    await state.reloadTrends(days: 60)
+    #expect(state.trendsReport?.daysRequested == 60)
+}
+
+@MainActor @Test func savedHabitsCannotBeToggledBeforeTheJournalLoads() async throws {
+    let directory = FileManager.default.temporaryDirectory.appending(path: UUID().uuidString)
+    defer { try? FileManager.default.removeItem(at: directory) }
+    let state = BallastAppState(resolved: (directory, false))
+    let router = state.commandRouter
+    _ = try router.logJournalEntry(tags: [.init(tag: "caffeine")])
+    #expect(!state.canEditHabits)
+    await #expect(throws: CocoaError.self) { try await state.toggleJournalTag("caffeine") }
+    #expect(try router.journalEntries(days: 1).first?.tags.map(\.tag) == ["caffeine"])
+    await state.loadJournal()
+    #expect(state.canEditHabits)
+    #expect(state.journalEntries.first?.tags.map(\.tag) == ["caffeine"])
+}

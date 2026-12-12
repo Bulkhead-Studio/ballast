@@ -10,11 +10,11 @@ public actor WorkoutInboxProcessor {
     private let scheduler: any WatchWorkoutScheduling
     private let deviceID: UUID?
     private var tail: Task<Void, Never>?
+    private var activeLift: LiftCommit?
 
     private enum Command: Sendable {
         case sync
         case save(TrainingBatch, StrengthLibrary?, Bool)
-        case lift(LiftOperation)
         case watch(WatchBatch)
         case review(UUID, String, Bool, TrainingProposal?)
         case undo(Int)
@@ -40,8 +40,9 @@ public actor WorkoutInboxProcessor {
         _ = try await perform(.save(batch, library, pinNew), now: now)
     }
 
-    public func performLift(_ operation: LiftOperation, now: Date = Date()) async throws {
-        _ = try await perform(.lift(operation), now: now)
+    @discardableResult
+    public func performLift(_ operation: LiftOperation, now: Date = Date()) async throws -> TrainingCalendar {
+        try await serialized { try $0.commitLift(operation, now: now) }
     }
 
     public func receive(_ batch: WatchBatch) async throws {
@@ -85,14 +86,48 @@ public actor WorkoutInboxProcessor {
     }
 
     private func perform(_ command: Command, now: Date) async throws -> InboxSyncReport {
+        try await serialized { try await $0.execute(command, now: now) }
+    }
+
+    private func serialized<T: Sendable>(
+        _ work: @escaping @Sendable (isolated WorkoutInboxProcessor) async throws -> T
+    ) async throws -> T {
         let previous = tail
         let task = Task {
             await previous?.value
             try Task.checkCancellation()
-            return try await execute(command, now: now)
+            return try await work(self)
         }
         tail = Task { _ = await task.result }
         return try await withTaskCancellationHandler { try await task.value } onCancel: { task.cancel() }
+    }
+
+    private func checkOwner(_ calendar: TrainingCalendar) throws {
+        if let owner = calendar.ownerID, owner != deviceID {
+            throw TrainingError.conflict("owner", "Another iPhone manages this schedule. Change the device in Training Options.")
+        }
+    }
+
+    private func commitLift(_ operation: LiftOperation, now: Date) throws -> TrainingCalendar {
+        // Reuse only an exact match for the coordinated file, including grants and ownership.
+        let data = try router.calendarData()
+        if activeLift?.data != data { activeLift = nil }
+        var calendar = try activeLift?.calendar ?? router.decodeCalendar(data)
+        try checkOwner(calendar)
+        guard try router.getConfig().features?.strength != false else { throw TrainingError.sportDisabled }
+        let revision = calendar.revision
+        // Match the calendar's ISO 8601 precision so a relaunch yields the identical set and rest deadline.
+        try calendar.performLift(operation, now: Date(timeIntervalSince1970: floor(now.timeIntervalSince1970)))
+        try Task.checkCancellation()
+        guard calendar.revision != revision else { return calendar }
+        if let entry = calendar.entries.first(where: { $0.id == operation.sessionID }), entry.lift?.matches(entry) == false {
+            throw TrainingError.conflict("lift", "The set log conflicts with its plan. The file was left untouched.")
+        }
+        calendar.ownerID = deviceID
+        let saved = try LiftCommit(calendar, reusing: activeLift)
+        try router.persistLift(saved, replacing: data)
+        activeLift = calendar.entries.contains { $0.lift?.active == true } ? saved : nil
+        return calendar
     }
 
     private func grantOwner(_ agentID: String, enabling: Bool) throws -> UUID {
@@ -121,26 +156,19 @@ public actor WorkoutInboxProcessor {
             calendar.agentGrants = nil
             calendar.statusAccessGrantedAt = nil
             calendar.revision += 1
-        } else if let owner = calendar.ownerID, owner != deviceID {
-            throw TrainingError.conflict("owner", "Another iPhone manages this schedule. Change the device in Training Options.")
+        } else {
+            try checkOwner(calendar)
         }
-        // A set confirmation has no Watch scheduling or inbox side effects.
-        switch command {
-        case .watch, .lift:
+        if case .watch(let batch) = command {
             // A previous reservation is still owned by that wrist after a switch change.
             // receive checks the original execution, device and contiguous event positions.
-            if case .watch(let batch) = command { try calendar.receive(batch) }
-            if case .lift(let operation) = command {
-                guard try router.getConfig().features?.strength != false else { throw TrainingError.sportDisabled }
-                try calendar.performLift(operation, now: now)
-            }
+            try calendar.receive(batch)
             try Task.checkCancellation()
             if calendar != initial {
                 calendar.ownerID = deviceID
                 try router.persist(calendar)
             }
             return InboxSyncReport()
-        default: break
         }
         // INVARIANT: Changing agent access never processes a proposal or schedules a workout.
         if case .agentGrant(let agentID, let grant) = command {
@@ -237,7 +265,7 @@ public actor WorkoutInboxProcessor {
                 }
             }
             calendar.grant = grant
-        case .sync, .claim, .lift, .watch, .statusAccess, .agentGrant: break
+        case .sync, .claim, .watch, .statusAccess, .agentGrant: break
         }
 
         var resolved: [UUID] = []

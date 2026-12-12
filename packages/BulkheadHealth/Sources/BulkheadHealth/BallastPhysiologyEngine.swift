@@ -714,11 +714,6 @@ public struct BallastPhysiologyEngine: Sendable {
     ) -> BallastCockpitSnapshot {
         let summariesThroughTarget = dailySummaries.filter { $0.day <= targetDay }.sorted { $0.day < $1.day }
         let targetSummary = summariesThroughTarget.last { $0.day == targetDay }
-        let trailing60 = Array(summariesThroughTarget.prefix { $0.day < targetDay }.suffix(60))
-        let calibration = vitalsOutlierDiscovery
-            ? BallastVitalsTrendEngine(ending: targetDay, includingEndDay: false, ascending: summariesThroughTarget)?.calibration()
-            : nil
-
         var calendar = Calendar(identifier: .gregorian)
         calendar.timeZone = timeZone
         let nextDay = BulkheadHealthCodec.date(fromDayString: targetDay, timeZone: timeZone)
@@ -727,6 +722,83 @@ public struct BallastPhysiologyEngine: Sendable {
         let workoutsByDay = Dictionary(grouping: workoutsThroughTarget) { workout in
             BulkheadHealthCodec.dayString(from: workout.start, timeZone: timeZone)
         }
+
+        let scores = dailyScores(targetDay: targetDay, through: summariesThroughTarget, workoutsByDay: workoutsByDay)
+        let trailing60 = scores.previous
+        let sleepAssessment = scores.sleep
+        let recoveryAssessment = scores.recovery
+        let strainAssessment = scores.strain
+        let restingHRRef = scores.restingHR
+        let dayWorkouts = workoutsByDay[targetDay] ?? []
+        let stressAssessment = evaluateDaytimeStress(
+            recovery: targetSummary?.recovery,
+            restingHRBaseline: restingHRRef,
+            hrvBaseline: RobustBaseline.compute(
+                metric: "hrv_sdnn",
+                values: trailing60.compactMap { $0.recovery?.hrvSDNNMs },
+                minSigmaFloor: 8.0
+            )
+        )
+
+        let energyBank = evaluateEnergyBank(
+            recoveryScore: recoveryAssessment?.score,
+            sleepScore: sleepAssessment?.score,
+            strainScore: strainAssessment.score,
+            stressScore: stressAssessment?.score
+        )
+
+        let healthspan = includeHealthspan
+            ? evaluateHealthspan(allAscendingSummaries: summariesThroughTarget)
+            : nil
+
+        let dayJournal = journalEntries.first { $0.day == targetDay }
+        let timeline = buildTimeline(
+            day: targetDay,
+            summary: targetSummary,
+            workouts: dayWorkouts,
+            journal: dayJournal
+        )
+        let prs = computeCardioPersonalRecords(workouts: workoutsThroughTarget)
+
+        return BallastCockpitSnapshot(
+            day: targetDay,
+            generatedAt: generatedAt,
+            baselineDaysUsed: trailing60.count,
+            recovery: recoveryAssessment,
+            sleep: sleepAssessment,
+            strain: strainAssessment,
+            stress: stressAssessment,
+            energyBank: energyBank,
+            healthMonitor: scores.monitor,
+            healthspan: healthspan,
+            bodyComposition: targetSummary?.bodyComposition,
+            nutrition: targetSummary?.nutrition,
+            timeline: timeline,
+            personalRecords: prs,
+            limitedAccessWarning: limitedAccessWarning,
+            vitalsBaselines: scores.baselines
+        )
+    }
+
+    // INVARIANT: A past score only sees summaries through that day. Use day-keyed
+    // workouts so the series shares one index without importing future load.
+    struct DayScores {
+        let previous: [DailyHealthSummary]
+        let sleep: SleepAssessment?
+        let recovery: RecoveryAssessment?
+        let strain: StrainAssessment
+        let monitor: HealthMonitorReport
+        let baselines: [VitalsBaseline]?
+        let restingHR: Double
+    }
+
+    func dailyScores(targetDay: String, through summariesThroughTarget: [DailyHealthSummary],
+                     workoutsByDay: [String: [WorkoutDeltaRecord]]) -> DayScores {
+        let targetSummary = summariesThroughTarget.last { $0.day == targetDay }
+        let trailing60 = Array(summariesThroughTarget.prefix { $0.day < targetDay }.suffix(60))
+        let calibration = vitalsOutlierDiscovery
+            ? BallastVitalsTrendEngine(ending: targetDay, includingEndDay: false, ascending: summariesThroughTarget)?.calibration()
+            : nil
 
         let rhrBaseline = RobustBaseline.compute(
             metric: "resting_heart_rate",
@@ -788,54 +860,9 @@ public struct BallastPhysiologyEngine: Sendable {
             acwr: acwrAssessment
         )
 
-        let stressAssessment = evaluateDaytimeStress(
-            recovery: targetSummary?.recovery,
-            restingHRBaseline: restingHRRef,
-            hrvBaseline: RobustBaseline.compute(
-                metric: "hrv_sdnn",
-                values: trailing60.compactMap { $0.recovery?.hrvSDNNMs },
-                minSigmaFloor: 8.0
-            )
-        )
-
-        let energyBank = evaluateEnergyBank(
-            recoveryScore: recoveryAssessment?.score,
-            sleepScore: sleepAssessment?.score,
-            strainScore: strainAssessment.score,
-            stressScore: stressAssessment?.score
-        )
-
-        let healthspan = includeHealthspan
-            ? evaluateHealthspan(allAscendingSummaries: summariesThroughTarget)
-            : nil
-
-        let dayJournal = journalEntries.first { $0.day == targetDay }
-        let timeline = buildTimeline(
-            day: targetDay,
-            summary: targetSummary,
-            workouts: dayWorkouts,
-            journal: dayJournal
-        )
-        let prs = computeCardioPersonalRecords(workouts: workoutsThroughTarget)
-
-        return BallastCockpitSnapshot(
-            day: targetDay,
-            generatedAt: generatedAt,
-            baselineDaysUsed: trailing60.count,
-            recovery: recoveryAssessment,
-            sleep: sleepAssessment,
-            strain: strainAssessment,
-            stress: stressAssessment,
-            energyBank: energyBank,
-            healthMonitor: healthMonitor,
-            healthspan: healthspan,
-            bodyComposition: targetSummary?.bodyComposition,
-            nutrition: targetSummary?.nutrition,
-            timeline: timeline,
-            personalRecords: prs,
-            limitedAccessWarning: limitedAccessWarning,
-            vitalsBaselines: calibration?.details
-        )
+        return DayScores(previous: trailing60, sleep: sleepAssessment, recovery: recoveryAssessment,
+                         strain: strainAssessment, monitor: healthMonitor, baselines: calibration?.details,
+                         restingHR: restingHRRef)
     }
 
     public func explainRecovery(
@@ -849,6 +876,11 @@ public struct BallastPhysiologyEngine: Sendable {
             workouts: workouts,
             includeHealthspan: false
         )
+        return Self.explanation(for: cockpit)
+    }
+
+    public static func explanation(for cockpit: BallastCockpitSnapshot) -> RecoveryExplanation {
+        let targetDay = cockpit.day
         let headline: String
         if let rec = cockpit.recovery {
             let topDriver = rec.drivers.max { abs($0.impactPoints) < abs($1.impactPoints) }
@@ -882,13 +914,10 @@ public struct BallastPhysiologyEngine: Sendable {
         let sortedAscending = dailySummaries.sorted { $0.day < $1.day }
         let windowCount = max(1, days)
         let targetDays = Array(sortedAscending.suffix(windowCount))
+        let workoutsByDay = Dictionary(grouping: workouts) { BulkheadHealthCodec.dayString(from: $0.start, timeZone: timeZone) }
         let points: [DailyTrendPoint] = targetDays.map { summary in
-            let cockpit = evaluateCockpit(
-                targetDay: summary.day,
-                dailySummaries: sortedAscending,
-                workouts: workouts,
-                includeHealthspan: false
-            )
+            let cockpit = dailyScores(targetDay: summary.day,
+                through: Array(sortedAscending.prefix { $0.day <= summary.day }), workoutsByDay: workoutsByDay)
             return DailyTrendPoint(
                 day: summary.day,
                 recoveryScore: cockpit.recovery?.score,
@@ -908,7 +937,6 @@ public struct BallastPhysiologyEngine: Sendable {
         } : nil
         let prs = computeCardioPersonalRecords(workouts: workouts)
         let sri = SleepRegularityCalculator.computePhillipsSRI(summaries: sortedAscending, windowDays: 14, timeZone: timeZone)
-        let workoutsByDay = Dictionary(grouping: workouts) { BulkheadHealthCodec.dayString(from: $0.start, timeZone: timeZone) }
         let rhrRef = RobustBaseline.compute(
             metric: "resting_heart_rate",
             values: sortedAscending.suffix(60).compactMap { $0.recovery?.restingHeartRateBPM },

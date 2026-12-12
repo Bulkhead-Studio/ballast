@@ -325,37 +325,78 @@ struct TrainView: View {
     }
 
     @ViewBuilder private var weekContents: some View {
-        let groups = Dictionary(grouping: visibleEntries, by: { $0.slot.day })
-        if groups.isEmpty {
-            Section {
+        let visible = week.days
+        let entries = visibleEntries
+        let groups = Dictionary(grouping: entries, by: { $0.slot.day })
+        let current = today
+        Section {
+            HStack(spacing: 4) {
+                ForEach(visible, id: \.self) { key in
+                    dayMenu(key, sessions: groups[key] ?? [], current: current == key)
+                }
+            }
+            .listRowInsets(EdgeInsets(top: 0, leading: 0, bottom: 8, trailing: 0))
+            .listRowBackground(Color.clear)
+            .listRowSeparator(.hidden)
+            ForEach(entries) { entry in
+                NavigationLink(value: entry.id) { sessionLabel(entry) }
+            }
+            if entries.isEmpty {
                 if state.ownsCalendar {
                     Menu("Add to This Week", systemImage: "plus.circle") { addActions }
                 } else {
                     Text("No sessions this week").foregroundStyle(.secondary)
                 }
+                let chosen = program?.id
                 if let next = state.training.entries.filter({
-                    $0.status == .planned && enabled($0.slot) && $0.slot.day > week.days[6] && (program == nil || $0.slot.programID == programID)
+                    $0.status == .planned && enabled($0.slot) && $0.slot.day > visible[6] &&
+                        (chosen == nil || $0.slot.programID == chosen)
                 }).min(by: { $0.slot.day < $1.slot.day }) {
                     Button("Next session · \(next.slot.day.trainDateLabel)") { selectedDay = next.slot.day }
                 }
             }
         }
-        if !groups.isEmpty {
-            Section {
-                ForEach(week.days, id: \.self) { day in
-                    if let sessions = groups[day] {
-                        ForEach(sessions) { entry in
-                            NavigationLink(value: entry.id) { sessionLabel(entry) }
-                        }
+    }
+
+    private func dayMenu(_ key: String, sessions: [TrainingEntry], current: Bool) -> some View {
+        let date = TrainWeek.date(key)
+        let workout = sessions.first { $0.status == .planned } ?? sessions.first
+        return Menu {
+            ForEach(sessions) { entry in
+                Button(entry.slot.title, systemImage: trainingIcon(for: entry.slot.activity)) { path.append(entry.id) }
+            }
+            if state.ownsCalendar {
+                if state.features.strength { Button("New Strength Session", systemImage: "dumbbell") { add(lift: true, day: key) } }
+                if state.features.running { Button("New Run", systemImage: "figure.run") { add(lift: false, day: key) } }
+            }
+        } label: {
+            VStack(spacing: 6) {
+                Text(date, format: Date.FormatStyle(calendar: TrainWeek.calendar, timeZone: .gmt).weekday(.narrow))
+                    .font(.caption.weight(.semibold)).foregroundStyle(.secondary)
+                Text(date, format: Date.FormatStyle(calendar: TrainWeek.calendar, timeZone: .gmt).day())
+                    .font(.system(.headline, design: .rounded)).monospacedDigit()
+                Group {
+                    if let workout {
+                        Image(systemName: workout.status == .completed ? "checkmark.circle.fill" :
+                                (workout.status == .skipped ? "forward.end.fill" : trainingIcon(for: workout.slot.activity)))
+                            .foregroundStyle(workout.slot.isStrength && workout.status != .completed
+                                ? BulkheadPalette.marineBrass : BulkheadPalette.gaugeEmerald)
                     } else {
-                        HStack(spacing: 12) {
-                            dayLabel(day)
-                            Text("Rest").font(.subheadline).foregroundStyle(.secondary).padding(.leading, 35)
-                        }
+                        Image(systemName: "minus").foregroundStyle(.tertiary)
                     }
                 }
+                .font(.caption.bold()).frame(height: 16)
             }
+            .dynamicTypeSize(...DynamicTypeSize.xLarge)
+            .frame(maxWidth: .infinity).padding(.vertical, 9)
+            .background(current ? BulkheadPalette.gaugeEmerald.opacity(0.17) : Color(uiColor: .secondarySystemGroupedBackground),
+                        in: .capsule)
+            .overlay { if current { Capsule().strokeBorder(BulkheadPalette.gaugeEmerald.opacity(0.8)) } }
         }
+        .tint(.primary)
+        .buttonStyle(.borderless)
+        .accessibilityLabel(key.trainWeekdayLabel)
+        .accessibilityValue(sessions.isEmpty ? "Rest" : "\(sessions.count) sessions")
     }
 
     private func dayLabel(_ day: String) -> some View {
@@ -425,9 +466,9 @@ struct TrainView: View {
 
     private var defaultDay: String { week.days.contains(today) ? today : week.days[0] }
 
-    private func add(lift: Bool) {
+    private func add(lift: Bool, day: String? = nil) {
         newSlot = TrainingSlot(
-            programID: program?.id, day: defaultDay, timeZone: program?.timeZone ?? TimeZone.current.identifier,
+            programID: program?.id, day: day ?? defaultDay, timeZone: program?.timeZone ?? TimeZone.current.identifier,
             title: lift ? "Strength" : "Run", activity: lift ? "strength_training" : "running",
             goal: lift ? nil : PlannedWorkoutStep(goalKind: .timeSeconds, goalValue: 1800)
         )

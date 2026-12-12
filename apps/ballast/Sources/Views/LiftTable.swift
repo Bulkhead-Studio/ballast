@@ -38,6 +38,9 @@ struct LiftBlock: Identifiable {
     let index: Int
     let exercise: StrengthExercise
     var lines: [LiftLine]
+    var live: StrengthExercise?
+    var groupLabel: String?
+    var joinsNext = false
     var id: String { "\(index)-\(exercise.variantID ?? exercise.name)-\(exercise.stationID?.uuidString ?? "")-\(exercise.unit)-\(exercise.pairTotal == true)" }
 
     static func make(_ log: LiftRecord, remaining: [LiftTarget]) -> [LiftBlock] {
@@ -63,11 +66,25 @@ struct LiftBlock: Identifiable {
             guard let group = exercises[block.index].group, !group.isEmpty else { return (position, position) }
             return (order.firstIndex { exercises[$0].group == group } ?? position, position)
         }
-        return blocks.sorted { rank($0) < rank($1) }
+        blocks.sort { rank($0) < rank($1) }
+        for i in blocks.indices {
+            let index = blocks[i].index
+            let active = exercises[index]
+            if log.active, log.owner == .phone, LiftBlock(index: index, exercise: active, lines: []).id == blocks[i].id {
+                blocks[i].live = active
+            }
+            guard let group = active.group, !group.isEmpty else { continue }
+            let members = order.filter { exercises[$0].group == group }
+            guard members.count > 1, let offset = members.firstIndex(of: index) else { continue }
+            blocks[i].groupLabel = "\(group)\(offset + 1)"
+            if i > 0, exercises[blocks[i - 1].index].group == group { blocks[i - 1].joinsNext = true }
+        }
+        return blocks
     }
 }
 
 struct LiftTable: View {
+    static let spacing: CGFloat = 12
     let block: LiftBlock
     let log: LiftRecord
     let next: LiftTarget?
@@ -86,18 +103,6 @@ struct LiftTable: View {
     private var ink: Color { BulkheadPalette.gaugeEmerald }
     private var current: Bool { block.lines.contains { $0.target != nil && $0.target?.id == next?.id } }
     private var readOnly: Bool { log.owner == .watch }
-    private var live: StrengthExercise? {
-        guard log.active, !readOnly else { return nil }
-        let active = log.liveExercises[block.index]
-        return LiftBlock(index: block.index, exercise: active, lines: []).id == block.id ? active : nil
-    }
-    private var groupLabel: String? {
-        let exercises = log.liveExercises
-        guard let group = exercises[block.index].group, !group.isEmpty else { return nil }
-        let order = log.executionOrder.filter { exercises[$0].group == group }
-        guard order.count > 1, let offset = order.firstIndex(of: block.index) else { return nil }
-        return "\(group)\(offset + 1)"
-    }
 
     var body: some View {
         let previous = calendar.previousWork(for: exercise, excluding: sessionID)
@@ -115,16 +120,21 @@ struct LiftTable: View {
                             .font(.footnote).foregroundStyle(.secondary).padding(.horizontal).padding(.bottom, 8)
                     }
                 }
-                .background(active ? ink.opacity(0.10) : Color.clear, in: .rect(cornerRadius: 18))
+                .background {
+                    if active {
+                        RoundedRectangle(cornerRadius: 14, style: .continuous)
+                            .fill(ink.opacity(0.15)).padding(.horizontal, 5)
+                    }
+                }
                 .id(line.id)
             }
-            if let live, live.sets < 100 {
+            if let live = block.live, live.sets < 100 {
                 Button {
                     var updated = live
                     updated.sets += 1
                     commit(.exercise(index: block.index, target: updated, library: nil))
                 } label: {
-                    Label("Add Set", systemImage: "plus").font(.subheadline.weight(.medium))
+                    Label("Add Set", systemImage: "plus").font(.subheadline.weight(.semibold))
                         .frame(maxWidth: .infinity, minHeight: 44).contentShape(Rectangle())
                 }
                 .accessibilityLabel("Add Set, \(exercise.name)")
@@ -132,17 +142,23 @@ struct LiftTable: View {
         }
         .padding(.vertical, 6)
         .background(Color(uiColor: .secondarySystemGroupedBackground), in: .rect(cornerRadius: 24))
+        .overlay(alignment: .bottomLeading) {
+            if block.joinsNext {
+                Rectangle().fill(ink).frame(width: 3, height: Self.spacing)
+                    .padding(.leading, 26).offset(y: Self.spacing).accessibilityHidden(true)
+            }
+        }
     }
 
     private var header: some View {
         HStack(spacing: 8) {
-            if let groupLabel { Text(groupLabel).foregroundStyle(ink).font(.subheadline.bold()) }
+            if let groupLabel = block.groupLabel { Text(groupLabel).foregroundStyle(ink).font(.subheadline.bold()) }
             NavigationLink {
                 ExerciseDetail(exercise: exercise, library: library, calendar: calendar, excluding: sessionID)
             } label: {
                 HStack(spacing: 8) {
                     if let kind = Equipment(exercise, in: library) {
-                        TrainEquipmentGlyph(kind: kind, width: 22).foregroundStyle(.secondary)
+                        TrainEquipmentGlyph(kind: kind, width: 22).foregroundStyle(current ? ink : Color.secondary)
                     }
                     Text(exercise.name).font(.headline)
                     if variant != nil { Image(systemName: "chevron.right").font(.caption2.bold()).foregroundStyle(.tertiary) }
@@ -150,7 +166,7 @@ struct LiftTable: View {
             }
             .buttonStyle(.plain).disabled(variant == nil)
             Spacer(minLength: 0)
-            if live != nil {
+            if block.live != nil {
                 Menu {
                     if current, let next {
                         Button("Adjust", systemImage: "slider.horizontal.3") {
@@ -186,20 +202,21 @@ struct LiftTable: View {
                 }.frame(width: 76)
             }
             Text(exercise.seconds != nil ? "Sec" : (variant?.measure == .eachSide ? "Per side" : "Reps")).frame(width: 60)
-            Image(systemName: "checkmark").frame(width: 44)
+            Image(systemName: "checkmark").frame(width: 44).accessibilityHidden(true)
         }
-        .font(.caption).foregroundStyle(.secondary).padding(.vertical, 5).padding(.horizontal, 6)
+        .font(.caption.weight(.medium)).foregroundStyle(.secondary).padding(.vertical, 5).padding(.horizontal, 6)
     }
 
     private func values(_ line: LiftLine, prior: LiftRow?, active: Bool) -> some View {
         let actual = line.row?.performance
         let action = line.skipped ? "Restore" : "Adjust"
         let details = line.skipped ? "Skipped" : actual?.label(line.exercise, library) ?? line.exercise.compactTarget(library)
+        let canRestore = line.skipped && !readOnly && line.row.map { log.canRestore($0) } == true
         return HStack(spacing: 4) {
             let badge = Text(line.warmup ? "W" : "\(line.round)")
-                .font(.subheadline.bold())
-                .foregroundStyle(line.warmup ? BulkheadPalette.marineBrass : Color.primary)
-                .frame(width: 44, height: 44).contentShape(Rectangle())
+                .font(.subheadline.weight(active ? .bold : .medium))
+                .foregroundStyle(line.warmup ? BulkheadPalette.marineBrass : (active ? Color.primary : Color.secondary))
+                .frame(width: 44).frame(minHeight: 44).contentShape(Rectangle())
             if let target = line.target, !readOnly {
                 Menu {
                     Button("Skip Set", systemImage: "forward.end") { commit(.skipSet(target.id)) }
@@ -213,7 +230,7 @@ struct LiftTable: View {
                 if line.skipped {
                     HStack {
                         Text("Skipped").foregroundStyle(.secondary)
-                        if let row = line.row, log.canRestore(row), !readOnly { Text("Restore").foregroundStyle(ink) }
+                        if canRestore { Text("Restore").foregroundStyle(ink) }
                     }.frame(maxWidth: .infinity, minHeight: 44).contentShape(Rectangle())
                 } else if size >= .xxLarge {
                     VStack(alignment: .leading) {
@@ -225,39 +242,44 @@ struct LiftTable: View {
                         Text(prior.map(short) ?? "–").foregroundStyle(.secondary).frame(maxWidth: .infinity)
                         if loaded {
                             let amount = actual == nil ? line.exercise.load : actual?.segments.first?.load
-                            cell(amount?.formatted() ?? "–", width: 76, filled: actual == nil)
+                            cell(amount?.formatted() ?? "–", width: 76, filled: actual == nil, active: active)
                         }
                         let count = actual?.segments.first?.count ?? line.exercise.seconds ?? line.exercise.minReps
-                        cell("\(count)", width: 60, filled: actual == nil)
-                    }.frame(minHeight: 44).contentShape(Rectangle())
+                        cell("\(count)", width: 60, filled: actual == nil, active: active)
+                    }
+                    .frame(maxWidth: .infinity, minHeight: 44).contentShape(Rectangle())
                 }
             }
             .buttonStyle(.plain)
             .accessibilityLabel(line.row == nil ? "\(action) \(line.title), \(exercise.name)" : "\(line.title), \(exercise.name), \(details)")
             .accessibilityValue(line.row == nil ? details : "")
             .accessibilityHint(line.skipped ? "Restore skipped set" : "Edit set")
-            .disabled(readOnly || (line.skipped && line.row.map { !log.canRestore($0) } == true))
+            .disabled(readOnly || (line.skipped && !canRestore))
             Button {
                 if let target = line.target { confirm(target) }
                 else if let row = line.row, line.skipped { commit(.restoreSkip(row.id)) }
                 else { edit(line) }
             } label: {
                 Image(systemName: line.skipped ? "forward.end" : (actual == nil ? "circle" : "checkmark.circle.fill"))
-                    .font(.system(size: line.skipped ? 18 : 27, weight: active ? .medium : .regular))
+                    .font(.system(size: line.skipped ? 18 : 27, weight: active ? .semibold : .regular))
                     .foregroundStyle(actual != nil || active ? ink : Color(uiColor: .tertiaryLabel))
-                    .frame(width: 44, height: 44).contentShape(Rectangle())
+                    .frame(width: 44).frame(minHeight: 44).contentShape(Rectangle())
             }
             .buttonStyle(.plain)
             .accessibilityLabel(active ? "Log Set" : "\(line.skipped ? "Restore" : actual == nil ? "Log" : "Correct") \(line.title), \(exercise.name)")
             .accessibilityValue(details)
-            .disabled(readOnly || (line.skipped && line.row.map { !log.canRestore($0) } == true))
+            .disabled(readOnly || (line.skipped && !canRestore))
         }
         .font(.subheadline.monospacedDigit()).padding(.horizontal, 6)
     }
 
-    private func cell(_ number: String, width: CGFloat, filled: Bool) -> some View {
-        Text(number).fontWeight(.medium).frame(width: width, height: 32)
-            .background(filled ? Color(uiColor: .tertiarySystemFill) : .clear, in: .rect(cornerRadius: 9))
+    private func cell(_ number: String, width: CGFloat, filled: Bool, active: Bool) -> some View {
+        Text(number)
+            .font(.body.weight(active ? .bold : .medium).monospacedDigit())
+            .lineLimit(1).minimumScaleFactor(0.75)
+            .frame(width: width).frame(minHeight: 32)
+            .background(filled ? Color(uiColor: active ? .secondarySystemGroupedBackground : .tertiarySystemFill) : .clear,
+                        in: .rect(cornerRadius: 9))
     }
 
     private func short(_ row: LiftRow) -> String {

@@ -68,24 +68,31 @@ struct JournalView: View {
                 }
 
                 Section("Today’s Habits") {
-                    let today = BulkheadHealthCodec.dayString(from: Date())
-                    let tags = Set(state.journalEntries.first { $0.day == today }?.tags.map(\.tag) ?? [])
-                    let presets = HabitPreset.ranked(by: state.journalEntries, today: today)
-                    let visible = presets.prefix(showAll ? presets.count : 6)
-                    let hidden = tags.subtracting(visible.map(\.tag))
-                    LazyVGrid(columns: Array(repeating: GridItem(.flexible(), spacing: 8), count: textSize >= .xxLarge ? 1 : 2), spacing: 8) {
-                        ForEach(visible) { preset in
-                            habitButton(preset, active: tags.contains(preset.tag))
+                    if let error = state.journalReadError {
+                        Text(error).font(.subheadline)
+                        Button("Retry") { Task { await state.loadJournal() } }
+                    } else if !state.canEditHabits && state.journalEntries.isEmpty {
+                        ProgressView("Loading habits…")
+                    } else {
+                        let today = BulkheadHealthCodec.dayString(from: Date())
+                        let tags = Set(state.journalEntries.first { $0.day == today }?.tags.map(\.tag) ?? [])
+                        let presets = HabitPreset.ranked(by: state.journalEntries, today: today)
+                        let visible = presets.prefix(showAll ? presets.count : 6)
+                        let hidden = tags.subtracting(visible.map(\.tag))
+                        LazyVGrid(columns: Array(repeating: GridItem(.flexible(), spacing: 8), count: textSize >= .xxLarge ? 1 : 2), spacing: 8) {
+                            ForEach(visible) { preset in
+                                habitButton(preset, active: tags.contains(preset.tag))
+                            }
                         }
-                    }
-                    .listRowInsets(EdgeInsets(top: 10, leading: 12, bottom: 10, trailing: 12))
-                    Button(showAll ? "Fewer Habits" : "More Habits", systemImage: showAll ? "chevron.up" : "chevron.down") {
-                        withAnimation(.snappy) { showAll.toggle() }
-                    }
-                    .font(.subheadline)
-                    if !hidden.isEmpty {
-                        Text("Also logged · \(hidden.sorted().map(tagTitle).joined(separator: ", "))")
-                            .font(.footnote).foregroundStyle(.secondary)
+                        .listRowInsets(EdgeInsets(top: 10, leading: 12, bottom: 10, trailing: 12))
+                        Button(showAll ? "Fewer Habits" : "More Habits", systemImage: showAll ? "chevron.up" : "chevron.down") {
+                            withAnimation(.snappy) { showAll.toggle() }
+                        }
+                        .font(.subheadline)
+                        if !hidden.isEmpty {
+                            Text("Also logged · \(hidden.sorted().map(tagTitle).joined(separator: ", "))")
+                                .font(.footnote).foregroundStyle(.secondary)
+                        }
                     }
                 }
 
@@ -109,7 +116,11 @@ struct JournalView: View {
                 }
 
                 Section("Next-Day Differences") {
-                    if state.journalImpacts.isEmpty {
+                    if state.journalReadError != nil {
+                        Text("Waiting for journal access.").foregroundStyle(.secondary)
+                    } else if !state.journalLoaded {
+                        ProgressView("Loading history…")
+                    } else if state.journalImpacts.isEmpty {
                         Text("Compare at least 3 days with a habit and 3 days without it.")
                             .font(.subheadline).foregroundStyle(.secondary)
                     } else {
@@ -142,6 +153,7 @@ struct JournalView: View {
                 }
             }
             .navigationTitle("Journal")
+            .task(id: state.reportRevision) { await state.loadJournal() }
             .sensoryFeedback(.selection, trigger: feedbackTick)
         }
     }
@@ -171,6 +183,7 @@ struct JournalView: View {
                         in: .rect(cornerRadius: 12))
         }
         .buttonStyle(.plain)
+        .disabled(!state.canEditHabits)
         .accessibilityLabel(preset.label)
         .accessibilityAddTraits(active ? .isSelected : [])
     }

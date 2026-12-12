@@ -20,8 +20,8 @@ extension HealthMonitorReport {
 
 struct TodayCockpitView: View {
     @Bindable var state: BallastAppState
-    @Environment(\.colorScheme) private var colorScheme
     @Environment(\.dynamicTypeSize) private var textSize
+    @ScaledMetric(relativeTo: .largeTitle) private var horizonSize: CGFloat = 222
 
     var body: some View {
         NavigationStack {
@@ -33,8 +33,16 @@ struct TodayCockpitView: View {
                 }
             }
             .navigationTitle("Today")
+            .background(Color(uiColor: .systemGroupedBackground))
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
+                ToolbarItem(placement: .principal) {
+                    VStack(spacing: 0) {
+                        Text("Today").font(.headline)
+                        Text(Date.now, format: .dateTime.weekday(.wide).month(.abbreviated).day())
+                            .font(.caption).foregroundStyle(.secondary)
+                    }
+                }
                 ToolbarItem(placement: .topBarLeading) {
                     Button("Sync Apple Health", systemImage: "arrow.clockwise") {
                         Task { await state.retryHealth() }
@@ -61,6 +69,14 @@ struct TodayCockpitView: View {
     private func dailySummary(_ cockpit: BallastCockpitSnapshot) -> some View {
         ScrollView {
             VStack(spacing: 16) {
+                Button {
+                    state.sheet = .daily(.recovery)
+                } label: {
+                    RecoveryHorizon(recovery: cockpit.recovery)
+                }
+                .buttonStyle(.plain)
+                .padding(.bottom, 8)
+                scores(cockpit)
                 if let date = BulkheadHealthCodec.date(fromDayString: cockpit.day), !Calendar.current.isDateInToday(date) {
                     Label("Latest data · \(date.formatted(date: .abbreviated, time: .omitted))", systemImage: "calendar")
                         .font(.subheadline.weight(.medium))
@@ -83,9 +99,12 @@ struct TodayCockpitView: View {
                                 if let next = nextSession,
                                    let date = next.id.minute {
                                     Image(systemName: trainingIcon(for: next.activity))
+                                        .font(.title3.weight(.semibold))
                                         .foregroundStyle(BulkheadPalette.gaugeEmerald)
+                                        .frame(width: 42, height: 42)
+                                        .background(BulkheadPalette.gaugeEmerald.opacity(0.13), in: .circle)
                                     VStack(alignment: .leading, spacing: 2) {
-                                        Text(next.title).fontWeight(.semibold)
+                                        Text(next.title).font(.headline).foregroundStyle(.primary)
                                         Text("Up next · \(date.formatted(date: .abbreviated, time: next.slot?.time == nil ? .omitted : .shortened))")
                                             .font(.caption).foregroundStyle(.secondary)
                                     }
@@ -97,6 +116,7 @@ struct TodayCockpitView: View {
                             }
                             .contentShape(Rectangle())
                         }
+                        .buttonStyle(.plain)
                         .accessibilityHint("Opens your schedule and workout history in Train")
                         .padding(.vertical, 14)
                     }
@@ -115,9 +135,12 @@ struct TodayCockpitView: View {
                     }.buttonStyle(.plain)
                 }
 
-                dial(cockpit)
-                scores(cockpit)
-
+                if (state.hrvHistory.last ?? nil) != nil || (state.restingHistory.last ?? nil) != nil {
+                    adaptiveRow {
+                        vitalTile("Resting HRV", unit: "ms", values: state.hrvHistory, color: .teal, icon: "waveform.path.ecg")
+                        vitalTile("Resting HR", unit: "bpm", values: state.restingHistory, color: .pink, icon: "heart.fill")
+                    }
+                }
                 VStack(spacing: 0) {
                     brief(cockpit)
                     Divider()
@@ -148,50 +171,13 @@ struct TodayCockpitView: View {
                 bodyAndNutrition(cockpit)
             }
             .padding(.horizontal, 16)
-            .padding(.vertical, 12)
-        }
-        .refreshable { await state.syncNow() }
-    }
-
-    private func recoveryPalette(_ band: ReadinessBand?) -> BulkheadRingPalette {
-        switch band {
-        case .green, nil: .gaugeEmerald(for: colorScheme)
-        case .yellow: .marineBrass(for: colorScheme)
-        case .red: .signalCoral(for: colorScheme)
-        }
-    }
-
-    private func dial(_ cockpit: BallastCockpitSnapshot) -> some View {
-        let palette = recoveryPalette(cockpit.recovery?.band)
-        let rings = [
-            BulkheadRingSpec(id: "recovery", progress: Double(cockpit.recovery?.score ?? 0) / 100, glyph: "R", palette: palette),
-            BulkheadRingSpec(id: "strain", progress: Double(cockpit.strain.score) / max(20, Double(cockpit.strain.targetRange.maxScore)), glyph: "S", palette: .marineBrass(for: colorScheme)),
-            BulkheadRingSpec(id: "sleep", progress: Double(cockpit.sleep?.score ?? 0) / 100, glyph: "Z", palette: .cobalt(for: colorScheme))
-        ]
-        let energy = cockpit.energyBank
-        let levelLabel = cockpit.recovery == nil && cockpit.sleep == nil ? "Estimated" : energy.stateLabel
-        return Button {
-            state.sheet = .daily(.strain)
-        } label: {
-            BulkheadTelemetryDial(rings: rings, shellTint: palette.color(at: 0.55), diameter: 252, lineWidth: 14) {
-                VStack(spacing: 2) {
-                    Text("ENERGY BANK")
-                        .font(.system(size: 10, weight: .bold, design: .rounded))
-                        .tracking(1)
-                        .foregroundStyle(.secondary)
-                    Text("\(energy.currentLevel)%")
-                        .font(.system(size: 38, weight: .bold, design: .rounded))
-                        .monospacedDigit()
-                        .contentTransition(.numericText())
-                    Text(levelLabel)
-                        .font(.system(size: 13, weight: .medium, design: .rounded))
-                        .foregroundStyle(.secondary)
-                }
+            .padding(.top, 6)
+            .padding(.bottom, 18)
+            .background(alignment: .top) {
+                Shoreline().frame(height: 450 + max(0, min(308, horizonSize) - 222)).offset(y: -136)
             }
         }
-        .buttonStyle(.plain)
-        .accessibilityLabel("Energy Bank \(energy.currentLevel) percent, \(levelLabel)")
-        .accessibilityHint("Shows strain and changes in energy")
+        .refreshable { await state.syncNow() }
     }
 
     private var adaptiveRow: AnyLayout {
@@ -199,54 +185,65 @@ struct TodayCockpitView: View {
     }
 
     private func scores(_ cockpit: BallastCockpitSnapshot) -> some View {
-        let recovery = cockpit.recovery
-        let band: String = switch recovery?.band {
-        case .green: "Good"
-        case .yellow: "Fair"
-        case .red: "Low"
-        case nil: "No score"
-        }
         let sleep = cockpit.sleep
         let strain = cockpit.strain
-        let target = strain.targetRange
-        return GlassEffectContainer(spacing: 10) {
-            adaptiveRow {
-                score(.recovery, "Recovery", recovery.map { "\($0.score)%" } ?? "—", band, recoveryPalette(recovery?.band))
-                score(.strain, "Strain", String(format: "%.1f", strain.whoopScale),
-                      String(format: "Aim %.1f–%.1f", target.minWhoopScale, target.maxWhoopScale), .marineBrass(for: colorScheme))
-                score(.sleep, "Sleep", sleep.map { String(format: "%.1f h", $0.totalHours) } ?? "—",
-                      String(format: "Need %.1f h", sleep?.targetNeedHours ?? state.config.sleepGoalHours), .cobalt(for: colorScheme))
-            }
+        let energy = cockpit.energyBank
+        let minutes = Int(((sleep?.totalHours ?? 0) * 60).rounded())
+        return adaptiveRow {
+            score(.sleep, "Sleep", icon: "moon.fill", sleep == nil ? "—" : "\(minutes / 60)h \(minutes % 60)m",
+                  cue: sleep.map { "\($0.score)% score" } ?? "No reading", color: .indigo)
+            score(.strain, "Strain", icon: "flame.fill", String(format: "%.1f", strain.whoopScale),
+                  cue: String(format: "Aim %.1f–%.1f", strain.targetRange.minWhoopScale, strain.targetRange.maxWhoopScale),
+                  color: .orange)
+            score(.strain, "Energy", icon: "bolt.fill", "\(energy.currentLevel)%",
+                  cue: cockpit.recovery == nil && sleep == nil ? "Estimated" : energy.stateLabel, color: BulkheadPalette.gaugeEmerald)
         }
     }
 
-    private func score(_ detail: DailyDetail, _ name: String, _ value: String, _ cue: String, _ palette: BulkheadRingPalette) -> some View {
-        let color = palette.color(at: 0.5)
-        return Button {
-            state.sheet = .daily(detail)
-        } label: {
-            VStack(spacing: 4) {
+    private func score(_ detail: DailyDetail, _ title: String, icon: String, _ number: String,
+                       cue: String, color: Color) -> some View {
+        Button { state.sheet = .daily(detail) } label: {
+            VStack(alignment: .leading, spacing: 5) {
                 HStack(spacing: 5) {
-                    Circle().fill(color).frame(width: 7, height: 7)
-                    Text(name).font(.subheadline.weight(.medium))
-                }
-                Text(value)
-                    .font(.system(.title2, design: .rounded, weight: .bold))
-                    .contentTransition(.numericText())
+                    Image(systemName: icon).foregroundStyle(color)
+                    Text(title)
+                }.font(.subheadline.weight(.semibold))
+                Text(number).font(.system(.title2, design: .rounded, weight: .bold)).monospacedDigit()
                 Text(cue).font(.caption).foregroundStyle(.secondary)
             }
-            .monospacedDigit()
-            .lineLimit(1)
-            .minimumScaleFactor(0.8)
-            .frame(maxWidth: .infinity)
-            .padding(.horizontal, 4)
-            .padding(.vertical, 12)
-            .contentShape(Rectangle())
-            .glassEffect(.regular.tint(color.opacity(0.08)).interactive(), in: .rect(cornerRadius: 20))
+            .lineLimit(1).minimumScaleFactor(0.72)
+            .padding(13)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .background(.regularMaterial, in: .rect(cornerRadius: 20))
         }
         .buttonStyle(.plain)
-        .accessibilityLabel("\(name) \(value), \(cue)")
-        .accessibilityHint("Shows details")
+        .accessibilityLabel("\(title), \(number), \(cue)")
+    }
+
+    @ViewBuilder private func vitalTile(_ label: String, unit: String, values: [Double?], color: Color, icon: String) -> some View {
+        if let last = values.last ?? nil {
+            Button { state.sheet = .daily(.vitals) } label: {
+                VStack(alignment: .leading, spacing: 9) {
+                    HStack(spacing: 6) {
+                        Image(systemName: icon).foregroundStyle(color)
+                        Text(label).foregroundStyle(.secondary)
+                    }.font(.subheadline.weight(.medium))
+                    HStack(alignment: .lastTextBaseline, spacing: 4) {
+                        Text(last, format: .number.precision(.fractionLength(1)))
+                            .font(.system(.title2, design: .rounded, weight: .bold))
+                        Text(unit).font(.caption).foregroundStyle(.secondary)
+                        Spacer(minLength: 0)
+                    }
+                    if values.compactMap({ $0 }).count > 1 {
+                        NightTrace(values: values, color: color).frame(height: 32)
+                    }
+                }
+                .padding(15)
+                .background(Color(uiColor: .secondarySystemGroupedBackground), in: .rect(cornerRadius: 20))
+            }
+            .buttonStyle(.plain)
+            .accessibilityHint("Shows measured vitals and baseline differences")
+        }
     }
 
     private func brief(_ cockpit: BallastCockpitSnapshot) -> some View {

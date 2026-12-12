@@ -24,9 +24,6 @@ struct TrendsView: View {
                                 Text("60D").tag(60)
                             }
                             .pickerStyle(.segmented)
-                            .onChange(of: selectedWindowDays) { _, newValue in
-                                Task { await state.reloadTrends(days: newValue) }
-                            }
 
                             if report.sleepRegularityIndex != nil || report.latestACWR != nil {
                                 circadianAndLoadCard(report)
@@ -55,6 +52,8 @@ struct TrendsView: View {
                         }
                         .padding(16)
                     }
+                } else if state.trendsReport == nil && !state.trendsUnavailable && state.snapshotError == nil {
+                    ProgressView("Loading trends…")
                 } else {
                     ContentUnavailableView(
                         "No Trend History Yet",
@@ -64,6 +63,7 @@ struct TrendsView: View {
                 }
             }
             .navigationTitle("Trends")
+            .task(id: [selectedWindowDays, state.reportRevision]) { await state.reloadTrends(days: selectedWindowDays) }
         }
     }
 

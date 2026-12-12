@@ -129,6 +129,12 @@ public struct BallastCommandRouter: Sendable {
     // MARK: - Physiology Cockpit, Explanations & Trends
 
     public func cockpitSnapshot(day: String? = nil, referenceDate: Date = Date(), includeGram: Bool = true) throws -> BallastCockpitSnapshot {
+        try todayData(day: day, referenceDate: referenceDate, includeGram: includeGram).cockpit
+    }
+
+    /// One coordinated history scan supplies both Today and the recent workouts in Train.
+    public func todayData(day: String? = nil, referenceDate: Date = Date(), includeGram: Bool = true) throws
+        -> (cockpit: BallastCockpitSnapshot, recent: [WorkoutDeltaRecord], hrv: [Double?], resting: [Double?]) {
         let config = try getConfig()
         let (targetDay, dailies) = try history(through: day, referenceDate: referenceDate)
 
@@ -152,7 +158,10 @@ public struct BallastCommandRouter: Sendable {
         result.bodyTrends = try? store.loadBodyTrends()?.selecting(
             enabled: config.bodyOutlierDiscovery, through: targetDay, latestOnly: true
         )
-        return result
+        let nights = dailies.prefix(14).reversed()
+        let source = NightlyVital.hrvSource(dailies.first?.recovery)
+        return (result, Array(workouts.prefix(25)),
+                nights.map { source?.value($0.recovery) }, nights.map { $0.recovery?.restingHeartRateBPM })
     }
 
     // Limit after selecting the target. A newer day must never evict an old calibration night.

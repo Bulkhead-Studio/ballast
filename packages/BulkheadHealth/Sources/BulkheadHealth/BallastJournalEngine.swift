@@ -157,14 +157,14 @@ public enum JournalImpactCalculator: Sendable {
         guard !allTags.isEmpty else { return [] }
         let sortedDays = dailySummaries.sorted { $0.day < $1.day }
         let available = Set(sortedDays.map(\.day))
+        let workoutsByDay = Dictionary(grouping: workouts) { BulkheadHealthCodec.dayString(from: $0.start, timeZone: engine.timeZone) }
         let outcomes = sortedDays.suffix(max(0, days ?? sortedDays.count)).compactMap { summary -> Outcome? in
             guard let previous = previousDay(summary.day), available.contains(previous) else { return nil }
             let sleep = summary.sleep?.totalHours
             let hrv = summary.recovery?.hrvRMSSDMs ?? summary.recovery?.hrvSDNNMs
             guard sleep != nil || summary.recovery != nil else { return nil }
-            let cockpit = engine.evaluateCockpit(
-                targetDay: summary.day, dailySummaries: sortedDays, workouts: workouts, includeHealthspan: false
-            )
+            let cockpit = engine.dailyScores(targetDay: summary.day,
+                through: Array(sortedDays.prefix { $0.day <= summary.day }), workoutsByDay: workoutsByDay)
             return Outcome(tags: tags[previous] ?? [], recovery: cockpit.recovery.map { Double($0.score) },
                            sleep: sleep, hrv: hrv, source: NightlyVital.hrvSource(summary.recovery))
         }

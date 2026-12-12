@@ -30,6 +30,16 @@ struct TrainingSession: Identifiable {
         return Calendar.current.compare(date, to: now, toGranularity: .minute) != .orderedAscending
     }
 
+    // A stale Watch copy can still appear scheduled after a skip, cancellation or finish.
+    // Retain those matching calendar rows through the merge, then check isUpcoming.
+    static func upcomingSchedule(entries: [TrainingEntry], watch: [ScheduledWatchPlanSummary],
+                                 features: BallastFeatures) -> [Self] {
+        let scheduled = features.running ? watch : []
+        let ids = Set(scheduled.map(\.id))
+        let candidates = entries.filter { features.allows($0.slot) && ($0.status == .planned || ids.contains($0.id)) }
+        return schedule(entries: candidates, watch: scheduled)
+    }
+
     static func schedule(entries: [TrainingEntry], watch: [ScheduledWatchPlanSummary]) -> [Self] {
         var rows: [ID: Self] = [:]
         for item in watch {

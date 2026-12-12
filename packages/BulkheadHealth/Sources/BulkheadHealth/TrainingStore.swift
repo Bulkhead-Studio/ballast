@@ -4,6 +4,47 @@
 
 import Foundation
 
+// Retain byte ranges only in the last committed file. No separate index or second source of truth.
+struct LiftCommit {
+    let calendar: TrainingCalendar
+    let data: Data
+    private let ranges: [Range<Int>]
+
+    init(_ calendar: TrainingCalendar, reusing previous: LiftCommit?) throws {
+        self.calendar = calendar
+        let encoder = BulkheadHealthCodec.makeEncoder()
+        encoder.outputFormatting = []
+        var metadata = calendar
+        metadata.entries = []
+        let object = try encoder.encode(metadata)
+        // Work only with a fresh encoder-produced empty array. If the format changes, encode normally.
+        let marker = Data(#""entries":[]"#.utf8)
+        guard let array = object.range(of: marker), array == object.range(of: marker, options: .backwards) else {
+            data = try encoder.encode(calendar)
+            ranges = []
+            return
+        }
+        let close = array.upperBound - 1
+        var output = Data()
+        output.reserveCapacity(previous?.data.count ?? object.count)
+        output.append(object[..<close])
+        var offsets: [Range<Int>] = []
+        for (index, entry) in calendar.entries.enumerated() {
+            if index != 0 { output.append(UInt8(ascii: ",")) }
+            let start = output.count
+            if let previous, previous.ranges.indices.contains(index), previous.calendar.entries[index] == entry {
+                output.append(previous.data[previous.ranges[index]])
+            } else {
+                output.append(try encoder.encode(entry))
+            }
+            offsets.append(start..<output.count)
+        }
+        output.append(object[close...])
+        data = output
+        ranges = offsets
+    }
+}
+
 extension BallastCommandRouter {
     var trainingFiles: CoordinatedContainerFileStore { CoordinatedContainerFileStore(rootURL: store.rootURL) }
     private var calendarURL: URL { store.rootURL.appendingPathComponent("training/calendar.json") }
@@ -23,14 +64,24 @@ extension BallastCommandRouter {
     }
 
     public func trainingCalendar() throws -> TrainingCalendar {
-        guard let data = try trainingFiles.readData(from: calendarURL) else {
-            let placeholder = calendarURL.deletingLastPathComponent().appendingPathComponent(".calendar.json.icloud")
-            if FileManager.default.fileExists(atPath: placeholder.path) {
-                try FileManager.default.startDownloadingUbiquitousItem(at: calendarURL)
-                throw TrainingError.conflict("calendar", "Waiting for the calendar to download.")
-            }
-            return TrainingCalendar()
+        try decodeCalendar(calendarData())
+    }
+
+    private var calendarPlaceholder: URL {
+        calendarURL.deletingLastPathComponent().appendingPathComponent(".calendar.json.icloud")
+    }
+
+    func calendarData() throws -> Data? {
+        let data = try trainingFiles.readData(from: calendarURL)
+        if data == nil, FileManager.default.fileExists(atPath: calendarPlaceholder.path) {
+            try FileManager.default.startDownloadingUbiquitousItem(at: calendarURL)
+            throw TrainingError.conflict("calendar", "Waiting for the calendar to download.")
         }
+        return data
+    }
+
+    func decodeCalendar(_ data: Data?) throws -> TrainingCalendar {
+        guard let data else { return TrainingCalendar() }
         let calendar = try BulkheadHealthCodec.makeDecoder().decode(TrainingCalendar.self, from: data)
         guard Set(calendar.entries.map(\.id)).count == calendar.entries.count else {
             throw TrainingError.conflict("calendar", "Calendar contains conflicting session IDs.")
@@ -45,7 +96,23 @@ extension BallastCommandRouter {
     }
 
     func persist(_ calendar: TrainingCalendar) throws {
-        try trainingFiles.writeJSON(calendar, to: calendarURL)
+        let encoder = BulkheadHealthCodec.makeEncoder()
+        // Only the private calendar is compact. Request digests keep canonical key ordering.
+        encoder.outputFormatting = []
+        try trainingFiles.writeData(encoder.encode(calendar), to: calendarURL)
+    }
+
+    func persistLift(_ commit: LiftCommit, replacing previous: Data?) throws {
+        try trainingFiles.writeData(commit.data, to: calendarURL) { url in
+            try Task.checkCancellation()
+            // A grant or device change can arrive during encoding without a new revision.
+            let current: Data?
+            do { current = try Data(contentsOf: url) }
+            catch CocoaError.fileReadNoSuchFile { current = nil }
+            guard current == previous, current != nil || !FileManager.default.fileExists(atPath: calendarPlaceholder.path) else {
+                throw TrainingError.conflict("calendar", "The calendar changed. Refresh the lift before continuing.")
+            }
+        }
     }
 
     func removeRequest(_ id: UUID) throws {
@@ -67,12 +134,20 @@ extension BallastCommandRouter {
     }
 
     public func trainingReviewMailbox() throws -> (requests: [TrainingRequest], unreadable: Int) {
-        let mailbox = try trainingMailbox()
-        return (mailbox.requests.filter { $0.batch.needsReview(grantID: $0.grantID) }, mailbox.unreadable)
+        try trainingReviewSnapshot().1
+    }
+
+    public func trainingReviewSnapshot() throws -> (TrainingCalendar, (requests: [TrainingRequest], unreadable: Int)) {
+        let calendar = try trainingCalendar()
+        let mailbox = try visibleMailbox(in: calendar)
+        return (calendar, (mailbox.requests.filter { $0.batch.needsReview(grantID: $0.grantID) }, mailbox.unreadable))
     }
 
     public func trainingMailbox() throws -> (requests: [TrainingRequest], unreadable: Int) {
-        let calendar = try trainingCalendar()
+        try visibleMailbox(in: trainingCalendar())
+    }
+
+    private func visibleMailbox(in calendar: TrainingCalendar) throws -> (requests: [TrainingRequest], unreadable: Int) {
         let mailbox = try trainingMailbox(in: calendar)
         let features = try getConfig().features ?? BallastFeatures()
         return (mailbox.requests.filter { (try? calendar.checkSports($0.batch, for: features)) != nil }, mailbox.unreadable)

@@ -23,13 +23,16 @@ struct LiftLogger: View {
 
     var body: some View {
         let revision = state.training.revision
-        NavigationStack {
+        let entry = state.training.entries.first { $0.id == sessionID }
+        let log = entry?.lift
+        let remaining = log?.remaining ?? []
+        let next = remaining.first
+        let count = log?.rows.count { $0.performance != nil } ?? 0
+        return NavigationStack {
             ScrollViewReader { reader in
                 ScrollView {
                     if let log {
-                        let remaining = log.remaining
-                        let next = remaining.first
-                        LazyVStack(spacing: 12) {
+                        LazyVStack(spacing: LiftTable.spacing) {
                             if log.recordsHealth == true, log.active {
                                 if LiftHealthRecorder.shared.execution == log.id {
                                     Label("Recording in Apple Health", systemImage: "heart.fill")
@@ -70,7 +73,7 @@ struct LiftLogger: View {
                                 Label(log.finishedAt == nil ? "Recording on Apple Watch" : "Recorded on Apple Watch",
                                       systemImage: "applewatch")
                             } else if log.finishedAt == nil && next == nil {
-                                if log.rows.contains(where: { $0.performance != nil }) {
+                                if count > 0 {
                                     LabeledContent("Workout effort") {
                                         Picker("Workout effort", selection: $workoutEffort) {
                                             Text("Unrated").tag(Int?.none)
@@ -123,11 +126,13 @@ struct LiftLogger: View {
                 if let log {
                     ToolbarItem(placement: .principal) {
                         VStack(spacing: 1) {
-                            Text(state.training.entries.first { $0.id == sessionID }?.slot.title ?? "Lift")
+                            Text(entry?.slot.title ?? "Lift")
                                 .font(.headline).lineLimit(1)
                             HStack(spacing: 5) {
-                                if log.finishedAt == nil, log.owner == .phone { Text(log.startedAt, style: .timer) }
-                                let count = log.rows.filter { $0.performance != nil }.count
+                                if log.finishedAt == nil, log.owner == .phone {
+                                    Text(log.startedAt, style: .timer)
+                                    Text("·").accessibilityHidden(true)
+                                }
                                 Text("\(count) logged")
                             }.font(.caption.monospacedDigit()).foregroundStyle(.secondary)
                         }
@@ -140,12 +145,12 @@ struct LiftLogger: View {
                         }
                         if log.finishedAt == nil {
                             ToolbarItem(placement: .confirmationAction) {
-                                if log.next == nil && log.rows.contains(where: { $0.performance != nil }) {
+                                if next == nil && count > 0 {
                                     Button("Finish") { commit(.finish(effort: workoutEffort), revision, close: true) }
                                         .accessibilityLabel("Finish Lift")
                                 } else {
                                     Menu("Lift Options", systemImage: "ellipsis") {
-                                        if !log.rows.contains(where: { $0.performance != nil }) {
+                                        if count == 0 {
                                             Button("Close Empty Lift", systemImage: "xmark.circle", role: .destructive) {
                                                 commit(.discardEmpty, revision, close: true)
                                             }
@@ -199,7 +204,6 @@ struct LiftLogger: View {
     private func context(_ next: LiftTarget, _ log: LiftRecord) -> some View {
         let e = next.exercise
         let group = e.group.flatMap { $0.isEmpty ? nil : $0 }
-        let label = "Superset"
         let cues = [
             e.seconds == nil && e.minReps != e.maxReps ? "\(e.minReps)–\(e.maxReps) reps" : nil,
             e.rir.map { "\($0.formatted()) RIR" }, e.rpe.map { "RPE \($0.formatted())" },
@@ -207,8 +211,8 @@ struct LiftLogger: View {
         ].compactMap { $0 }
         return VStack(alignment: .leading, spacing: 3) {
             HStack(spacing: 6) {
-                if group != nil { Label(label, systemImage: "link").font(.subheadline.weight(.semibold)) }
-                Text(next.setLabel).font(.subheadline.weight(.medium))
+                if group != nil { Label("Superset", systemImage: "link").font(.subheadline.weight(.semibold)) }
+                Text(next.setLabel).font(.subheadline.weight(.semibold))
                 Spacer(minLength: 0)
                 if let rest = log.restSeconds(after: next), rest > 0 {
                     Label("\(rest)s", systemImage: "timer").font(.subheadline).foregroundStyle(.tint)

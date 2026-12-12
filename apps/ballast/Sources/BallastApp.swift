@@ -121,35 +121,49 @@ final class BallastAppDelegate: NSObject, UIApplicationDelegate {
 struct BallastApp: App {
     @UIApplicationDelegateAdaptor(BallastAppDelegate.self) private var delegate
     @Environment(\.scenePhase) private var scenePhase
-    @State private var state = BallastAppState()
+    @State private var state: BallastAppState?
+    @State private var pendingLink: URL?
 
     var body: some Scene {
         WindowGroup {
-            BallastRootView(state: state)
-                .tint(BulkheadPalette.gaugeEmerald)
-                .task {
-                    delegate.appState = state
-                    await state.bootstrap()
+            Group {
+                if let state {
+                    BallastRootView(state: state)
+                        .onChange(of: scenePhase) { _, phase in
+                            switch phase {
+                            case .active: Task { await state.onBecomeActive() }
+                            case .background:
+                                if state.ready && state.features.usesHealthSummary { BallastAppDelegate.scheduleNextBackgroundRefresh() }
+                            default: break
+                            }
+                        }
+                        .onReceive(NotificationCenter.default.publisher(for: UIApplication.significantTimeChangeNotification)) { _ in
+                            Task { await state.refreshTraining() }
+                        }
+                        .onReceive(NotificationCenter.default.publisher(for: UIApplication.protectedDataDidBecomeAvailableNotification)) { _ in
+                            Task { await state.onProtectedDataAvailable() }
+                        }
+                } else { ProgressView("Opening Ballast") }
+            }
+            .tint(BulkheadPalette.gaugeEmerald)
+            .task {
+                guard state == nil else { return }
+                // Resolving a ubiquitous container can block while iCloud wakes.
+                let storage = await Task.detached(priority: .userInitiated) { BallastAppState.resolveStorage() }.value
+                guard !Task.isCancelled else { return }
+                let next = BallastAppState(resolved: storage)
+                delegate.appState = next
+                state = next
+                await next.bootstrap()
+                if let url = pendingLink {
+                    pendingLink = nil
+                    await next.handleDeepLink(url)
                 }
-                .onOpenURL { url in
-                    Task { await state.handleDeepLink(url) }
-                }
-                .onChange(of: scenePhase) { _, phase in
-                    switch phase {
-                    case .active:
-                        Task { await state.onBecomeActive() }
-                    case .background:
-                        if state.ready && state.features.usesHealthSummary { BallastAppDelegate.scheduleNextBackgroundRefresh() }
-                    default:
-                        break
-                    }
-                }
-                .onReceive(NotificationCenter.default.publisher(for: UIApplication.significantTimeChangeNotification)) { _ in
-                    Task { await state.refreshTraining() }
-                }
-                .onReceive(NotificationCenter.default.publisher(for: UIApplication.protectedDataDidBecomeAvailableNotification)) { _ in
-                    Task { await state.onProtectedDataAvailable() }
-                }
+            }
+            .onOpenURL { url in
+                guard let state, state.ready else { pendingLink = url; return }
+                Task { await state.handleDeepLink(url) }
+            }
         }
     }
 }
@@ -281,7 +295,7 @@ private struct ReadNutritionView: View {
     var body: some View {
         NavigationStack {
             Group {
-                if let food = state.cockpit?.nutrition {
+                if let food = state.healthNutrition {
                     List {
                         Section(state.cockpit?.day ?? "Apple Health") {
                             if let energy = food.energyKcal { LabeledContent("Energy", value: "\(Int(energy)) kcal") }

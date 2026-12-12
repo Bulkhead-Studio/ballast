@@ -128,22 +128,12 @@ public final class CoordinatedContainerFileStore: HealthContainerStore, @uncheck
 
     public func loadWorkouts(since: Date? = nil, activityType: String? = nil, limit: Int? = nil) throws -> [WorkoutDeltaRecord] {
         let dir = directoryURL(BulkheadContainerLayout.workoutsDirectory)
-        let files = try listJSONFiles(in: dir)
-        let decoder = BulkheadHealthCodec.makeDecoder()
         let normalizedActivity = activityType?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-
-        var records: [WorkoutDeltaRecord] = []
-        records.reserveCapacity(files.count)
-        for file in files {
-            if let data = try readData(from: file),
-               let record = try? decoder.decode(WorkoutDeltaRecord.self, from: data), !Self.isSample(record) {
-                if let since, record.start < since { continue }
-                if let normalizedActivity, !normalizedActivity.isEmpty,
-                   record.activityType.lowercased() != normalizedActivity {
-                    continue
-                }
-                records.append(record)
-            }
+        var records: [WorkoutDeltaRecord] = try readHistory(in: dir) { record in
+            if let since, record.start < since { return false }
+            if let normalizedActivity, !normalizedActivity.isEmpty,
+               record.activityType.lowercased() != normalizedActivity { return false }
+            return !Self.isSample(record)
         }
 
         records.sort { $0.start > $1.start }
@@ -169,20 +159,13 @@ public final class CoordinatedContainerFileStore: HealthContainerStore, @uncheck
         in directory: String, days: Int?, exactDay: String?, excluding isSample: (Row) -> Bool
     ) throws -> [Row] where Row.ID == String {
         let dir = directoryURL(directory)
-        let decoder = BulkheadHealthCodec.makeDecoder()
         if let exactDay, !exactDay.isEmpty {
             guard let data = try readData(from: dir.appendingPathComponent("\(exactDay).json")) else { return [] }
-            let row = try decoder.decode(Row.self, from: data)
+            let row = try BulkheadHealthCodec.makeDecoder().decode(Row.self, from: data)
             return isSample(row) ? [] : [row]
         }
 
-        var rows: [Row] = []
-        for file in try listJSONFiles(in: dir) {
-            if let data = try readData(from: file),
-               let row = try? decoder.decode(Row.self, from: data), !isSample(row) {
-                rows.append(row)
-            }
-        }
+        var rows: [Row] = try readHistory(in: dir) { !isSample($0) }
         rows.sort { $0.id > $1.id }
         return days.flatMap { $0 > 0 ? Array(rows.prefix($0)) : nil } ?? rows
     }
@@ -401,6 +384,11 @@ public final class CoordinatedContainerFileStore: HealthContainerStore, @uncheck
     func writeJSON<T: Encodable>(_ value: T, to fileURL: URL, immutable: Bool = false,
                                  validate: ((URL) throws -> Void)? = nil) throws {
         let data = try BulkheadHealthCodec.makeEncoder().encode(value)
+        try writeData(data, to: fileURL, immutable: immutable, validate: validate)
+    }
+
+    func writeData(_ data: Data, to fileURL: URL, immutable: Bool = false,
+                   validate: ((URL) throws -> Void)? = nil) throws {
         let parent = fileURL.deletingLastPathComponent()
         try fileManager.createDirectory(at: parent, withIntermediateDirectories: true)
 
@@ -422,12 +410,39 @@ public final class CoordinatedContainerFileStore: HealthContainerStore, @uncheck
         if let writeError { throw writeError }
     }
 
-    func readData(from fileURL: URL) throws -> Data? {
+    // WHY: Prepare the directory once to amortize file-presenter messaging. Preparation alone
+    // does not grant access to children. Coordinate each actual read on the same coordinator.
+    private func readHistory<Row: Decodable>(in directory: URL, including include: (Row) -> Bool) throws -> [Row] {
+        let files = try listJSONFiles(in: directory)
+        guard !files.isEmpty else { return [] }
+        let coordinator = NSFileCoordinator()
+        let decoder = BulkheadHealthCodec.makeDecoder()
+        var coordinatorError: NSError?
+        var readError: Error?
+        var rows: [Row] = []
+        coordinator.prepare(forReadingItemsAt: [directory], options: [], writingItemsAt: [], options: [],
+                            error: &coordinatorError) { finish in
+            defer { finish() }
+            do {
+                for file in files {
+                    guard let data = try readData(from: file, coordinator: coordinator),
+                          let row = try? decoder.decode(Row.self, from: data), include(row) else { continue }
+                    rows.append(row)
+                }
+            } catch {
+                readError = error
+            }
+        }
+        if let coordinatorError { throw ContainerStoreError.coordinationFailed(coordinatorError.localizedDescription) }
+        if let readError { throw readError }
+        return rows
+    }
+
+    func readData(from fileURL: URL, coordinator: NSFileCoordinator = NSFileCoordinator()) throws -> Data? {
         guard fileManager.fileExists(atPath: fileURL.path) else { return nil }
         var coordinatorError: NSError?
         var readError: Error?
         var result: Data?
-        let coordinator = NSFileCoordinator()
         coordinator.coordinate(readingItemAt: fileURL, options: [], error: &coordinatorError) { coordinatedURL in
             do {
                 result = try Data(contentsOf: coordinatedURL)

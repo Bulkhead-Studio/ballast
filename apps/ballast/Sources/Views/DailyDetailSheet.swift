@@ -34,9 +34,15 @@ struct DailyDetailSheet: View {
     }
 
     @ViewBuilder private var recovery: some View {
-        Section("Recovery") {
+        Section {
+            RecoveryHorizon(recovery: cockpit.recovery, interactive: false)
+                .frame(maxWidth: .infinity)
+                .listRowBackground(Color.clear)
+                .listRowInsets(EdgeInsets(top: 0, leading: 0, bottom: 6, trailing: 0))
+                .allowsHitTesting(false)
+        }
+        Section("Overnight readings") {
             if let recovery = cockpit.recovery {
-                LabeledContent("Score", value: "\(recovery.score)%")
                 if let metric = recovery.hrvMetricUsed {
                     LabeledContent("Heart rate variability", value: metric.uppercased())
                 }
@@ -53,9 +59,7 @@ struct DailyDetailSheet: View {
                         .font(.footnote).foregroundStyle(.secondary)
                 }
             }
-            if let explanation {
-                Text(explanation.headline).font(.subheadline)
-            } else if cockpit.recovery == nil {
+            if cockpit.recovery == nil {
                 Text("Waiting for overnight readings.")
             }
         }
@@ -63,11 +67,16 @@ struct DailyDetailSheet: View {
         if !drivers.isEmpty {
             Section("What changed") {
                 ForEach(drivers) { driver in
-                    VStack(alignment: .leading, spacing: 4) {
-                        Text(driver.summary)
-                        Text(String(format: "%+.1f points", driver.impactPoints))
-                            .font(.subheadline.monospacedDigit()).foregroundStyle(.secondary)
-                    }
+                    VStack(alignment: .leading, spacing: 7) {
+                        HStack(alignment: .firstTextBaseline) {
+                            Text(metricName(driver.metric)).font(.headline)
+                            Spacer()
+                            Text(String(format: "%+.1f pts", driver.impactPoints))
+                                .font(.subheadline.weight(.semibold).monospacedDigit())
+                                .foregroundStyle(driver.impactPoints < 0 ? Color.orange : BulkheadPalette.gaugeEmerald)
+                        }
+                        Text(driver.summary).font(.subheadline).foregroundStyle(.secondary)
+                    }.padding(.vertical, 4)
                 }
             }
         }
