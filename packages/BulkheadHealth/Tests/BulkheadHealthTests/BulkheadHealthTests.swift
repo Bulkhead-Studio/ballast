@@ -9,6 +9,15 @@ import HealthKit
 import WorkoutKit
 #endif
 
+// Only test fixtures write the pre-programme inbox. Production migrates and removes each file.
+private extension CoordinatedContainerFileStore {
+    func seedLegacyPlan(_ plan: PlannedWatchWorkout) throws {
+        let file = rootURL.appendingPathComponent(BulkheadContainerLayout.plannedWorkoutsDirectory)
+            .appendingPathComponent(plan.id.uuidString.lowercased() + ".json")
+        try writeJSON(plan, to: file)
+    }
+}
+
 // MARK: - Test Doubles
 
 private final class MockWebhookTransport: WebhookTransport, @unchecked Sendable {
@@ -86,7 +95,9 @@ private final class FakeWatchScheduler: WatchWorkoutScheduling, @unchecked Senda
     private var removedIDs: [UUID] = []
 
     func isSupported() -> Bool { true }
-    func authorizationState() async -> WatchSchedulerAuthState { .authorized }
+    let access: WatchSchedulerAuthState
+    init(access: WatchSchedulerAuthState = .authorized) { self.access = access }
+    func authorizationState() async -> WatchSchedulerAuthState { access }
     func requestAuthorization() async -> WatchSchedulerAuthState { .authorized }
 
     func schedule(_ planned: PlannedWatchWorkout) async throws -> WorkoutPlan {
@@ -116,9 +127,7 @@ private final class FakeWatchScheduler: WatchWorkoutScheduling, @unchecked Senda
         }
     }
 
-    func removeAll() async {
-        lock.withLock { scheduled.removeAll() }
-    }
+    let capacity = 50
 
     func removed() -> [UUID] {
         lock.withLock { removedIDs }
@@ -270,11 +279,11 @@ private final class FakeWatchScheduler: WatchWorkoutScheduling, @unchecked Senda
             )
         ]
     )
-    try store.savePlannedWorkout(plan)
+    try store.seedLegacyPlan(plan)
     #expect(try store.loadPlannedWorkouts(status: .pending) == [plan])
 
     try store.deletePlannedWorkout(id: plan.id)
-    #expect(try store.loadPlannedWorkout(id: plan.id) == nil)
+    #expect(try store.loadPlannedWorkouts().isEmpty)
 }
 
 // MARK: - Planned Gram Meal & Validator Tests
@@ -501,6 +510,26 @@ private final class FakeWatchScheduler: WatchWorkoutScheduling, @unchecked Senda
     }
 }
 
+@Test(arguments: [WatchSchedulerAuthState.denied, .notDetermined, .restricted, .unsupported])
+func workoutInboxKeepsPendingPlansUntilWatchAccessIsGranted(_ access: WatchSchedulerAuthState) async throws {
+    let dir = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+    defer { try? FileManager.default.removeItem(at: dir) }
+    let store = CoordinatedContainerFileStore(rootURL: dir)
+    let scheduler = FakeWatchScheduler(access: access)
+    let plan = PlannedWatchWorkout(
+        kind: .singleGoal, activityType: "running", displayName: "Run", scheduledFor: Date().addingTimeInterval(3600),
+        singleGoal: PlannedWorkoutStep(goalKind: .timeSeconds, goalValue: 1800)
+    )
+    try store.seedLegacyPlan(plan)
+    let report = try await WorkoutInboxProcessor(store: store, scheduler: scheduler).processInbox()
+    #expect(report.scheduledIDs.isEmpty)
+    #expect(await scheduler.scheduledPlans().isEmpty)
+    let migrated = try BallastCommandRouter(store: store).trainingCalendar()
+    #expect(migrated.entries.first?.status == .planned)
+    #expect(migrated.entries.first?.delivery == .unavailable)
+    #expect(try store.loadPlannedWorkouts().isEmpty)
+}
+
 @Test func workoutInboxProcessorSchedulesPendingAndRemovesCancelled() async throws {
     let tempDir = FileManager.default.temporaryDirectory
         .appendingPathComponent("bulkhead-inbox-test-\(UUID().uuidString)", isDirectory: true)
@@ -526,17 +555,19 @@ private final class FakeWatchScheduler: WatchWorkoutScheduling, @unchecked Senda
         singleGoal: PlannedWorkoutStep(goalKind: .timeSeconds, goalValue: 900),
         status: .cancelled
     )
-    try store.savePlannedWorkout(pendingPlan)
-    try store.savePlannedWorkout(cancelledPlan)
+    try store.seedLegacyPlan(pendingPlan)
+    try store.seedLegacyPlan(cancelledPlan)
+    _ = try await scheduler.schedule(cancelledPlan)
 
     let report = try await processor.processInbox()
     #expect(report.scheduledIDs == [pendingPlan.id])
     #expect(report.cancelledIDs == [cancelledPlan.id])
     #expect(report.failedIDs.isEmpty)
 
-    let updatedPending = try store.loadPlannedWorkout(id: pendingPlan.id)
-    #expect(updatedPending?.status == .scheduled)
-    #expect(try store.loadPlannedWorkout(id: cancelledPlan.id) == nil)
+    let migrated = try BallastCommandRouter(store: store).trainingCalendar()
+    #expect(migrated.entries.first { $0.id == pendingPlan.id }?.delivery == .scheduled)
+    #expect(migrated.entries.first { $0.id == cancelledPlan.id }?.status == .cancelled)
+    #expect(try store.loadPlannedWorkouts().isEmpty)
     #expect(scheduler.removed() == [cancelledPlan.id])
 }
 #endif
@@ -627,7 +658,8 @@ private final class FakeWatchScheduler: WatchWorkoutScheduling, @unchecked Senda
                 distanceMeters: 2100,
                 averageHeartRateBPM: 152
             )
-        ]
+        ],
+        trainingPlanID: UUID()
     )
     let anchorBytes = Data("anchor-v1".utf8)
     dataSource.workoutBatchResults = [
@@ -642,10 +674,15 @@ private final class FakeWatchScheduler: WatchWorkoutScheduling, @unchecked Senda
         )
     ]
 
+    // A secondary device still syncs Health even if it cannot write the training calendar.
+    let owner = WorkoutInboxProcessor(store: containerStore, scheduler: FakeWatchScheduler(), deviceID: UUID())
+    try await owner.claimCalendar()
+    let secondary = WorkoutInboxProcessor(store: containerStore, scheduler: FakeWatchScheduler(), deviceID: UUID())
     let engine = HealthDeltaSyncEngine(
         dataSource: dataSource,
         containerStore: containerStore,
         anchorStore: anchorStore,
+        inboxProcessor: secondary,
         deviceName: "Test iPhone"
     )
 

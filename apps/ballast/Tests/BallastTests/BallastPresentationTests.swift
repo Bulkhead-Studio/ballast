@@ -1,0 +1,145 @@
+// BallastPresentationTests — User-visible destinations, daily disclosure and training order.
+// INVARIANT: Watch scheduling cannot create a second row for the same occurrence.
+// WHY: These checks run against public inputs without a paired Watch or personal Health records.
+
+import Foundation
+import Testing
+import BulkheadHealth
+@testable import Ballast
+
+@Test func existingLinksOpenTheCuratedDestinations() throws {
+    #expect(BallastTab.allCases == [.today, .train, .trends, .journal])
+    for (tokens, route): ([String], BallastRoute) in [
+        (["cockpit", "today", "", "unknown"], .tab(.today)),
+        (["train", "watch", "plans", "/TRAIN"], .tab(.train)),
+        (["journal", "habits"], .tab(.journal)),
+        (["healthspan", "trends"], .tab(.trends)),
+        (["settings", "scopes", "telegraph"], .settings),
+        (["sync"], .sync)
+    ] {
+        for token in tokens {
+            let url = try #require(URL(string: "ballast://\(token)"))
+            #expect(BallastRoute(url) == route)
+        }
+    }
+    let external = try #require(URL(string: "https://example.com"))
+    #expect(BallastRoute(external) == nil)
+}
+
+@MainActor @Test func disabledJournalNeverLeavesAnInvisibleTabSelected() async throws {
+    let state = BallastAppState()
+    let link = try #require(URL(string: "ballast://journal"))
+    await state.handleDeepLink(link)
+    #expect(state.selectedTab == .journal)
+    state.config.scopes.journal = false
+    #expect(state.selectedTab == .today)
+    state.sheet = .settings
+    await state.handleDeepLink(link)
+    #expect(state.sheet == nil)
+    #expect(state.selectedTab == .today)
+    await state.handleDeepLink(try #require(URL(string: "ballast://plans")))
+    await state.handleDeepLink(try #require(URL(string: "ballast://settings")))
+    #expect(state.sheet == .settings)
+    #expect(state.selectedTab == .train)
+}
+
+@Test func trainingMergesWatchOccurrencesWithoutLosingDifferentDaysOrActivities() throws {
+    let date = Date(timeIntervalSince1970: 1_800_000_000)
+    let plan = PlannedWatchWorkout(activityType: "running", displayName: "Intervals", scheduledFor: date.addingTimeInterval(20))
+    let lift = PlannedWatchWorkout(activityType: "strength_training", displayName: "Squat", scheduledFor: date.addingTimeInterval(-3600))
+    let completed = ScheduledWatchPlanSummary(id: plan.id, displayName: "Intervals", activityType: "running", scheduledDate: date, isComplete: true)
+    let next = ScheduledWatchPlanSummary(id: plan.id, displayName: "Intervals", activityType: "running", scheduledDate: date.addingTimeInterval(86400), isComplete: false)
+    let undated = ScheduledWatchPlanSummary(id: UUID(), displayName: "Ride", activityType: "cycling", scheduledDate: nil, isComplete: false)
+    let slots = [plan, lift].map { TrainingEntry(slot: TrainingSlot(watchPlan: $0)) }
+    let sessions = TrainingSession.schedule(entries: slots, watch: [next, undated, completed])
+    #expect(sessions.map(\.title) == ["Squat", "Intervals", "Intervals", "Ride"])
+    #expect(sessions.map(\.status) == [.pending, .completed, .scheduled, .scheduled])
+    #expect(sessions.map { $0.slot?.id } == [lift.id, plan.id, nil, nil])
+    #expect(Set(sessions.map(\.id)).count == sessions.count)
+}
+
+@Test func onlyUnusualVitalsExpandAndMissingReadingsAreNeverGreen() {
+    let checks = [BiomarkerRangeStatus.inRange, .cycleExpected, .depressed, .elevated].map {
+        BiomarkerCheck(metric: $0.rawValue, value: 1, unit: "", status: $0, note: "")
+    }
+    let report = HealthMonitorReport(status: .alert, outOfRangeCount: 2, checks: checks, headline: "")
+    #expect(report.flaggedChecks.map(\.status) == [.depressed, .elevated])
+    let empty = HealthMonitorReport(status: .nominal, outOfRangeCount: 0, headline: "")
+    #expect(empty.vitalsTitle == "No vitals recorded")
+    let nominal = HealthMonitorReport(status: .nominal, outOfRangeCount: 0, checks: Array(checks.prefix(2)), headline: "")
+    #expect(nominal.flaggedChecks.isEmpty)
+    #expect(nominal.vitalsTitle == "2 of 2 in range")
+}
+
+@Test func commonHabitsKeepStableOrderWhileCheckingIn() {
+    let yesterday = JournalEntry(day: "2026-12-10", tags: [JournalTagEntry(tag: "travel")])
+    let current = JournalEntry(day: "2026-12-11", tags: [JournalTagEntry(tag: "sauna")])
+    let ranked = HabitPreset.ranked(by: [current, yesterday], today: current.day)
+    #expect(ranked.first?.tag == "travel")
+    #expect(ranked.map(\.tag) == HabitPreset.ranked(by: [yesterday], today: current.day).map(\.tag))
+    #expect(Set(ranked.map(\.tag)).count == 12)
+}
+
+@MainActor @Test func aHabitAloneDoesNotReplaceHealthOnboardingWithAnEstimatedScore() {
+    let state = BallastAppState()
+    let day = "2026-12-12"
+    state.cockpit = BallastPhysiologyEngine().evaluateCockpit(
+        targetDay: day, dailySummaries: [], workouts: [],
+        journalEntries: [JournalEntry(day: day, tags: [JournalTagEntry(tag: "travel")])]
+    )
+    #expect(state.cockpit?.timeline.first?.kind == .journal)
+    #expect(!state.hasDailyData)
+}
+
+@Test func theNextSessionCanBeLaterOnTheSameDay() throws {
+    let start = Calendar.current.startOfDay(for: Date())
+    let evening = start.addingTimeInterval(18 * 3600)
+    let plans = [7, 19, 31].map { hour in
+        PlannedWatchWorkout(activityType: hour == 19 ? "strength_training" : "running",
+                            displayName: "Workout \(hour)", scheduledFor: start.addingTimeInterval(Double(hour * 3600)))
+    }
+    let schedule = TrainingSession.schedule(entries: plans.map { TrainingEntry(slot: TrainingSlot(watchPlan: $0)) }, watch: [])
+    #expect(schedule.first(where: { $0.isUpcoming(at: evening) })?.slot?.id == plans[1].id)
+    #expect(schedule.first(where: { $0.isUpcoming(at: evening.addingTimeInterval(7200)) })?.slot?.id == plans[2].id)
+}
+
+@MainActor @Test func installedCaptureAppsAreReachableBeforeTodaysFirstEntry() {
+    let state = BallastAppState()
+    let day = "2026-12-12"
+    state.cockpit = BallastPhysiologyEngine().evaluateCockpit(
+        targetDay: day, dailySummaries: [DailyHealthSummary(day: day, sleep: SleepSummary(totalHours: 7))],
+        workouts: []
+    )
+    #expect(!state.showsBody && !state.showsNutrition)
+    state.isTareInstalled = true
+    state.isGramInstalled = true
+    #expect(state.showsBody && state.showsNutrition)
+}
+
+@MainActor @Test func unrecognizedJournalInputIsReportedToTheEditor() async {
+    let state = BallastAppState()
+    await #expect(throws: BallastCommandError.emptyTags) {
+        try await state.logJournalQuickInput(String(repeating: "z", count: 40))
+    }
+}
+
+@Test func timedRunsPrecedeFlexibleSlotsAndRespectManualOrder() {
+    let first = TrainingSlot(day:"2027-03-08",time:"07:00",order:1,title:"Run")
+    let lift = TrainingSlot(day:first.day,title:"Lift",activity:"strength_training",exercises:[StrengthExercise(name:"Row")])
+    let second = TrainingSlot(day:first.day,time:"07:00",order:2,title:"Second")
+    let sessions = TrainingSession.schedule(entries:[lift,second,first].map { TrainingEntry(slot:$0) },watch:[])
+    #expect(sessions.map(\.title) == ["Run","Second","Lift"])
+}
+
+@MainActor @Test func historicalWorkoutsDoNotHideTodaysConnectionAction() throws {
+    let state = BallastAppState()
+    let start = try #require(BulkheadHealthCodec.date(fromDayString: "2026-12-08"))
+    let workout = WorkoutDeltaRecord(externalUUID: UUID(), activityType: "running",
+                                     start: start, end: start.addingTimeInterval(1800), durationSeconds: 1800)
+    state.recentWorkouts = [workout]
+    let engine = BallastPhysiologyEngine()
+    state.cockpit = engine.evaluateCockpit(targetDay: "2026-12-12", dailySummaries: [], workouts: [workout])
+    #expect(!state.hasDailyData)
+    state.cockpit = engine.evaluateCockpit(targetDay: "2026-12-08", dailySummaries: [], workouts: [workout])
+    #expect(state.hasDailyData)
+}

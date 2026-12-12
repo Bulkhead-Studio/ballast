@@ -1,17 +1,29 @@
-<p align="center"><img src="../../assets/telegraph-banner.svg" width="820" alt="Telegraph MCP — Local Mac MCP bridge between AI agents and Apple Health" /></p>
+<p align="center"><img src="../../assets/telegraph-banner.svg" width="820" alt="Telegraph connects your agent to Ballast" /></p>
 
-# Telegraph MCP (`tools/telegraph-mcp`)
+# Telegraph MCP
 
-The **Engine Order Telegraph** between the **Bridge** (Claude, Codex/ChatGPT, Gemini, Grok, T3) and the **Engine Room** (Apple Health + Apple Watch via `Ballast`, `Tare`, and `Gram`).
+A local Swift server connects your agent to Ballast over the private iCloud container. Run from this directory on macOS with access to the same iCloud account as your iPhone.
 
-- **Zero-dependency Swift 6 binary:** Directly links `../../packages/BulkheadCore` and `../../packages/BulkheadHealth` via `BallastCommandRouter` for single-source-of-truth physiology scoring and zero schema drift.
-- **Cockpit & read tools:** `get_cockpit_snapshot`, `explain_recovery`, `get_trends`, `get_workouts` (per-lap `workoutActivities` + iOS 27 HR zones), `get_daily_summary`, `get_medications` (iOS 26 read-only medications/adherence), `get_sync_status`.
-- **Agentic config & Journal tools:** `get_ballast_config`, `set_ballast_config` (scopes, AI mode, sleep goal, max HR, double-write guard), `log_journal_entry`, `get_journal_impacts`.
-- **Watch workout tools:** `schedule_watch_workout` (Apple `WorkoutKit` validation → iCloud `inbox/planned-workouts/` + optional `--cloudkit-nudge`), `list_planned_workouts`, `cancel_planned_workout`.
-- **Nutrition tools:** `log_gram_meal` / `list_gram_meals` / `cancel_gram_meal` (`Gram`-exclusive `inbox/gram-meals/`); `log_dietary_macros` / `list_dietary_macros` / `cancel_dietary_macros` (Option B `Ballast`-owned `inbox/dietary-entries/`).
-- **Run:**
-  ```sh
-  swift test
-  swift run telegraph-mcp --container <path>                # stdio MCP (default)
-  swift run telegraph-mcp --http 127.0.0.1:8787             # optional Streamable HTTP
-  ```
+```sh
+swift test
+swift run telegraph-mcp --agent-id coach
+```
+
+Use stdio by default, or add `--http 127.0.0.1:8787` for the local `/mcp` endpoint. Set `--container <dir>` to choose the Documents directory explicitly. `--cloudkit-nudge` requests a private CloudKit wake after queueing.
+
+Give each agent its own server and fixed `--agent-id` (default `local`). Clients sharing a process share its identity. The iPhone controls Telegraph access and programme grants.
+
+## Plan a training block
+
+1. Call `get_training_context` for the calendar revision, capabilities, grant, recent outcomes and Watch capacity.
+2. Read `get_training_program` with optional `program_id`, `session_id`, `from_day`, `through_day` and `detail`. Follow `next_offset` for more results. Use `detail: true` before replacing a prescription.
+3. Call `preview_training_change` with a new `change_id` UUID, `base_revision` and `actions`. A batch supports up to 512 expanded actions. Use `program`, `put`, `move`, `skip` or `cancel`. A `put` replaces one complete slot. The first week counts toward `repeat_weeks`.
+4. Review the diff. Send the same arguments plus the returned `digest` to `apply_training_change`. Retry unchanged with the same change ID. If the revision changed, refresh and preview a new batch.
+5. A queued change waits for the phone. Read its receipt via `get_training_program` with `change_id` alone. Check each session’s delivery and completion separately. Only timed cardio can sync to WorkoutKit.
+
+[Mixed programme tests](Tests/TelegraphMCPTests/TrainingToolsTests.swift) exercise the actual JSON-RPC requests, approval and readback. [Tool schemas](Sources/TelegraphMCPCore/TrainingSchemas.swift) specify fields and units. Structured results include a JSON text fallback.
+
+## Other tools
+
+- `schedule_watch_workout` and `cancel_planned_workout` queue one standalone session change for review. Editing or cancelling requires its ID and current `base_revision`. Supply `scheduled_for` as an ISO 8601 timestamp. Without a timestamp, the server uses 08:00 tomorrow in the Mac’s time zone. `list_planned_workouts` keeps the existing text array format.
+- Use [health, configuration, journal and nutrition tools](Sources/TelegraphMCPCore/TelegraphMCPServer.swift) for metrics, laps, preferences, habits and Gram handoffs.

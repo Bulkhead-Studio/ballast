@@ -96,7 +96,7 @@ public final class LiveCloudKitPushCoordinator: CloudKitPushCoordinating, @unche
     }
 
     /// Writes a lightweight Private CloudKit nudge record so the user's iPhone receives a
-    /// silent push and drains `inbox/planned-workouts/` into `WorkoutScheduler`.
+    /// silent push and checks for pending programme changes.
     public func publishPlanNudge(planID: UUID, scheduledFor: Date) async throws {
         let ckContainer = container()
         let status = try await ckContainer.accountStatus()

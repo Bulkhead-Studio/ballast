@@ -147,6 +147,7 @@ public struct WorkoutDeltaRecord: Codable, Equatable, Identifiable, Sendable {
     public let sourceName: String?
     public let segments: [WorkoutSegmentRecord]
     public let events: [WorkoutEventRecord]
+    public let trainingPlanID: UUID?
 
     public init(
         schemaVersion: Int = BulkheadContainerLayout.schemaVersion,
@@ -173,7 +174,8 @@ public struct WorkoutDeltaRecord: Codable, Equatable, Identifiable, Sendable {
         runningVerticalOscillationCm: Double? = nil,
         sourceName: String? = nil,
         segments: [WorkoutSegmentRecord] = [],
-        events: [WorkoutEventRecord] = []
+        events: [WorkoutEventRecord] = [],
+        trainingPlanID: UUID? = nil
     ) {
         self.schemaVersion = schemaVersion
         self.externalUUID = externalUUID
@@ -200,6 +202,7 @@ public struct WorkoutDeltaRecord: Codable, Equatable, Identifiable, Sendable {
         self.sourceName = sourceName
         self.segments = segments
         self.events = events
+        self.trainingPlanID = trainingPlanID
     }
 
     public init(from decoder: Decoder) throws {
@@ -229,6 +232,7 @@ public struct WorkoutDeltaRecord: Codable, Equatable, Identifiable, Sendable {
         sourceName = try c.decodeIfPresent(String.self, forKey: .sourceName)
         segments = try c.decodeIfPresent([WorkoutSegmentRecord].self, forKey: .segments) ?? []
         events = try c.decodeIfPresent([WorkoutEventRecord].self, forKey: .events) ?? []
+        trainingPlanID = try c.decodeIfPresent(UUID.self, forKey: .trainingPlanID)
     }
 
     public var paceSecondsPerKilometer: Double? {

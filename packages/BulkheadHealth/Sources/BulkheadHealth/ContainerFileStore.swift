@@ -35,9 +35,7 @@ public protocol HealthContainerStore: Sendable {
     func loadDailySummaries(days: Int?, exactDay: String?) throws -> [DailyHealthSummary]
     func saveSyncStatus(_ status: SyncStatusRecord) throws
     func loadSyncStatus() throws -> SyncStatusRecord?
-    func savePlannedWorkout(_ plan: PlannedWatchWorkout) throws
     func loadPlannedWorkouts(status: PlannedWorkoutStatus?) throws -> [PlannedWatchWorkout]
-    func loadPlannedWorkout(id: UUID) throws -> PlannedWatchWorkout?
     func deletePlannedWorkout(id: UUID) throws
     func saveGramMeal(_ meal: PlannedGramMeal) throws
     func loadGramMeals(status: PlannedGramMealStatus?) throws -> [PlannedGramMeal]
@@ -140,7 +138,7 @@ public final class CoordinatedContainerFileStore: HealthContainerStore, @uncheck
         records.reserveCapacity(files.count)
         for file in files {
             if let data = try readData(from: file),
-               let record = try? decoder.decode(WorkoutDeltaRecord.self, from: data) {
+               let record = try? decoder.decode(WorkoutDeltaRecord.self, from: data), !Self.isSample(record) {
                 if let since, record.start < since { continue }
                 if let normalizedActivity, !normalizedActivity.isEmpty,
                    record.activityType.lowercased() != normalizedActivity {
@@ -166,29 +164,29 @@ public final class CoordinatedContainerFileStore: HealthContainerStore, @uncheck
     }
 
     public func loadDailySummaries(days: Int? = nil, exactDay: String? = nil) throws -> [DailyHealthSummary] {
-        let dir = directoryURL(BulkheadContainerLayout.dailyMetricsDirectory)
-        let decoder = BulkheadHealthCodec.makeDecoder()
+        try loadDays(in: BulkheadContainerLayout.dailyMetricsDirectory, days: days, exactDay: exactDay, excluding: Self.isSample)
+    }
 
+    private func loadDays<Row: Decodable & Identifiable>(
+        in directory: String, days: Int?, exactDay: String?, excluding isSample: (Row) -> Bool
+    ) throws -> [Row] where Row.ID == String {
+        let dir = directoryURL(directory)
+        let decoder = BulkheadHealthCodec.makeDecoder()
         if let exactDay, !exactDay.isEmpty {
-            let fileURL = dir.appendingPathComponent("\(exactDay).json")
-            guard let data = try readData(from: fileURL) else { return [] }
-            return [try decoder.decode(DailyHealthSummary.self, from: data)]
+            guard let data = try readData(from: dir.appendingPathComponent("\(exactDay).json")) else { return [] }
+            let row = try decoder.decode(Row.self, from: data)
+            return isSample(row) ? [] : [row]
         }
 
-        let files = try listJSONFiles(in: dir)
-        var summaries: [DailyHealthSummary] = []
-        summaries.reserveCapacity(files.count)
-        for file in files {
+        var rows: [Row] = []
+        for file in try listJSONFiles(in: dir) {
             if let data = try readData(from: file),
-               let summary = try? decoder.decode(DailyHealthSummary.self, from: data) {
-                summaries.append(summary)
+               let row = try? decoder.decode(Row.self, from: data), !isSample(row) {
+                rows.append(row)
             }
         }
-        summaries.sort { $0.day > $1.day }
-        if let days, days > 0, summaries.count > days {
-            return Array(summaries.prefix(days))
-        }
-        return summaries
+        rows.sort { $0.id > $1.id }
+        return days.flatMap { $0 > 0 ? Array(rows.prefix($0)) : nil } ?? rows
     }
 
     // MARK: - Sync Status
@@ -203,16 +201,13 @@ public final class CoordinatedContainerFileStore: HealthContainerStore, @uncheck
         let fileURL = directoryURL(BulkheadContainerLayout.syncStateDirectory)
             .appendingPathComponent(BulkheadContainerLayout.syncStatusFilename)
         guard let data = try readData(from: fileURL) else { return nil }
-        return try BulkheadHealthCodec.makeDecoder().decode(SyncStatusRecord.self, from: data)
+        let status = try BulkheadHealthCodec.makeDecoder().decode(SyncStatusRecord.self, from: data)
+        if status.deviceName == "Sample Dataset", status.workoutsSyncedCount == 2,
+           status.dailyDaysSyncedCount == 35, status.lastSyncStartedAt == status.lastSuccessAt { return nil }
+        return status
     }
 
-    // MARK: - Planned Workouts Inbox
-
-    public func savePlannedWorkout(_ plan: PlannedWatchWorkout) throws {
-        let dir = directoryURL(BulkheadContainerLayout.plannedWorkoutsDirectory)
-        let fileURL = dir.appendingPathComponent("\(plan.id.uuidString.lowercased()).json")
-        try writeJSON(plan, to: fileURL)
-    }
+    // MARK: - One-way import of pre-programme plans
 
     public func loadPlannedWorkouts(status: PlannedWorkoutStatus? = nil) throws -> [PlannedWatchWorkout] {
         let dir = directoryURL(BulkheadContainerLayout.plannedWorkoutsDirectory)
@@ -230,13 +225,6 @@ public final class CoordinatedContainerFileStore: HealthContainerStore, @uncheck
         }
         plans.sort { $0.scheduledFor < $1.scheduledFor }
         return plans
-    }
-
-    public func loadPlannedWorkout(id: UUID) throws -> PlannedWatchWorkout? {
-        let fileURL = directoryURL(BulkheadContainerLayout.plannedWorkoutsDirectory)
-            .appendingPathComponent("\(id.uuidString.lowercased()).json")
-        guard let data = try readData(from: fileURL) else { return nil }
-        return try BulkheadHealthCodec.makeDecoder().decode(PlannedWatchWorkout.self, from: data)
     }
 
     public func deletePlannedWorkout(id: UUID) throws {
@@ -363,29 +351,7 @@ public final class CoordinatedContainerFileStore: HealthContainerStore, @uncheck
     }
 
     public func loadJournalEntries(days: Int? = nil, exactDay: String? = nil) throws -> [JournalEntry] {
-        let dir = directoryURL(BulkheadContainerLayout.journalDirectory)
-        let decoder = BulkheadHealthCodec.makeDecoder()
-
-        if let exactDay, !exactDay.isEmpty {
-            let fileURL = dir.appendingPathComponent("\(exactDay).json")
-            guard let data = try readData(from: fileURL) else { return [] }
-            return [try decoder.decode(JournalEntry.self, from: data)]
-        }
-
-        let files = try listJSONFiles(in: dir)
-        var entries: [JournalEntry] = []
-        entries.reserveCapacity(files.count)
-        for file in files {
-            if let data = try readData(from: file),
-               let entry = try? decoder.decode(JournalEntry.self, from: data) {
-                entries.append(entry)
-            }
-        }
-        entries.sort { $0.day > $1.day }
-        if let days, days > 0, entries.count > days {
-            return Array(entries.prefix(days))
-        }
-        return entries
+        try loadDays(in: BulkheadContainerLayout.journalDirectory, days: days, exactDay: exactDay, excluding: isSample)
     }
 
     // MARK: - Read-Only Gram Sibling Context
@@ -397,29 +363,7 @@ public final class CoordinatedContainerFileStore: HealthContainerStore, @uncheck
     }
 
     public func loadGramSiblingContexts(days: Int? = nil, exactDay: String? = nil) throws -> [GramSiblingDailyContext] {
-        let dir = directoryURL(BulkheadContainerLayout.gramContextDirectory)
-        let decoder = BulkheadHealthCodec.makeDecoder()
-
-        if let exactDay, !exactDay.isEmpty {
-            let fileURL = dir.appendingPathComponent("\(exactDay).json")
-            guard let data = try readData(from: fileURL) else { return [] }
-            return [try decoder.decode(GramSiblingDailyContext.self, from: data)]
-        }
-
-        let files = try listJSONFiles(in: dir)
-        var contexts: [GramSiblingDailyContext] = []
-        contexts.reserveCapacity(files.count)
-        for file in files {
-            if let data = try readData(from: file),
-               let ctx = try? decoder.decode(GramSiblingDailyContext.self, from: data) {
-                contexts.append(ctx)
-            }
-        }
-        contexts.sort { $0.day > $1.day }
-        if let days, days > 0, contexts.count > days {
-            return Array(contexts.prefix(days))
-        }
-        return contexts
+        try loadDays(in: BulkheadContainerLayout.gramContextDirectory, days: days, exactDay: exactDay, excluding: isSample)
     }
 
     // MARK: - Read-Only Medications Snapshot (iOS 26+ Apple Health)
@@ -439,7 +383,7 @@ public final class CoordinatedContainerFileStore: HealthContainerStore, @uncheck
 
     // MARK: - Coordinated Primitives
 
-    private func deleteFile(at fileURL: URL) throws {
+    func deleteFile(at fileURL: URL) throws {
         guard fileManager.fileExists(atPath: fileURL.path) else { return }
 
         var coordinatorError: NSError?
@@ -460,7 +404,7 @@ public final class CoordinatedContainerFileStore: HealthContainerStore, @uncheck
         rootURL.appendingPathComponent(relativePath, isDirectory: true)
     }
 
-    private func listJSONFiles(in directory: URL) throws -> [URL] {
+    func listJSONFiles(in directory: URL) throws -> [URL] {
         guard fileManager.fileExists(atPath: directory.path) else { return [] }
         let items = try fileManager.contentsOfDirectory(
             at: directory,
@@ -470,7 +414,7 @@ public final class CoordinatedContainerFileStore: HealthContainerStore, @uncheck
         return items.filter { $0.pathExtension.lowercased() == "json" }.sorted { $0.lastPathComponent < $1.lastPathComponent }
     }
 
-    private func writeJSON<T: Encodable>(_ value: T, to fileURL: URL) throws {
+    func writeJSON<T: Encodable>(_ value: T, to fileURL: URL, immutable: Bool = false) throws {
         let data = try BulkheadHealthCodec.makeEncoder().encode(value)
         let parent = fileURL.deletingLastPathComponent()
         try fileManager.createDirectory(at: parent, withIntermediateDirectories: true)
@@ -480,6 +424,9 @@ public final class CoordinatedContainerFileStore: HealthContainerStore, @uncheck
         let coordinator = NSFileCoordinator()
         coordinator.coordinate(writingItemAt: fileURL, options: .forReplacing, error: &coordinatorError) { coordinatedURL in
             do {
+                if immutable, fileManager.fileExists(atPath: coordinatedURL.path) {
+                    throw TrainingError.conflict("id", "This change ID is already in use.")
+                }
                 try data.write(to: coordinatedURL, options: [.atomic])
             } catch {
                 writeError = error
@@ -489,7 +436,7 @@ public final class CoordinatedContainerFileStore: HealthContainerStore, @uncheck
         if let writeError { throw writeError }
     }
 
-    private func readData(from fileURL: URL) throws -> Data? {
+    func readData(from fileURL: URL) throws -> Data? {
         guard fileManager.fileExists(atPath: fileURL.path) else { return nil }
         var coordinatorError: NSError?
         var readError: Error?

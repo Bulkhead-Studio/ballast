@@ -1,9 +1,20 @@
-<p align="center"><img src="../../assets/ballast-banner.svg" width="820" alt="Ballast — Hardware-agnostic Apple Health recovery, strain, sleep &amp; agentic telemetry" /></p>
+<p align="center"><img src="../../assets/ballast-banner.svg" width="820" alt="Ballast — Apple Health recovery, strain, sleep and training" /></p>
 
-# Ballast (`apps/ballast`)
+# Ballast
 
-Native iOS 26/27 Liquid Glass hardware-agnostic health cockpit & agentic Apple Health bridge — transparent open-source physiology math, zero built-in LLM lock-in, zero developer servers.
+Ballast brings Apple Health recovery, sleep and training together on iPhone. Tap **Connect Apple Health** in Welcome or on an empty Today screen.
 
-- **Core (Read-Only Apple Health):** 60-day rolling baseline backfill, multi-source sleep deduplication, nocturnal HRV (RMSSD from `HKHeartbeatSeriesSample` with asleep-SDNN fallback), Recovery, Sleep Performance & Debt, dynamic Strain, Energy Bank, Daytime Stress, Health Monitor anomaly guard, Unified Timeline, Cardio PRs, and Healthspan velocity.
-- **Opt-In Scopes & Agentic Rails:** Journal & paired Impact Matrix, Apple Watch `WorkoutKit` scheduling (`WorkoutScheduler` + native `.workoutPreview`), offline Siri/Shortcuts `AppIntents` (`ballast://` deep links), optional stateless `FoundationModels` (`PrivateCloudComputeLanguageModel` / on-device) morning brief & ephemeral Q&A, `telegraph-mcp` over private iCloud Ubiquity Container (including synced `config/` and optional raw-macro `inbox/dietary-entries/`), Keychain webhooks, and Phase 2 Hevy-class Strength + Watch companion (`StrengthWorkoutMetadataSeam`).
-- **Build & Deploy:** From repo root, run `./infra/drydock/deploy-wifi.sh apps/ballast Ballast` (auto-reads `CFBundleIdentifier` and guards against duplicates).
+- [Today](Sources/Views/TodayCockpitView.swift) shows daily scores and unusual readings. Tap a score for its calculation, the brief for questions, or Day Log for the timeline.
+- [Train](Sources/Views/TrainView.swift) shows a week of runs and lifts. Use **+** to create a programme or add a session. Tap the week heading to change programmes. Use **… → Copy Week** to repeat a mixed week.
+- [Trends](Sources/Views/TrendsView.swift) charts recovery, strain and HRV. Tap Sleep Regularity or Training Load for the method.
+- [Journal](Sources/Views/JournalView.swift) ranks frequent habits and compares the following day with days without each habit.
+- [Settings](Sources/Views/BallastSettingsView.swift) opens from the gear on Today. Agent Bridge & Diagnostics contains [Telegraph](../../tools/telegraph-mcp/README.md), private webhooks and sync status.
+
+## Training
+
+- [Edit a session](Sources/Views/TrainEditor.swift) to move it, change future copies or set up intervals. Timed cardio syncs to Apple Watch for today and the next six days, within available space. Start a scheduled run in Workout on Apple Watch.
+- [Strength sessions](Sources/Views/TrainSessionDetail.swift) hold planned exercises, sets, rep ranges, weight, effort and rest. Link an existing Apple Health workout after training. Live set logging is deferred.
+- [Review Changes](Sources/Views/TrainingReview.swift) in Train accepts or declines a whole agent proposal. Use **… → Programme Changes** for delegation and undo. Manually edited sessions stay pinned until you choose **Allow Agent Edits**.
+- [Design decisions](../../DECISIONS.md#mixed-training-programmes-before-phase-2) explain the calendar, device scheduling and completion rules.
+
+Build and install with [Drydock](../../infra/drydock/README.md) from the repo root using `./infra/drydock/deploy-wifi.sh apps/ballast Ballast --release`.

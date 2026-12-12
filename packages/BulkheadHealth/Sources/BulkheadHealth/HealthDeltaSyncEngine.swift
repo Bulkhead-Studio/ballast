@@ -9,6 +9,7 @@ import Foundation
 import BulkheadCore
 #if canImport(HealthKit)
 import HealthKit
+import WorkoutKit
 
 public enum HealthSyncError: Error, Equatable, LocalizedError, Sendable {
     case healthKitUnavailable
@@ -113,6 +114,7 @@ public actor HealthDeltaSyncEngine {
     private var backgroundDeliveryEnabled = false
     private var cloudKitSubscriptionActive = false
     private var isSyncing = false
+    private var waitingConnections: [CheckedContinuation<Void, Never>] = []
 
     public init(
         dataSource: any HealthKitDataSource,
@@ -138,19 +140,35 @@ public actor HealthDeltaSyncEngine {
         pendingUnlockRetry
     }
 
-    public func requestAuthorizationAndStartObservers() async throws -> Bool {
+    public func connect() async throws -> SyncRunOutcome {
         guard dataSource.isHealthDataAvailable() else {
             throw HealthSyncError.healthKitUnavailable
         }
         try await dataSource.requestReadAuthorization()
-        let enabled = try await dataSource.enableBackgroundObservers { [weak self] in
+
+        // An observer can fire during registration. Reserve the first full import before
+        // installing the observers so their short refresh cannot displace it.
+        while isSyncing {
+            await withCheckedContinuation { waitingConnections.append($0) }
+        }
+        try Task.checkCancellation()
+        isSyncing = true
+        defer { finishSync() }
+        backgroundDeliveryEnabled = try await dataSource.enableBackgroundObservers { [weak self] in
             guard let self else { return }
             Task {
                 _ = await self.syncNow(dailyLookbackDays: 3, preferBackgroundWebhook: true)
             }
         }
-        backgroundDeliveryEnabled = enabled
-        return enabled
+        return await performSync(dailyLookbackDays: Self.defaultInitialBackfillDays,
+                                 preferBackgroundWebhook: false, now: Date())
+    }
+
+    private func finishSync() {
+        isSyncing = false
+        let waiting = waitingConnections
+        waitingConnections.removeAll()
+        for connection in waiting { connection.resume() }
     }
 
     public func requestMedicationPerObjectAuthorization() async throws {
@@ -170,17 +188,22 @@ public actor HealthDeltaSyncEngine {
         preferBackgroundWebhook: Bool = false,
         now: Date = Date()
     ) async -> SyncRunOutcome {
-        let existingStatus = (try? containerStore.loadSyncStatus()) ?? SyncStatusRecord()
         guard !isSyncing else {
             return SyncRunOutcome(
-                status: existingStatus,
+                status: (try? containerStore.loadSyncStatus()) ?? SyncStatusRecord(),
                 syncedWorkouts: [],
                 syncedDailySummaries: [],
                 deferredUntilUnlock: pendingUnlockRetry
             )
         }
         isSyncing = true
-        defer { isSyncing = false }
+        defer { finishSync() }
+        return await performSync(dailyLookbackDays: dailyLookbackDays,
+                                 preferBackgroundWebhook: preferBackgroundWebhook, now: now)
+    }
+
+    private func performSync(dailyLookbackDays: Int?, preferBackgroundWebhook: Bool, now: Date) async -> SyncRunOutcome {
+        let existingStatus = (try? containerStore.loadSyncStatus()) ?? SyncStatusRecord()
 
         // Always process pending Watch inbox plans even if HealthKit is unavailable or locked.
         _ = try? await inboxProcessor?.processInbox(now: now)
@@ -208,6 +231,10 @@ public actor HealthDeltaSyncEngine {
             if let nextAnchorData = batch.nextAnchorData {
                 // INVARIANT: Commit anchor ONLY after every workout delta is atomically written.
                 try anchorStore.saveAnchorData(nextAnchorData, forKey: Self.workoutAnchorKey)
+            }
+            if batch.workouts.contains(where: { $0.trainingPlanID != nil }) {
+                // A secondary phone still owns its local Health anchor.
+                _ = try? await inboxProcessor?.processInbox(now: now)
             }
 
             let resolvedLookbackDays: Int
@@ -315,9 +342,9 @@ public actor HealthDeltaSyncEngine {
             ?? previous.workoutsSyncedCount
         let dailyCount = (try? containerStore.loadDailySummaries(days: nil, exactDay: nil).count)
             ?? previous.dailyDaysSyncedCount
-        let allPlans = (try? containerStore.loadPlannedWorkouts(status: nil)) ?? []
-        let scheduledCount = allPlans.filter { $0.status == .scheduled }.count
-        let pendingCount = allPlans.filter { $0.status == .pending }.count
+        let router = BallastCommandRouter(store: containerStore)
+        let scheduledCount = (try? router.trainingCalendar().entries.filter { $0.delivery == .scheduled }.count) ?? previous.scheduledPlansCount
+        let pendingCount = (try? router.trainingRequests().count) ?? previous.pendingInboxPlansCount
 
         return SyncStatusRecord(
             lastSyncStartedAt: startedAt,
@@ -424,7 +451,12 @@ public final class LiveHealthKitDataSource: HealthKitDataSource, @unchecked Send
 
         let (workouts, deleted, nextAnchor) = try await executeAnchoredWorkoutQuery(anchor: startingAnchor)
         let effortOverrides = await queryMostRelevantWorkoutEfforts(for: workouts)
-        let records = workouts.map { mapWorkout($0, effortOverride: effortOverrides[$0.uuid]) }
+        var records: [WorkoutDeltaRecord] = []
+        for workout in workouts {
+            try Task.checkCancellation()
+            let planID = try? await workout.workoutPlan?.id
+            records.append(mapWorkout(workout, effortOverride: effortOverrides[workout.uuid], trainingPlanID: planID))
+        }
         let archivedAnchor = try NSKeyedArchiver.archivedData(withRootObject: nextAnchor, requiringSecureCoding: true)
         return WorkoutDeltaBatch(
             workouts: records,
@@ -734,7 +766,8 @@ public final class LiveHealthKitDataSource: HealthKitDataSource, @unchecked Send
 
     private func mapWorkout(
         _ workout: HKWorkout,
-        effortOverride: (score: Double, source: String)? = nil
+        effortOverride: (score: Double, source: String)? = nil,
+        trainingPlanID: UUID? = nil
     ) -> WorkoutDeltaRecord {
         let metadata = workout.metadata ?? [:]
         let externalUUID: UUID
@@ -862,7 +895,8 @@ public final class LiveHealthKitDataSource: HealthKitDataSource, @unchecked Send
             runningVerticalOscillationCm: vertOsc,
             sourceName: workout.sourceRevision.source.name,
             segments: segments,
-            events: events
+            events: events,
+            trainingPlanID: trainingPlanID
         )
     }
 

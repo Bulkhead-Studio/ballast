@@ -4,16 +4,6 @@ import Testing
 import BulkheadHealth
 @testable import Ballast
 
-@Test func deepLinkRouterMapsEveryBallastURLCleanly() throws {
-    #expect(BallastTab.fromDeepLink(try #require(URL(string: "ballast://cockpit"))) == (.cockpit, false))
-    #expect(BallastTab.fromDeepLink(try #require(URL(string: "ballast://trends"))) == (.trends, false))
-    #expect(BallastTab.fromDeepLink(try #require(URL(string: "ballast://journal"))) == (.journal, false))
-    #expect(BallastTab.fromDeepLink(try #require(URL(string: "ballast://watch"))) == (.watch, false))
-    #expect(BallastTab.fromDeepLink(try #require(URL(string: "ballast://settings"))) == (.settings, false))
-    #expect(BallastTab.fromDeepLink(try #require(URL(string: "ballast://sync"))) == (.cockpit, true))
-    #expect(BallastTab.fromDeepLink(try #require(URL(string: "https://example.com"))) == (nil, false))
-}
-
 @Test func ballastAIServiceDeterministicFallbacksWorkWithAIModeOff() async throws {
     let tags = BallastAIService.deterministicKeywordTags(from: "Had 2 espressos at 4pm and 20m sauna + magnesium")
     let tagNames = Set(tags.map(\.tag))

@@ -10,46 +10,27 @@ import BulkheadHealth
 
 struct BallastSettingsView: View {
     @Bindable var state: BallastAppState
-    @State private var secretInput = ""
+    @Environment(\.dismiss) private var dismiss
 
     var body: some View {
         NavigationStack {
             Form {
                 Section {
-                    Toggle("Journal & Impact Matrix", isOn: Binding(
+                    Toggle("Journal", isOn: Binding(
                         get: { state.config.scopes.journal },
                         set: { v in Task { await state.updateConfig(BallastConfigPatch(journalScope: v)) } }
                     ))
-                    Toggle("Healthspan Trajectory", isOn: Binding(
+                    Toggle("Healthspan", isOn: Binding(
                         get: { state.config.scopes.healthspan },
                         set: { v in Task { await state.updateConfig(BallastConfigPatch(healthspanScope: v)) } }
                     ))
-                    Toggle("Telegraph MCP Bridge", isOn: Binding(
-                        get: { state.config.scopes.telegraphMCP },
-                        set: { v in Task { await state.updateConfig(BallastConfigPatch(telegraphMCPScope: v)) } }
-                    ))
-                    Toggle("Private Delta Webhooks", isOn: Binding(
-                        get: { state.config.scopes.privateWebhooks },
-                        set: { v in Task { await state.updateConfig(BallastConfigPatch(privateWebhooksScope: v)) } }
-                    ))
-                    Toggle("Raw-Macro MCP Write (Option B)", isOn: Binding(
-                        get: { state.config.scopes.rawMacroMCPWrite },
-                        set: { v in Task { await state.updateConfig(BallastConfigPatch(rawMacroMCPWriteScope: v)) } }
-                    ))
-                    if state.config.scopes.rawMacroMCPWrite && state.isGramInstalled {
-                        Toggle("Allow Alongside Gram (Caution)", isOn: Binding(
-                            get: { state.config.allowRawMacroWriteAlongsideGram },
-                            set: { v in Task { await state.updateConfig(BallastConfigPatch(allowRawMacroWriteAlongsideGram: v)) } }
-                        ))
-                    }
+                    Button("Show Welcome Guide", systemImage: "hand.wave") { state.sheet = .welcome }
                 } header: {
-                    Text("Opt-In Scopes")
-                } footer: {
-                    Text("Synced via private iCloud config/ballast-config.json so Siri, Shortcuts, and your MCP agent read and mutate the same scopes.")
+                    Text("Features")
                 }
 
                 Section {
-                    Picker("In-App Apple Intelligence", selection: Binding(
+                    Picker("Mode", selection: Binding(
                         get: { state.config.aiMode },
                         set: { mode in Task { await state.updateConfig(BallastConfigPatch(aiMode: mode)) } }
                     )) {
@@ -58,19 +39,19 @@ struct BallastSettingsView: View {
                         }
                     }
 
-                    LabeledContent("Runtime Status") {
+                    LabeledContent("Availability") {
                         Text(state.aiAvailability.detail)
                             .font(.caption)
                             .foregroundStyle(.secondary)
                             .multilineTextAlignment(.trailing)
                     }
                 } header: {
-                    Text("Bounded In-App AI")
+                    Text("Apple Intelligence")
                 } footer: {
-                    Text("Stateless single-turn morning brief, NL journal tags, and ephemeral Q&A only. Never stores chat memory or calls third-party APIs.")
+                    Text("Optional for briefs, questions and habit logging. Ballast keeps no chat history.")
                 }
 
-                Section("Physiology Calibration") {
+                Section("Calibration") {
                     Stepper(
                         value: Binding(
                             get: { state.config.sleepGoalHours },
@@ -94,151 +75,176 @@ struct BallastSettingsView: View {
                     }
                 }
 
-                Section("Bulkhead Sibling Vessels") {
-                    HStack {
-                        Label("Tare (BLE Scales)", systemImage: "scalemass.fill")
-                        Spacer()
-                        if state.isTareInstalled {
-                            Button("Open") { state.openSiblingVessel("tare") }
-                                .buttonStyle(.bordered)
-                                .controlSize(.small)
-                        } else {
-                            Text("Read via HealthKit")
-                                .font(.caption)
-                                .foregroundStyle(.secondary)
-                        }
+                Section("Connected Apps") {
+                    Button("Reconnect Apple Health", systemImage: "heart.fill") {
+                        Task { await state.syncNow(requestAccess: true) }
                     }
-
-                    HStack {
-                        Label("Gram (Macro Points)", systemImage: "fork.knife")
-                        Spacer()
-                        if state.isGramInstalled {
-                            Button("Open") { state.openSiblingVessel("gram") }
-                                .buttonStyle(.bordered)
-                                .controlSize(.small)
-                        } else {
-                            Text("Read via HealthKit")
-                                .font(.caption)
-                                .foregroundStyle(.secondary)
-                        }
-                    }
-                }
-
-                if state.config.scopes.privateWebhooks {
-                    Section("Private Webhook") {
-                        Toggle("Enable Delta Webhooks", isOn: $state.webhookEnabled)
-                            .onChange(of: state.webhookEnabled) { _, _ in
-                                Task { await state.saveWebhookSettings() }
-                            }
-
-                        TextField("https://hooks.example/api/hooks/ballast", text: $state.webhookURLText)
-                            .textInputAutocapitalization(.never)
-                            .autocorrectionDisabled()
-                            .keyboardType(.URL)
-
-                        Picker("Authentication", selection: $state.webhookAuthMode) {
-                            ForEach(WebhookAuthMode.allCases, id: \.self) { mode in
-                                Text(mode.displayName).tag(mode)
-                            }
-                        }
-
-                        Button("Save Endpoint") {
-                            Task { await state.saveWebhookSettings() }
-                        }
-                        .buttonStyle(.glass)
-
-                        HStack {
-                            Label(
-                                state.hasStoredWebhookSecret ? "Secret Stored in Keychain" : "No Secret Stored",
-                                systemImage: state.hasStoredWebhookSecret ? "key.fill" : "key"
-                            )
-                            .foregroundStyle(state.hasStoredWebhookSecret ? BulkheadPalette.gaugeEmerald : .secondary)
-                            Spacer()
-                            if state.hasStoredWebhookSecret {
-                                Button("Clear", role: .destructive) {
-                                    Task { await state.clearWebhookSecret() }
-                                }
-                                .font(.caption)
-                            }
-                        }
-
-                        SecureField("Paste Bearer / HMAC secret", text: $secretInput)
-                            .textInputAutocapitalization(.never)
-                            .autocorrectionDisabled()
-
-                        Button("Store in Keychain") {
-                            let value = secretInput
-                            secretInput = ""
-                            Task { await state.saveWebhookSecret(value) }
-                        }
-                        .disabled(secretInput.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
-
-                        GlassEffectContainer(spacing: 10) {
-                            HStack {
-                                Button {
-                                    Task { await state.sendWebhookPing() }
-                                } label: {
-                                    Label(state.isPinging ? "Pinging..." : "Test Ping", systemImage: "paperplane.fill")
-                                }
-                                .buttonStyle(.glassProminent)
-                                .disabled(state.isPinging || state.webhookURLText.isEmpty)
-
-                                Spacer()
-
-                                if state.pendingWebhookCount > 0 {
-                                    Button("Flush (\(state.pendingWebhookCount))") {
-                                        Task { await state.flushWebhookQueue() }
-                                    }
-                                    .buttonStyle(.glass)
-                                }
-                            }
-                        }
-
-                        if let pingMsg = state.lastPingMessage {
-                            Label(
-                                pingMsg,
-                                systemImage: state.lastPingSucceeded == true ? "checkmark.circle.fill" : "xmark.octagon.fill"
-                            )
-                            .foregroundStyle(state.lastPingSucceeded == true ? BulkheadPalette.gaugeEmerald : .red)
-                            .font(.caption.monospaced())
-                        }
-                    }
-                }
-
-                Section("Apple Health & Bridge Daemons") {
-                    LabeledContent("Container") {
-                        Text(state.isICloudContainer ? "Private iCloud" : "Local Fallback")
-                            .foregroundStyle(state.isICloudContainer ? BulkheadPalette.gaugeEmerald : .secondary)
-                    }
-                    LabeledContent("CloudKit Push", value: state.cloudKitResult.state.rawValue)
-                    LabeledContent("Watch Auth", value: state.watchAuthState.rawValue)
-
-                    Button {
-                        Task { await state.authorizeHealthKit() }
-                    } label: {
-                        Label("Reconnect Apple Health & Observers", systemImage: "heart.fill")
-                    }
-
-                    Button {
+                    .disabled(state.isSyncing)
+                    Button("Share Medications", systemImage: "pills.fill") {
                         Task { await state.authorizeMedicationsContext() }
-                    } label: {
-                        Label("Share Medications Context (Optional)", systemImage: "pills.fill")
                     }
-
-                    Button {
-                        state.showOnboarding = true
+                    sibling("Tare", icon: "scalemass.fill", installed: state.isTareInstalled)
+                    sibling("Gram", icon: "fork.knife", installed: state.isGramInstalled)
+                    NavigationLink {
+                        BridgeSettingsView(state: state)
                     } label: {
-                        Label("Show Welcome Guide", systemImage: "hand.wave.fill")
-                    }
-
-                    Button {
-                        Task { await state.seedDemoHistory() }
-                    } label: {
-                        Label("Load 35-Day Sample Dataset", systemImage: "sparkles.rectangle.stack")
+                        Label("Agent Bridge & Diagnostics", systemImage: "gearshape.2")
                     }
                 }
             }
             .navigationTitle("Settings")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .confirmationAction) {
+                    Button("Done") { dismiss() }
+                }
+            }
         }
+    }
+
+    private func sibling(_ name: String, icon: String, installed: Bool) -> some View {
+        LabeledContent {
+            if installed {
+                Button("Open") { state.openSiblingVessel(name.lowercased()) }
+            } else {
+                Text("Via Apple Health")
+            }
+        } label: {
+            Label(name, systemImage: icon)
+        }
+    }
+}
+
+private struct BridgeSettingsView: View {
+    @Bindable var state: BallastAppState
+    @State private var secretInput = ""
+
+    var body: some View {
+        Form {
+            Section {
+                Toggle("Telegraph MCP Bridge", isOn: Binding(
+                    get: { state.config.scopes.telegraphMCP },
+                    set: { v in Task { await state.updateConfig(BallastConfigPatch(telegraphMCPScope: v)) } }
+                ))
+                Toggle("Private Delta Webhooks", isOn: Binding(
+                    get: { state.config.scopes.privateWebhooks },
+                    set: { v in Task { await state.updateConfig(BallastConfigPatch(privateWebhooksScope: v)) } }
+                ))
+                Toggle("MCP Nutrition Logging", isOn: Binding(
+                    get: { state.config.scopes.rawMacroMCPWrite },
+                    set: { v in Task { await state.updateConfig(BallastConfigPatch(rawMacroMCPWriteScope: v)) } }
+                ))
+                if state.config.scopes.rawMacroMCPWrite && state.isGramInstalled {
+                    Toggle("Allow Alongside Gram (Caution)", isOn: Binding(
+                        get: { state.config.allowRawMacroWriteAlongsideGram },
+                        set: { v in Task { await state.updateConfig(BallastConfigPatch(allowRawMacroWriteAlongsideGram: v)) } }
+                    ))
+                }
+            } header: {
+                Text("Agent Bridge")
+            } footer: {
+                Text("Siri, Shortcuts and Telegraph use the same settings. Logging with both Gram and Ballast can duplicate nutrition entries.")
+            }
+
+            if state.config.scopes.privateWebhooks {
+                Section("Private Webhook") {
+                    Toggle("Enable Delta Webhooks", isOn: $state.webhookEnabled)
+                        .onChange(of: state.webhookEnabled) { _, _ in
+                            Task { await state.saveWebhookSettings() }
+                        }
+
+                    TextField("https://hooks.example/api/hooks/ballast", text: $state.webhookURLText)
+                        .textInputAutocapitalization(.never)
+                        .autocorrectionDisabled()
+                        .keyboardType(.URL)
+
+                    Picker("Authentication", selection: $state.webhookAuthMode) {
+                        ForEach(WebhookAuthMode.allCases, id: \.self) { mode in
+                            Text(mode.displayName).tag(mode)
+                        }
+                    }
+
+                    Button("Save Endpoint") {
+                        Task { await state.saveWebhookSettings() }
+                    }
+                    .buttonStyle(.glass)
+
+                    HStack {
+                        Label(
+                            state.hasStoredWebhookSecret ? "Secret Stored in Keychain" : "No Secret Stored",
+                            systemImage: state.hasStoredWebhookSecret ? "key.fill" : "key"
+                        )
+                        .foregroundStyle(state.hasStoredWebhookSecret ? BulkheadPalette.gaugeEmerald : .secondary)
+                        Spacer()
+                        if state.hasStoredWebhookSecret {
+                            Button("Clear", role: .destructive) {
+                                Task { await state.clearWebhookSecret() }
+                            }
+                            .font(.caption)
+                        }
+                    }
+
+                    SecureField("Paste Bearer / HMAC secret", text: $secretInput)
+                        .textInputAutocapitalization(.never)
+                        .autocorrectionDisabled()
+
+                    Button("Store in Keychain") {
+                        let value = secretInput
+                        secretInput = ""
+                        Task { await state.saveWebhookSecret(value) }
+                    }
+                    .disabled(secretInput.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+
+                    GlassEffectContainer(spacing: 10) {
+                        HStack {
+                            Button {
+                                Task { await state.sendWebhookPing() }
+                            } label: {
+                                Label(state.isPinging ? "Pinging..." : "Test Ping", systemImage: "paperplane.fill")
+                            }
+                            .buttonStyle(.glassProminent)
+                            .disabled(state.isPinging || state.webhookURLText.isEmpty)
+
+                            Spacer()
+
+                            if state.pendingWebhookCount > 0 {
+                                Button("Flush (\(state.pendingWebhookCount))") {
+                                    Task { await state.flushWebhookQueue() }
+                                }
+                                .buttonStyle(.glass)
+                            }
+                        }
+                    }
+
+                    if let pingMsg = state.lastPingMessage {
+                        Label(
+                            pingMsg,
+                            systemImage: state.lastPingSucceeded == true ? "checkmark.circle.fill" : "xmark.octagon.fill"
+                        )
+                        .foregroundStyle(state.lastPingSucceeded == true ? BulkheadPalette.gaugeEmerald : .red)
+                        .font(.caption.monospaced())
+                    }
+                }
+            }
+
+            Section("Diagnostics") {
+                LabeledContent("Container") {
+                    Text(state.isICloudContainer ? "Private iCloud" : "Local Fallback")
+                        .foregroundStyle(state.isICloudContainer ? BulkheadPalette.gaugeEmerald : .secondary)
+                }
+                LabeledContent("CloudKit Push", value: state.cloudKitResult.state.rawValue)
+                LabeledContent("Watch Access", value: state.watchAuthState.rawValue)
+                LabeledContent("On Apple Watch", value: "\(state.scheduledWatchPlans.count)")
+
+                if let lastSync = state.syncStatus.lastSuccessAt {
+                    LabeledContent("Last sync", value: lastSync.formatted(date: .abbreviated, time: .shortened))
+                }
+                if let status = state.statusMessage {
+                    Text(status).font(.footnote).foregroundStyle(.secondary)
+                }
+            }
+        }
+        .navigationTitle("Agent Bridge & Diagnostics")
+        .navigationBarTitleDisplayMode(.inline)
     }
 }

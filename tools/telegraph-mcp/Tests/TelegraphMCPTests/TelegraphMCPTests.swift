@@ -38,6 +38,10 @@ private func callMCP(_ server: TelegraphMCPServer, _ payload: String) async thro
         "set_ballast_config",
         "log_journal_entry",
         "get_journal_impacts",
+        "get_training_context",
+        "get_training_program",
+        "preview_training_change",
+        "apply_training_change",
         "schedule_watch_workout",
         "list_planned_workouts",
         "cancel_planned_workout",
@@ -135,7 +139,7 @@ private func callMCP(_ server: TelegraphMCPServer, _ payload: String) async thro
     let server = TelegraphMCPServer(store: store)
     let planID = UUID()
 
-    // 1. Valid custom interval workout passes WorkoutKit validation & writes to inbox.
+    // 1. Valid custom interval workout queues for review without editing the phone calendar.
     let schedResp = try #require(await callMCP(
         server,
         """
@@ -198,25 +202,25 @@ private func callMCP(_ server: TelegraphMCPServer, _ payload: String) async thro
     #expect(plans.count == 1)
     #expect(plans.first?.id == planID)
 
-    // 4. Soft-cancel marks `.cancelled` for Watch removal.
+    // 4. Pending requests remain immutable until the phone reviews them.
     let cancelResp = try #require(await callMCP(
         server,
         """
         {"jsonrpc":"2.0","id":23,"method":"tools/call","params":{"name":"cancel_planned_workout","arguments":{"id":"\(planID.uuidString)"}}}
         """
     ))
-    #expect(cancelResp.result?.objectValue?["isError"]?.boolValue == false)
-    #expect(try store.loadPlannedWorkout(id: planID)?.status == .cancelled)
+    #expect(cancelResp.result?.objectValue?["isError"]?.boolValue == true)
+    #expect(try store.loadPlannedWorkouts().isEmpty)
 
-    // 5. Hard-delete removes file from disk.
+    // 5. Never let a hard delete orphan a scheduled workout.
     let deleteResp = try #require(await callMCP(
         server,
         """
         {"jsonrpc":"2.0","id":24,"method":"tools/call","params":{"name":"cancel_planned_workout","arguments":{"id":"\(planID.uuidString)","hard_delete":true}}}
         """
     ))
-    #expect(deleteResp.result?.objectValue?["isError"]?.boolValue == false)
-    #expect(try store.loadPlannedWorkout(id: planID) == nil)
+    #expect(deleteResp.result?.objectValue?["isError"]?.boolValue == true)
+    #expect(try store.loadPlannedWorkouts().isEmpty)
 }
 
 @Test func mcpGramMealToolsValidateLogUpsertListAndCancelMeals() async throws {

@@ -10,33 +10,37 @@ import BulkheadCore
 import BulkheadUI
 import BulkheadHealth
 
-public enum BallastTab: String, CaseIterable, Hashable, Sendable {
-    case cockpit
-    case trends
-    case journal
-    case watch
-    case settings
+enum BallastTab: CaseIterable, Hashable, Sendable {
+    case today, train, trends, journal
+}
 
-    public static func fromDeepLink(_ url: URL) -> (tab: BallastTab?, triggerSync: Bool) {
-        guard url.scheme?.lowercased() == "ballast" else { return (nil, false) }
-        let host = (url.host ?? "").lowercased()
-        let pathToken = url.pathComponents.dropFirst().first?.lowercased() ?? ""
-        let target = host.isEmpty ? pathToken : host
-        switch target {
-        case "cockpit", "today", "":
-            return (.cockpit, false)
-        case "trends", "healthspan":
-            return (.trends, false)
-        case "journal", "habits":
-            return (.journal, false)
-        case "watch", "plans":
-            return (.watch, false)
-        case "settings", "scopes", "telegraph":
-            return (.settings, false)
-        case "sync":
-            return (.cockpit, true)
-        default:
-            return (.cockpit, false)
+enum DailyDetail: String {
+    case recovery = "Recovery"
+    case strain = "Strain"
+    case sleep = "Sleep"
+    case vitals = "Vitals"
+    case dayLog = "Day Log"
+}
+
+enum BallastSheet: Hashable, Identifiable {
+    case welcome, settings, brief, trainingReview, daily(DailyDetail)
+    var id: Self { self }
+}
+
+enum BallastRoute: Equatable {
+    case tab(BallastTab), settings, sync
+
+    init?(_ url: URL) {
+        guard url.scheme?.lowercased() == "ballast" else { return nil }
+        let host = url.host ?? ""
+        let token = host.isEmpty ? url.pathComponents.dropFirst().first ?? "" : host
+        switch token.lowercased() {
+        case "train", "watch", "plans": self = .tab(.train)
+        case "trends", "healthspan": self = .tab(.trends)
+        case "journal", "habits": self = .tab(.journal)
+        case "settings", "scopes", "telegraph": self = .settings
+        case "sync": self = .sync
+        default: self = .tab(.today)
         }
     }
 }
@@ -124,6 +128,9 @@ struct BallastApp: App {
                         break
                     }
                 }
+                .onReceive(NotificationCenter.default.publisher(for: UIApplication.significantTimeChangeNotification)) { _ in
+                    Task { await state.refreshTraining() }
+                }
                 .onReceive(NotificationCenter.default.publisher(for: UIApplication.protectedDataDidBecomeAvailableNotification)) { _ in
                     Task { await state.onProtectedDataAvailable() }
                 }
@@ -132,55 +139,48 @@ struct BallastApp: App {
 }
 
 enum BallastOnboarding {
-    static func config(hasData: Bool) -> BulkheadOnboardingConfig {
-        BulkheadOnboardingConfig(
-            appName: "Ballast",
-            tagline: "Hardware-agnostic Recovery, Strain, and Sleep cockpit over Apple Health.",
-            symbolName: "gauge.with.dots.needle.67percent",
-            accentColor: BulkheadPalette.gaugeEmerald,
-            features: [
-                BulkheadOnboardingFeature(
-                    icon: "waveform.path.ecg",
-                    title: "Transparent Physiology",
-                    subtitle: "Nocturnal RMSSD HRV, Sleep Debt, Phillips SRI, Watch HR Zones, and EWMA ACWR — auditable on-device."
-                ),
-                BulkheadOnboardingFeature(
-                    icon: "cpu",
-                    title: "Agentic-Ready via MCP & Siri",
-                    subtitle: "Every metric, journal habit, and Watch plan syncs cleanly to your own agent via Telegraph MCP and offline AppIntents.",
-                    tint: BulkheadPalette.marineBrass
-                ),
-                BulkheadOnboardingFeature(
-                    icon: "lock.shield.fill",
-                    title: "Apple Health Kernel · Zero Servers",
-                    subtitle: "No developer cloud, no analytics, no chat lock-in. Only non-HealthKit state syncs via your private iCloud container.",
-                    tint: .blue
-                )
-            ],
-            footnote: "100% private · Zero analytics · Apple Health native",
-            primaryActionTitle: hasData ? "Done" : "Connect Apple Health",
-            secondaryActionTitle: hasData ? nil : "Explore With 35-Day Sample Data"
-        )
-    }
+    static let connectTitle = "Connect Apple Health"
+    static let config = BulkheadOnboardingConfig(
+        appName: "Ballast",
+        tagline: "See how you recovered and what’s on your training schedule.",
+        symbolName: "gauge.with.dots.needle.67percent",
+        accentColor: BulkheadPalette.gaugeEmerald,
+        features: [
+            BulkheadOnboardingFeature(
+                icon: "waveform.path.ecg",
+                title: "Your daily check-in",
+                subtitle: "Tap any score to see what changed and how it’s calculated."
+            ),
+            BulkheadOnboardingFeature(
+                icon: "calendar",
+                title: "Training in one place",
+                subtitle: "Review past workouts and send upcoming sessions to Apple Watch.",
+                tint: BulkheadPalette.marineBrass
+            ),
+            BulkheadOnboardingFeature(
+                icon: "lock.shield.fill",
+                title: "You choose what to share",
+                subtitle: "Choose which Apple Health data Ballast can read.",
+                tint: .blue
+            )
+        ],
+        footnote: "No analytics or developer servers",
+        primaryActionTitle: connectTitle
+    )
 }
 
 struct BallastRootView: View {
     @Bindable var state: BallastAppState
     @AppStorage("ballast.hasSeenWelcome") private var hasSeenWelcome = false
-
-    private var hasAnyCockpitData: Bool {
-        guard let cockpit = state.cockpit else { return false }
-        return cockpit.recovery != nil ||
-            cockpit.sleep != nil ||
-            cockpit.bodyComposition != nil ||
-            cockpit.nutrition != nil ||
-            !state.recentWorkouts.isEmpty
-    }
+    @State private var connectAfterWelcome = false
 
     var body: some View {
         TabView(selection: $state.selectedTab) {
-            Tab("Cockpit", systemImage: "gauge.with.dots.needle.67percent", value: BallastTab.cockpit) {
+            Tab("Today", systemImage: "gauge.with.dots.needle.67percent", value: BallastTab.today) {
                 TodayCockpitView(state: state)
+            }
+            Tab("Train", systemImage: "figure.mixed.cardio", value: BallastTab.train) {
+                TrainView(state: state)
             }
             Tab("Trends", systemImage: "chart.xyaxis.line", value: BallastTab.trends) {
                 TrendsView(state: state)
@@ -190,33 +190,39 @@ struct BallastRootView: View {
                     JournalView(state: state)
                 }
             }
-            Tab("Watch", systemImage: "applewatch.radiowaves.left.and.right", value: BallastTab.watch) {
-                WatchPlansView(state: state)
-            }
-            Tab("Settings", systemImage: "slider.horizontal.3", value: BallastTab.settings) {
-                BallastSettingsView(state: state)
-            }
         }
-        .sheet(isPresented: $state.showOnboarding) {
-            BulkheadOnboardingSheet(
-                config: BallastOnboarding.config(hasData: hasAnyCockpitData),
-                onPrimaryAction: {
-                    hasSeenWelcome = true
-                    if !hasAnyCockpitData {
-                        Task { await state.authorizeHealthKit() }
-                    }
-                },
-                onSecondaryAction: hasAnyCockpitData ? nil : {
-                    hasSeenWelcome = true
-                    Task { await state.seedDemoHistory() }
+        .sheet(item: $state.sheet, onDismiss: {
+            // HealthKit cannot present while the welcome sheet is dismissing.
+            guard connectAfterWelcome else { return }
+            connectAfterWelcome = false
+            Task { await state.syncNow(requestAccess: true) }
+        }) { sheet in
+            switch sheet {
+            case .welcome:
+                BulkheadOnboardingSheet(
+                    config: BallastOnboarding.config,
+                    onPrimaryAction: { connectAfterWelcome = true }
+                )
+                .disabled(state.isSyncing)
+                .onDisappear { hasSeenWelcome = true }
+            case .settings:
+                BallastSettingsView(state: state)
+            case .brief:
+                MorningBriefSheet(state: state)
+            case .trainingReview:
+                TrainingReviewSheet(state: state)
+            case .daily(let detail):
+                if let cockpit = state.cockpit {
+                    DailyDetailSheet(detail: detail, cockpit: cockpit, explanation: state.recoveryExplanation)
+                } else {
+                    ContentUnavailableView("No daily data", systemImage: "calendar")
                 }
-            )
-            .onDisappear { hasSeenWelcome = true }
+            }
         }
         .onAppear {
             let isTesting = ProcessInfo.processInfo.environment["XCTestConfigurationFilePath"] != nil
-            if !isTesting && !hasSeenWelcome && !hasAnyCockpitData {
-                state.showOnboarding = true
+            if !isTesting && !hasSeenWelcome && !state.hasDailyData && state.sheet == nil {
+                state.sheet = .welcome
             }
         }
     }

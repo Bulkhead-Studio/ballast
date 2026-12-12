@@ -50,19 +50,22 @@ public struct ScheduledWatchPlanSummary: Equatable, Identifiable, Sendable {
     public let activityType: String
     public let scheduledDate: Date?
     public let isComplete: Bool
+    public let composition: WorkoutPlan?
 
     public init(
         id: UUID,
         displayName: String,
         activityType: String,
         scheduledDate: Date?,
-        isComplete: Bool
+        isComplete: Bool,
+        composition: WorkoutPlan? = nil
     ) {
         self.id = id
         self.displayName = displayName
         self.activityType = activityType
         self.scheduledDate = scheduledDate
         self.isComplete = isComplete
+        self.composition = composition
     }
 }
 
@@ -131,6 +134,9 @@ public enum WorkoutPlanBuilder: Sendable {
                 throw WorkoutPlanValidationError.unsupportedActivity(planned.activityType)
             }
             let step = planned.singleGoal ?? PlannedWorkoutStep(goalKind: .open)
+            guard step.alertKind == nil, step.alertMin == nil, step.alertMax == nil else {
+                throw WorkoutPlanValidationError.unsupportedAlert(kind: "Use a custom interval for alerts", activity: planned.activityType)
+            }
             let goal = try buildGoal(step, label: "singleGoal")
             guard SingleGoalWorkout.supportsGoal(goal, activity: activity, location: location) else {
                 throw WorkoutPlanValidationError.unsupportedGoal(kind: step.goalKind.rawValue, activity: planned.activityType)
@@ -217,8 +223,7 @@ public enum WorkoutPlanBuilder: Sendable {
             guard let zoneRaw = step.alertMin ?? step.alertMax else {
                 throw WorkoutPlanValidationError.invalidAlertRange(step: label)
             }
-            let zone = Int(zoneRaw.rounded())
-            guard (1...5).contains(zone) else {
+            guard let zone = Int(exactly: zoneRaw), (1...5).contains(zone) else {
                 throw WorkoutPlanValidationError.invalidAlertRange(step: label)
             }
             return HeartRateZoneAlert(zone: zone)
@@ -272,7 +277,7 @@ public protocol WatchWorkoutScheduling: Sendable {
     func schedule(_ planned: PlannedWatchWorkout) async throws -> WorkoutPlan
     func remove(_ planned: PlannedWatchWorkout) async throws
     func scheduledPlans() async -> [ScheduledWatchPlanSummary]
-    func removeAll() async
+    var capacity: Int { get }
 }
 
 public struct LiveWorkoutKitScheduler: WatchWorkoutScheduling {
@@ -302,9 +307,13 @@ public struct LiveWorkoutKitScheduler: WatchWorkoutScheduling {
     }
 
     public func remove(_ planned: PlannedWatchWorkout) async throws {
-        let plan = try WorkoutPlanBuilder.buildWorkoutPlan(from: planned)
-        let dc = WorkoutPlanBuilder.scheduleDateComponents(for: planned.scheduledFor)
-        await WorkoutScheduler.shared.remove(plan, at: dc)
+        guard WorkoutScheduler.isSupported else { return }
+        let rows = await WorkoutScheduler.shared.scheduledWorkouts
+        for row in rows where row.plan.id == planned.id {
+            guard let date = Calendar.current.date(from: row.date),
+                  Calendar.current.isDate(date, equalTo: planned.scheduledFor, toGranularity: .minute) else { continue }
+            await WorkoutScheduler.shared.remove(row.plan, at: row.date)
+        }
     }
 
     public func scheduledPlans() async -> [ScheduledWatchPlanSummary] {
@@ -335,15 +344,13 @@ public struct LiveWorkoutKitScheduler: WatchWorkoutScheduling {
                 displayName: title,
                 activityType: HealthActivityTypeMapper.canonicalName(for: activity),
                 scheduledDate: Calendar.current.date(from: entry.date),
-                isComplete: entry.complete
+                isComplete: entry.complete,
+                composition: entry.plan
             )
         }
     }
 
-    public func removeAll() async {
-        guard WorkoutScheduler.isSupported else { return }
-        await WorkoutScheduler.shared.removeAllWorkouts()
-    }
+    public var capacity: Int { WorkoutScheduler.maxAllowedScheduledWorkoutCount }
 
     #if os(watchOS)
     /// Native 1-tap launch into Apple Watch's Workout app (verified watchOS-only in iPhoneOS27.2.sdk).
@@ -378,51 +385,4 @@ public struct InboxSyncReport: Equatable, Sendable {
     }
 }
 
-public actor WorkoutInboxProcessor {
-    private let store: any HealthContainerStore
-    private let scheduler: any WatchWorkoutScheduling
-
-    public init(store: any HealthContainerStore, scheduler: any WatchWorkoutScheduling) {
-        self.store = store
-        self.scheduler = scheduler
-    }
-
-    public func processInbox(now: Date = Date()) async throws -> InboxSyncReport {
-        let allPlans = try store.loadPlannedWorkouts(status: nil)
-        var scheduledIDs: [UUID] = []
-        var cancelledIDs: [UUID] = []
-        var failedIDs: [UUID: String] = [:]
-
-        for plan in allPlans {
-            switch plan.status {
-            case .pending:
-                do {
-                    _ = try await scheduler.schedule(plan)
-                    try store.savePlannedWorkout(plan.withStatus(.scheduled, updatedAt: now))
-                    scheduledIDs.append(plan.id)
-                } catch {
-                    failedIDs[plan.id] = error.localizedDescription
-                }
-
-            case .cancelled:
-                do {
-                    try await scheduler.remove(plan)
-                    try store.deletePlannedWorkout(id: plan.id)
-                    cancelledIDs.append(plan.id)
-                } catch {
-                    failedIDs[plan.id] = error.localizedDescription
-                }
-
-            case .scheduled, .completed:
-                continue
-            }
-        }
-
-        return InboxSyncReport(
-            scheduledIDs: scheduledIDs,
-            cancelledIDs: cancelledIDs,
-            failedIDs: failedIDs
-        )
-    }
-}
 #endif

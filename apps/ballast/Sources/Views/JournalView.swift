@@ -1,157 +1,188 @@
-// JournalView — Fast 1-tap lifestyle habit check-ins, NL quick-tag bar, and paired Impact Matrix.
-// INVARIANT: Writes through BallastCommandRouter; merges read-only Gram alcohol/late-meal context
-// automatically without ever writing back into Gram's SwiftData store.
-// WHY: Turns daily tags into auditable next-day Recovery, Sleep, and HRV impact statistics.
+// JournalView — Quick check-ins and paired next-day differences.
+// INVARIANT: Never use a stale Health snapshot as the date of a new check-in.
+// WHY: Rank by prior days so tapping a habit cannot move another button under the user's finger.
 
 import SwiftUI
 import BulkheadUI
 import BulkheadHealth
 
+struct HabitPreset: Identifiable {
+    let tag: String
+    let label: String
+    let icon: String
+    var id: String { tag }
+
+    private static let all: [Self] = [
+        Self(tag: "caffeine", label: "Caffeine", icon: "cup.and.saucer.fill"),
+        Self(tag: "alcohol", label: "Alcohol", icon: "wineglass.fill"),
+        Self(tag: "late_meal", label: "Late Meal", icon: "moon.stars.fill"),
+        Self(tag: "sauna", label: "Sauna", icon: "flame.fill"),
+        Self(tag: "cold_plunge", label: "Cold Plunge", icon: "snowflake"),
+        Self(tag: "magnesium", label: "Magnesium", icon: "pills.fill"),
+        Self(tag: "creatine", label: "Creatine", icon: "bolt.fill"),
+        Self(tag: "sunlight", label: "Sunlight", icon: "sun.max.fill"),
+        Self(tag: "hydrated", label: "Hydrated", icon: "drop.fill"),
+        Self(tag: "soreness", label: "Soreness", icon: "figure.strengthtraining.traditional"),
+        Self(tag: "high_stress", label: "Stress", icon: "brain.head.profile"),
+        Self(tag: "travel", label: "Travel", icon: "airplane")
+    ]
+
+    static func ranked(by entries: [JournalEntry], today: String) -> [Self] {
+        var counts: [String: Int] = [:]
+        for entry in entries where entry.day < today {
+            for tag in Set(entry.tags.map(\.tag)) { counts[tag, default: 0] += 1 }
+        }
+        return all.sorted { counts[$0.tag, default: 0] > counts[$1.tag, default: 0] }
+    }
+}
+
 struct JournalView: View {
     @Bindable var state: BallastAppState
     @State private var quickInput = ""
     @State private var isParsing = false
+    @State private var logError: String?
     @State private var feedbackTick = 0
-
-    private let presetTags: [(tag: String, label: String, icon: String)] = [
-        ("caffeine", "Caffeine", "cup.and.saucer.fill"),
-        ("alcohol", "Alcohol", "wineglass.fill"),
-        ("late_meal", "Late Meal", "moon.stars.fill"),
-        ("sauna", "Sauna", "flame.fill"),
-        ("cold_plunge", "Cold Plunge", "snowflake"),
-        ("magnesium", "Magnesium", "pills.fill"),
-        ("creatine", "Creatine", "bolt.fill"),
-        ("sunlight", "Sunlight", "sun.max.fill"),
-        ("hydrated", "Hydrated", "drop.fill"),
-        ("soreness", "Soreness", "figure.strengthtraining.traditional"),
-        ("high_stress", "Stress", "brain.head.profile"),
-        ("travel", "Travel", "airplane")
-    ]
-
-    private var todaysLoggedTags: Set<String> {
-        let today = state.cockpit?.day ?? BulkheadHealthCodec.dayString(from: Date())
-        let entry = state.journalEntries.first { $0.day == today }
-        return Set(entry?.tags.map(\.tag) ?? [])
-    }
+    @State private var showAll = false
+    @Environment(\.dynamicTypeSize) private var textSize
 
     var body: some View {
         NavigationStack {
             List {
                 Section {
                     HStack(spacing: 10) {
-                        TextField("e.g. 2 espressos at 4pm, 20m sauna", text: $quickInput)
+                        TextField("Coffee at 4 pm, sauna…", text: $quickInput)
                             .submitLabel(.done)
                             .onSubmit { submitQuickInput() }
-
-                        Button {
+                        Button("Log habits", systemImage: isParsing ? "hourglass" : "plus.circle.fill") {
                             submitQuickInput()
-                        } label: {
-                            Image(systemName: isParsing ? "hourglass" : "plus.circle.fill")
-                                .font(.title3)
-                                .foregroundStyle(BulkheadPalette.gaugeEmerald)
                         }
+                        .labelStyle(.iconOnly)
+                        .font(.title2)
                         .disabled(isParsing || quickInput.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
                     }
-                } header: {
-                    Text("Quick Log Today")
-                } footer: {
-                    Text("Parses natural language via \(state.config.aiMode == .off ? "offline keywords" : state.config.aiMode.displayName) or tap presets below.")
                 }
 
-                Section("Today's Habits") {
-                    let columns = [
-                        GridItem(.flexible(), spacing: 8),
-                        GridItem(.flexible(), spacing: 8)
-                    ]
-                    LazyVGrid(columns: columns, spacing: 8) {
-                        ForEach(presetTags, id: \.tag) { preset in
-                            let isActive = todaysLoggedTags.contains(preset.tag)
-                            Button {
-                                feedbackTick += 1
-                                Task { await state.toggleJournalTag(preset.tag) }
-                            } label: {
-                                HStack(spacing: 6) {
-                                    Image(systemName: preset.icon)
-                                        .font(.caption.weight(.semibold))
-                                        .frame(width: 16)
-                                    Text(preset.label)
-                                        .font(.caption.weight(.semibold))
-                                        .lineLimit(1)
-                                    Spacer(minLength: 2)
-                                    if isActive {
-                                        Image(systemName: "checkmark.circle.fill")
-                                            .font(.caption2)
-                                    }
-                                }
-                                .frame(maxWidth: .infinity)
-                                .padding(.vertical, 9)
-                                .padding(.horizontal, 10)
-                                .background(
-                                    isActive ? BulkheadPalette.gaugeEmerald.opacity(0.22) : Color.secondary.opacity(0.12),
-                                    in: RoundedRectangle(cornerRadius: 10, style: .continuous)
-                                )
-                                .foregroundStyle(isActive ? BulkheadPalette.gaugeEmerald : .primary)
-                            }
-                            .buttonStyle(.plain)
-                            .accessibilityAddTraits(isActive ? .isSelected : [])
+                if let logError {
+                    Label(logError, systemImage: "exclamationmark.triangle")
+                        .font(.footnote).foregroundStyle(.red)
+                }
+
+                Section("Today’s Habits") {
+                    let today = BulkheadHealthCodec.dayString(from: Date())
+                    let tags = Set(state.journalEntries.first { $0.day == today }?.tags.map(\.tag) ?? [])
+                    let presets = HabitPreset.ranked(by: state.journalEntries, today: today)
+                    let visible = presets.prefix(showAll ? presets.count : 6)
+                    let hidden = tags.subtracting(visible.map(\.tag))
+                    LazyVGrid(columns: Array(repeating: GridItem(.flexible(), spacing: 8), count: textSize >= .xxLarge ? 1 : 2), spacing: 8) {
+                        ForEach(visible) { preset in
+                            habitButton(preset, active: tags.contains(preset.tag))
                         }
                     }
                     .listRowInsets(EdgeInsets(top: 10, leading: 12, bottom: 10, trailing: 12))
+                    Button(showAll ? "Fewer Habits" : "More Habits", systemImage: showAll ? "chevron.up" : "chevron.down") {
+                        withAnimation(.snappy) { showAll.toggle() }
+                    }
+                    .font(.subheadline)
+                    if !hidden.isEmpty {
+                        Text("Also logged · \(hidden.sorted().map(tagTitle).joined(separator: ", "))")
+                            .font(.footnote).foregroundStyle(.secondary)
+                    }
                 }
 
-                Section("Paired Impact Matrix (Next-Day Delta)") {
+                Section("Next-Day Differences") {
                     if state.journalImpacts.isEmpty {
-                        ContentUnavailableView(
-                            "Collecting Habit Pairs",
-                            systemImage: "chart.bar.doc.horizontal",
-                            description: Text("Log a habit on at least 3 days (with 3 baseline days) to compute next-day Recovery, Sleep, and HRV impact.")
-                        )
+                        Text("Compare at least 3 days with a habit and 3 days without it.")
+                            .font(.subheadline).foregroundStyle(.secondary)
                     } else {
                         ForEach(state.journalImpacts) { impact in
-                            HStack(spacing: 12) {
-                                VStack(alignment: .leading, spacing: 2) {
-                                    Text(impact.tag.replacingOccurrences(of: "_", with: " ").capitalized)
-                                        .font(.subheadline.weight(.semibold))
-                                    Text("\(impact.withTagDays)d logged vs \(impact.withoutTagDays)d baseline · \(impact.confidence.rawValue)")
-                                        .font(.caption2)
-                                        .foregroundStyle(.secondary)
+                            DisclosureGroup {
+                                LabeledContent("Days logged", value: "\(impact.withTagDays)")
+                                LabeledContent("Days without", value: "\(impact.withoutTagDays)")
+                                LabeledContent("Confidence", value: impact.confidence.rawValue.capitalized)
+                                if let rec = impact.nextDayRecoveryDelta {
+                                    LabeledContent("Recovery", value: String(format: "%+.1f points", rec))
                                 }
-
-                                Spacer()
-
-                                VStack(alignment: .trailing, spacing: 2) {
-                                    if let rec = impact.nextDayRecoveryDelta {
-                                        Text(String(format: "%+.1f%% Rec", rec))
-                                            .font(.subheadline.weight(.bold).monospacedDigit())
-                                            .foregroundStyle(rec >= 0 ? BulkheadPalette.gaugeEmerald : BulkheadPalette.marineBrass)
-                                    }
-                                    if let hrv = impact.nextDayHRVPercentDelta {
-                                        Text(String(format: "%+.1f%% HRV", hrv))
-                                            .font(.caption2.monospacedDigit())
-                                            .foregroundStyle(.secondary)
-                                    }
+                                if let hrv = impact.nextDayHRVPercentDelta {
+                                    LabeledContent("HRV", value: String(format: "%+.1f%%", hrv))
+                                }
+                                if let sleep = impact.nextDaySleepHoursDelta {
+                                    LabeledContent("Sleep", value: String(format: "%+.2f h", sleep))
+                                }
+                            } label: {
+                                HStack {
+                                    Text(tagTitle(impact.tag)).font(.subheadline.weight(.medium))
+                                    Spacer()
+                                    Text(deltaLabel(impact))
+                                        .font(.caption.bold().monospacedDigit())
+                                        .padding(.horizontal, 9).padding(.vertical, 5)
+                                        .background(.quaternary, in: Capsule())
                                 }
                             }
-                            .padding(.vertical, 2)
                         }
                     }
                 }
             }
-            .listStyle(.insetGrouped)
             .navigationTitle("Journal")
             .sensoryFeedback(.selection, trigger: feedbackTick)
         }
+    }
+
+    private func habitButton(_ preset: HabitPreset, active: Bool) -> some View {
+        Button {
+            Task {
+                do {
+                    try await state.toggleJournalTag(preset.tag)
+                    logError = nil
+                    feedbackTick += 1
+                } catch {
+                    logError = error.localizedDescription
+                }
+            }
+        } label: {
+            HStack(spacing: 6) {
+                Image(systemName: preset.icon)
+                Text(preset.label)
+                Spacer(minLength: 0)
+                if active { Image(systemName: "checkmark.circle.fill") }
+            }
+            .font(.footnote.weight(.medium))
+            .frame(maxWidth: .infinity, minHeight: 44)
+            .padding(.horizontal, 8)
+            .background(active ? BulkheadPalette.gaugeEmerald.opacity(0.22) : Color.secondary.opacity(0.1),
+                        in: .rect(cornerRadius: 12))
+        }
+        .buttonStyle(.plain)
+        .accessibilityLabel(preset.label)
+        .accessibilityAddTraits(active ? .isSelected : [])
+    }
+
+    private func tagTitle(_ tag: String) -> String {
+        tag.replacingOccurrences(of: "_", with: " ").capitalized
+    }
+
+    private func deltaLabel(_ impact: JournalTagImpact) -> String {
+        if let rec = impact.nextDayRecoveryDelta { return String(format: "%+.1f pts recovery", rec) }
+        if let hrv = impact.nextDayHRVPercentDelta { return String(format: "%+.1f%% HRV", hrv) }
+        if let sleep = impact.nextDaySleepHoursDelta { return String(format: "%+.2f h sleep", sleep) }
+        return "No comparison"
     }
 
     private func submitQuickInput() {
         let text = quickInput.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !text.isEmpty, !isParsing else { return }
         isParsing = true
-        quickInput = ""
         Task {
-            await state.logJournalQuickInput(text)
-            feedbackTick += 1
-            isParsing = false
+            defer { isParsing = false }
+            do {
+                try await state.logJournalQuickInput(text)
+                if quickInput.trimmingCharacters(in: .whitespacesAndNewlines) == text { quickInput = "" }
+                logError = nil
+                feedbackTick += 1
+            } catch BallastCommandError.emptyTags {
+                logError = "No habits recognized. Try a shorter entry or choose a habit below."
+            } catch {
+                logError = error.localizedDescription
+            }
         }
     }
 }

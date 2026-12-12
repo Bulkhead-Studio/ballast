@@ -13,6 +13,7 @@ struct TelegraphMain {
         let args = Array(CommandLine.arguments.dropFirst())
         var containerOverride: String?
         var httpBind: String?
+        var agentID = "local"
         var enableCloudKitNudge = false
 
         var idx = 0
@@ -31,6 +32,14 @@ struct TelegraphMain {
                     exit(2)
                 }
                 containerOverride = args[idx]
+            case "--agent-id":
+                idx += 1
+                guard idx < args.count,
+                      args[idx].wholeMatch(of: /[a-zA-Z0-9._-]{1,64}/) != nil else {
+                    writeStderr("telegraph-mcp: --agent-id requires 1–64 letters, digits, dots, hyphens or underscores\n")
+                    exit(2)
+                }
+                agentID = args[idx]
             case "--http":
                 idx += 1
                 guard idx < args.count else {
@@ -50,7 +59,7 @@ struct TelegraphMain {
         let containerURL = resolveContainerURL(overridePath: containerOverride)
         let store = CoordinatedContainerFileStore(rootURL: containerURL)
         let nudge: (any CloudKitPushCoordinating)? = enableCloudKitNudge ? LiveCloudKitPushCoordinator() : nil
-        let server = TelegraphMCPServer(store: store, cloudKitNudge: nudge)
+        let server = TelegraphMCPServer(store: store, cloudKitNudge: nudge, agentID: agentID)
 
         if let httpBind {
             let parts = httpBind.split(separator: ":")
@@ -110,6 +119,7 @@ struct TelegraphMain {
 
         Options:
           --container <dir>   Override iCloud container Documents directory (or set TELEGRAPH_CONTAINER_DIR)
+          --agent-id <id>     Fixed planning identity for this server (default local)
           --http <host:port>  Run Streamable HTTP mode instead of stdio (e.g. 127.0.0.1:8787)
           --cloudkit-nudge    Attempt Private CloudKit silent push record nudge after writing Watch plans
           --version           Print version and exit

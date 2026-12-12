@@ -459,7 +459,7 @@ public struct BallastAIService: Sendable {
 
     private static func deterministicAnswer(for router: BallastCommandRouter) -> String {
         guard let explanation = try? router.explainRecovery() else {
-            return "No synced Apple Health data yet. Tap Sync on the Cockpit screen to pull your 60-day baseline."
+            return "No synced Apple Health data yet. Sync from Today to load your 60-day baseline."
         }
         let driverLines = explanation.drivers.prefix(3).map(\.summary).joined(separator: "; ")
         if driverLines.isEmpty {

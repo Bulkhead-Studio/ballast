@@ -55,20 +55,6 @@ public struct BallastSyncStatusEnvelope: Codable, Equatable, Sendable {
     }
 }
 
-public struct ScheduleWatchWorkoutResult: Codable, Equatable, Sendable {
-    public let enqueued: Bool
-    public let cloudKitNudged: Bool
-    public let inboxPath: String
-    public let workout: PlannedWatchWorkout
-
-    public init(enqueued: Bool, cloudKitNudged: Bool, inboxPath: String, workout: PlannedWatchWorkout) {
-        self.enqueued = enqueued
-        self.cloudKitNudged = cloudKitNudged
-        self.inboxPath = inboxPath
-        self.workout = workout
-    }
-}
-
 public struct LogGramMealResult: Codable, Equatable, Sendable {
     public let enqueued: Bool
     public let inboxPath: String
@@ -116,7 +102,7 @@ public struct CancelItemResult: Codable, Equatable, Sendable {
 
 public struct BallastCommandRouter: Sendable {
     public let store: any HealthContainerStore
-    private let cloudKitNudge: (any CloudKitPushCoordinating)?
+    let cloudKitNudge: (any CloudKitPushCoordinating)?
     private let timeZone: TimeZone
 
     public init(
@@ -268,7 +254,8 @@ public struct BallastCommandRouter: Sendable {
                     runningVerticalOscillationCm: w.runningVerticalOscillationCm,
                     sourceName: w.sourceName,
                     segments: [],
-                    events: w.events
+                    events: w.events,
+                    trainingPlanID: w.trainingPlanID
                 )
             }
         }
@@ -292,7 +279,7 @@ public struct BallastCommandRouter: Sendable {
             containerPath: store.rootURL.path,
             workoutsOnDisk: try store.loadWorkouts(since: nil, activityType: nil, limit: nil).count,
             dailyDaysOnDisk: try store.loadDailySummaries(days: nil, exactDay: nil).count,
-            plannedWorkoutsOnDisk: try store.loadPlannedWorkouts(status: nil).count,
+            plannedWorkoutsOnDisk: try trainingCalendar().entries.filter { $0.status == .planned }.count,
             pendingGramMealsOnDisk: try store.loadGramMeals(status: .pending).count,
             pendingDietaryEntriesOnDisk: try store.loadDietaryEntries(status: .pending).count,
             journalDaysOnDisk: try store.loadJournalEntries(days: nil, exactDay: nil).count,
@@ -372,53 +359,6 @@ public struct BallastCommandRouter: Sendable {
             engine: engine,
             minSamplesPerGroup: minSamplesPerGroup
         )
-    }
-
-    // MARK: - Watch Workout Inbox
-
-    public func scheduleWatchWorkout(_ planned: PlannedWatchWorkout) async throws -> ScheduleWatchWorkoutResult {
-        #if canImport(HealthKit) && canImport(WorkoutKit)
-        try WorkoutPlanBuilder.validate(planned)
-        #endif
-        try store.savePlannedWorkout(planned)
-
-        var nudged = false
-        if let cloudKitNudge {
-            do {
-                try await cloudKitNudge.publishPlanNudge(planID: planned.id, scheduledFor: planned.scheduledFor)
-                nudged = true
-            } catch {
-                nudged = false
-            }
-        }
-
-        let inboxFile = store.rootURL
-            .appendingPathComponent(BulkheadContainerLayout.plannedWorkoutsDirectory, isDirectory: true)
-            .appendingPathComponent("\(planned.id.uuidString.lowercased()).json")
-
-        return ScheduleWatchWorkoutResult(
-            enqueued: true,
-            cloudKitNudged: nudged,
-            inboxPath: inboxFile.path,
-            workout: planned
-        )
-    }
-
-    public func listPlannedWorkouts(status: PlannedWorkoutStatus? = nil) throws -> [PlannedWatchWorkout] {
-        try store.loadPlannedWorkouts(status: status)
-    }
-
-    public func cancelPlannedWorkout(id: UUID, hardDelete: Bool = false) throws -> CancelItemResult {
-        guard let existing = try store.loadPlannedWorkout(id: id) else {
-            throw ContainerStoreError.workoutNotFound(id)
-        }
-        if hardDelete {
-            try store.deletePlannedWorkout(id: id)
-            return CancelItemResult(id: id, action: "deleted", status: nil)
-        }
-        let cancelled = existing.withStatus(.cancelled)
-        try store.savePlannedWorkout(cancelled)
-        return CancelItemResult(id: id, action: "marked_cancelled_for_watch_removal", status: PlannedWorkoutStatus.cancelled.rawValue)
     }
 
     // MARK: - Gram Meal Inbox (Gram-Exclusive)

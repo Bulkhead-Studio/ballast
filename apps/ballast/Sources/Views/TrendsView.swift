@@ -10,6 +10,7 @@ import BulkheadHealth
 struct TrendsView: View {
     @Bindable var state: BallastAppState
     @State private var selectedWindowDays: Int = 30
+    @Environment(\.dynamicTypeSize) private var textSize
 
     var body: some View {
         NavigationStack {
@@ -49,7 +50,7 @@ struct TrendsView: View {
                     ContentUnavailableView(
                         "No Trend History Yet",
                         systemImage: "chart.xyaxis.line",
-                        description: Text("Sync Apple Health or load sample data on the Cockpit tab to view Recovery, HRV, and Healthspan trends.")
+                        description: Text("Sync Apple Health from Today to see your trends.")
                     )
                 }
             }
@@ -58,43 +59,47 @@ struct TrendsView: View {
     }
 
     private func circadianAndLoadCard(_ report: BallastTrendsReport) -> some View {
-        HStack(spacing: 12) {
+        let layout = textSize >= .xLarge ? AnyLayout(VStackLayout(spacing: 12)) : AnyLayout(HStackLayout(spacing: 12))
+        return layout {
             if let sri = report.sleepRegularityIndex {
-                VStack(alignment: .leading, spacing: 4) {
-                    Label("Sleep Regularity", systemImage: "moon.stars.fill")
-                        .font(.caption.weight(.semibold))
-                        .foregroundStyle(.secondary)
-                        .lineLimit(1)
-                    Text(String(format: "%.0f / 100", sri))
-                        .font(.title3.weight(.bold).monospacedDigit())
-                        .foregroundStyle(sri >= 75 ? BulkheadPalette.gaugeEmerald : BulkheadPalette.marineBrass)
-                    Text("Phillips 14d SRI")
-                        .font(.caption2)
-                        .foregroundStyle(.secondary)
+                NavigationLink {
+                    List { SleepRegularityDetails(score: sri) }
+                        .navigationTitle("Sleep Regularity")
+                        .navigationBarTitleDisplayMode(.inline)
+                } label: {
+                    metricCard("Sleep Regularity", value: String(format: "%.0f / 100", sri),
+                               detail: "Last 14 days", color: .blue)
                 }
-                .frame(maxWidth: .infinity, alignment: .leading)
-                .padding(12)
-                .background(.regularMaterial, in: RoundedRectangle(cornerRadius: BulkheadMetrics.cardCornerRadius, style: .continuous))
             }
-
             if let acwr = report.latestACWR {
-                VStack(alignment: .leading, spacing: 4) {
-                    Label("Workload ACWR", systemImage: "flame.fill")
-                        .font(.caption.weight(.semibold))
-                        .foregroundStyle(.secondary)
-                        .lineLimit(1)
-                    Text(String(format: "%.2f", acwr.ratio))
-                        .font(.title3.weight(.bold).monospacedDigit())
-                        .foregroundStyle(acwrColor(acwr.status))
-                    Text(acwr.status.displayLabel)
-                        .font(.caption2)
-                        .foregroundStyle(.secondary)
+                NavigationLink {
+                    List { TrainingLoadDetails(load: acwr) }
+                        .navigationTitle("Training Load")
+                        .navigationBarTitleDisplayMode(.inline)
+                } label: {
+                    metricCard("Training Load", value: String(format: "%.2f×", acwr.ratio),
+                               detail: acwr.status.displayLabel, color: acwrColor(acwr.status))
                 }
-                .frame(maxWidth: .infinity, alignment: .leading)
-                .padding(12)
-                .background(.regularMaterial, in: RoundedRectangle(cornerRadius: BulkheadMetrics.cardCornerRadius, style: .continuous))
             }
         }
+        .buttonStyle(.plain)
+    }
+
+    private func metricCard(_ title: String, value: String, detail: String, color: Color) -> some View {
+        VStack(alignment: .leading, spacing: 5) {
+            HStack {
+                Text(title).font(.footnote.weight(.medium))
+                Spacer(minLength: 2)
+                Image(systemName: "chevron.right").font(.caption2.bold()).foregroundStyle(.tertiary)
+            }
+            Text(value).font(.title2.bold().monospacedDigit())
+            HStack(spacing: 5) {
+                Circle().fill(color).frame(width: 7, height: 7)
+                Text(detail).font(.caption).foregroundStyle(.secondary)
+            }
+        }
+        .padding(14)
+        .background(.regularMaterial, in: .rect(cornerRadius: BulkheadMetrics.cardCornerRadius))
     }
 
     private func acwrColor(_ status: ACWRStatus) -> Color {
@@ -106,24 +111,33 @@ struct TrendsView: View {
         }
     }
 
+    private func chartKey(_ name: String, color: Color, dashed: Bool) -> some View {
+        HStack(spacing: 6) {
+            Path { line in
+                line.move(to: CGPoint(x: 0, y: 2))
+                line.addLine(to: CGPoint(x: 20, y: 2))
+            }
+            .stroke(color, style: StrokeStyle(lineWidth: 3, dash: dashed ? [4, 3] : []))
+            .frame(width: 20, height: 4)
+            Text(name).font(.subheadline.weight(.semibold))
+        }
+    }
+
     private func recoveryAndStrainChart(_ points: [DailyTrendPoint]) -> some View {
         VStack(alignment: .leading, spacing: 10) {
-            HStack {
-                Label("Recovery vs Strain", systemImage: "chart.line.uptrend.xyaxis")
-                    .font(.subheadline.weight(.semibold))
-                Spacer()
-                HStack(spacing: 10) {
-                    Label("Rec", systemImage: "circle.fill")
-                        .foregroundStyle(BulkheadPalette.gaugeEmerald)
-                    Label("Strain", systemImage: "circle.fill")
-                        .foregroundStyle(BulkheadPalette.marineBrass)
-                }
-                .font(.caption2)
+            let legend = textSize.isAccessibilitySize
+                ? AnyLayout(VStackLayout(alignment: .leading, spacing: 8))
+                : AnyLayout(HStackLayout(spacing: 18))
+            legend {
+                chartKey("Recovery", color: BulkheadPalette.gaugeEmerald, dashed: false)
+                chartKey("Strain", color: BulkheadPalette.marineBrass, dashed: true)
             }
+            .accessibilityElement(children: .combine)
+            .accessibilityAddTraits(.isHeader)
 
             Chart {
                 ForEach(points) { pt in
-                    if let dayDate = parseDay(pt.day) {
+                    if let dayDate = BulkheadHealthCodec.date(fromDayString: pt.day) {
                         if let rec = pt.recoveryScore {
                             AreaMark(
                                 x: .value("Date", dayDate, unit: .day),
@@ -192,7 +206,7 @@ struct TrendsView: View {
                     .foregroundStyle(.secondary)
             } else {
                 Chart(hrvPoints) { pt in
-                    if let dayDate = parseDay(pt.day), let hrv = pt.hrvMs {
+                    if let dayDate = BulkheadHealthCodec.date(fromDayString: pt.day), let hrv = pt.hrvMs {
                         LineMark(
                             x: .value("Date", dayDate, unit: .day),
                             y: .value("HRV (ms)", hrv)
@@ -237,24 +251,31 @@ struct TrendsView: View {
             }
 
             ForEach(healthspan.pillars) { pillar in
-                HStack {
-                    Image(systemName: pillar.direction == .positive ? "arrow.up.right.circle.fill" : (pillar.direction == .negative ? "arrow.down.right.circle.fill" : "minus.circle.fill"))
-                        .foregroundStyle(pillar.direction == .positive ? BulkheadPalette.gaugeEmerald : (pillar.direction == .negative ? BulkheadPalette.marineBrass : .secondary))
-                    VStack(alignment: .leading, spacing: 1) {
+                DisclosureGroup {
+                    Text(pillar.summary)
+                        .font(.subheadline)
+                        .foregroundStyle(.secondary)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                } label: {
+                    HStack {
                         Text(pillarDisplayName(pillar.name))
-                            .font(.caption.weight(.semibold))
-                        Text(pillar.summary)
-                            .font(.caption2)
-                            .foregroundStyle(.secondary)
+                            .font(.subheadline)
+                        Spacer()
+                        if let delta = pillar.deltaPercent {
+                            let color: Color = switch pillar.direction {
+                            case .positive: BulkheadPalette.gaugeEmerald
+                            case .negative: BulkheadPalette.marineBrass
+                            case .neutral: .secondary
+                            }
+                            Text(String(format: "%+.1f%%", delta))
+                                .font(.caption.weight(.semibold).monospacedDigit())
+                                .padding(.horizontal, 9).padding(.vertical, 4)
+                                .background(color.opacity(0.16), in: Capsule())
+                        }
                     }
-                    Spacer()
-                    if let delta = pillar.deltaPercent {
-                        Text(String(format: "%+.1f%%", delta))
-                            .font(.caption.weight(.semibold).monospacedDigit())
-                            .foregroundStyle(pillar.direction == .positive ? BulkheadPalette.gaugeEmerald : .secondary)
-                    }
+                    .frame(minHeight: 38)
+                    .contentShape(Rectangle())
                 }
-                .padding(.vertical, 2)
             }
         }
         .padding(14)
@@ -291,21 +312,6 @@ struct TrendsView: View {
         if pace <= -0.25 { return BulkheadPalette.gaugeEmerald }
         if pace >= 0.25 { return BulkheadPalette.marineBrass }
         return .secondary
-    }
-
-    private func parseDay(_ day: String) -> Date? {
-        let parts = day.split(separator: "-")
-        guard parts.count == 3,
-              let year = Int(parts[0]),
-              let month = Int(parts[1]),
-              let dayNum = Int(parts[2]) else { return nil }
-        var comps = DateComponents()
-        comps.calendar = Calendar(identifier: .gregorian)
-        comps.timeZone = TimeZone(secondsFromGMT: 0)
-        comps.year = year
-        comps.month = month
-        comps.day = dayNum
-        return comps.date
     }
 
     private func pillarDisplayName(_ raw: String) -> String {

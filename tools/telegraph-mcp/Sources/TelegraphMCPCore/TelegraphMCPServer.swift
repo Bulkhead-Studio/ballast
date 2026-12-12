@@ -1,8 +1,6 @@
 // TelegraphMCPServer — Local zero-dependency MCP JSON-RPC 2.0 server bridging iCloud Ballast data & agents.
-// INVARIANT: Delegates every domain read/write through BallastCommandRouter (zero duplicated scoring or
-// validation logic); stdout is strictly reserved for JSON-RPC frames in stdio mode; zero studio servers.
-// WHY: Gives Claude, Codex, ChatGPT, Gemini, and T3 instant local access to Ballast cockpit scores,
-// HealthKit deltas, config/scopes, Journal, Watch plans, Gram meals, and Option B dietary macros.
+// INVARIANT: Bind the agent at launch. Domain reads and writes go through BallastCommandRouter.
+// WHY: External coaches can plan mixed training weeks without owning calendar state or Health writes.
 
 import Foundation
 import BulkheadCore
@@ -48,19 +46,23 @@ public struct MCPResponse: Codable, Equatable, Sendable {
 
 public actor TelegraphMCPServer {
     public static let serverName = "telegraph-mcp"
-    public static let serverVersion = "0.2.0"
-    public static let protocolVersion = "2025-03-26"
+    public static let serverVersion = "0.3.1"
+    public static let protocolVersion = "2025-11-25"
 
-    private let router: BallastCommandRouter
+    let router: BallastCommandRouter
+    let agentID: String
 
     public init(
         store: any HealthContainerStore,
-        cloudKitNudge: (any CloudKitPushCoordinating)? = nil
+        cloudKitNudge: (any CloudKitPushCoordinating)? = nil,
+        agentID: String = "local"
     ) {
+        self.agentID = agentID
         self.router = BallastCommandRouter(store: store, cloudKitNudge: cloudKitNudge)
     }
 
-    public init(router: BallastCommandRouter) {
+    public init(router: BallastCommandRouter, agentID: String = "local") {
+        self.agentID = agentID
         self.router = router
     }
 
@@ -87,8 +89,10 @@ public actor TelegraphMCPServer {
 
         switch request.method {
         case "initialize":
+            let requested = request.params?.objectValue?["protocolVersion"]?.stringValue ?? ""
+            let supported = ["2025-03-26", "2025-06-18", Self.protocolVersion]
             return MCPResponse(id: requestID, result: .object([
-                "protocolVersion": .string(Self.protocolVersion),
+                "protocolVersion": .string(supported.contains(requested) ? requested : Self.protocolVersion),
                 "capabilities": .object([
                     "tools": .object(["listChanged": .bool(false)])
                 ]),
@@ -124,9 +128,17 @@ public actor TelegraphMCPServer {
               let name = obj["name"]?.stringValue else {
             return MCPResponse(id: id, error: MCPErrorObject(code: -32602, message: "Missing tool 'name'"))
         }
-        let args = obj["arguments"]?.objectValue ?? [:]
-
         do {
+            guard try router.getConfig().scopes.telegraphMCP else {
+                throw ToolIssue("telegraph_mcp_scope", "Enable Telegraph in Ballast Settings", code: "disabled")
+            }
+            guard let args = (obj["arguments"] ?? .object([:])).objectValue else {
+                throw ToolIssue("arguments", "Expected an object")
+            }
+            if TrainingSchemas.inputs[name] != nil {
+                let value = try await trainingTool(name, args)
+                return try reply(id: id, value: value, legacyArrayKey: name == "list_planned_workouts" ? "workouts" : nil)
+            }
             let payloadJSON: String
             switch name {
             case "get_cockpit_snapshot":
@@ -151,12 +163,6 @@ public actor TelegraphMCPServer {
                 payloadJSON = try toolLogJournalEntry(args: args)
             case "get_journal_impacts":
                 payloadJSON = try toolGetJournalImpacts(args: args)
-            case "schedule_watch_workout":
-                payloadJSON = try await toolScheduleWatchWorkout(args: args)
-            case "list_planned_workouts":
-                payloadJSON = try toolListPlannedWorkouts(args: args)
-            case "cancel_planned_workout":
-                payloadJSON = try toolCancelPlannedWorkout(args: args)
             case "log_gram_meal":
                 payloadJSON = try toolLogGramMeal(args: args)
             case "list_gram_meals":
@@ -183,15 +189,9 @@ public actor TelegraphMCPServer {
                 "isError": .bool(false)
             ]))
         } catch {
-            return MCPResponse(id: id, result: .object([
-                "content": .array([
-                    .object([
-                        "type": .string("text"),
-                        "text": .string(error.localizedDescription)
-                    ])
-                ]),
-                "isError": .bool(true)
-            ]))
+            let issue = ToolIssue(error)
+            return (try? reply(id: id, value: issue.result, isError: true))
+                ?? MCPResponse(id: id, error: MCPErrorObject(code: -32603, message: "Cannot encode error"))
         }
     }
 
@@ -213,6 +213,11 @@ public actor TelegraphMCPServer {
     }
 
     private func toolSetBallastConfig(args: [String: JSONValue]) throws -> String {
+        if let key = args.keys.sorted().first(where: {
+            $0 == "telegraph_mcp_scope" || $0 == "strength_scope" || $0.contains("grant") || $0.hasPrefix("training_")
+        }) {
+            throw ToolIssue(key, "Only Ballast can change agent or training access", code: "forbidden")
+        }
         var aiMode: BallastAIMode?
         if let rawMode = args["ai_mode"]?.stringValue, !rawMode.isEmpty {
             guard let parsed = BallastAIMode(rawValue: rawMode) else {
@@ -222,8 +227,6 @@ public actor TelegraphMCPServer {
         }
         let patch = BallastConfigPatch(
             journalScope: args["journal_scope"]?.boolValue,
-            strengthScope: args["strength_scope"]?.boolValue,
-            telegraphMCPScope: args["telegraph_mcp_scope"]?.boolValue,
             privateWebhooksScope: args["private_webhooks_scope"]?.boolValue,
             rawMacroMCPWriteScope: args["raw_macro_mcp_write_scope"]?.boolValue,
             healthspanScope: args["healthspan_scope"]?.boolValue,
@@ -294,84 +297,6 @@ public actor TelegraphMCPServer {
         let includeArchived = args["include_archived"]?.boolValue ?? false
         let doseDays = args["dose_days"]?.intValue ?? 30
         return try encodePretty(try router.medications(includeArchived: includeArchived, doseDays: doseDays))
-    }
-
-    // MARK: - Watch Workout Write Tools
-
-    private func toolScheduleWatchWorkout(args: [String: JSONValue]) async throws -> String {
-        guard let activityType = args["activity_type"]?.stringValue, !activityType.isEmpty else {
-            throw TelegraphError.invalidArguments("Missing required string field 'activity_type'")
-        }
-        guard let displayName = args["display_name"]?.stringValue, !displayName.isEmpty else {
-            throw TelegraphError.invalidArguments("Missing required string field 'display_name'")
-        }
-        let kindRaw = args["kind"]?.stringValue ?? WorkoutPlanKind.custom.rawValue
-        guard let kind = WorkoutPlanKind(rawValue: kindRaw) else {
-            throw TelegraphError.invalidArguments("Invalid 'kind' (expected custom, singleGoal, or pacer)")
-        }
-
-        let scheduledFor: Date
-        if let iso = args["scheduled_for"]?.stringValue {
-            let formatter = ISO8601DateFormatter()
-            formatter.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
-            let fallback = ISO8601DateFormatter()
-            guard let parsed = formatter.date(from: iso) ?? fallback.date(from: iso) else {
-                throw TelegraphError.invalidArguments("Invalid ISO-8601 'scheduled_for': \(iso)")
-            }
-            scheduledFor = parsed
-        } else {
-            scheduledFor = Calendar.current.date(byAdding: .day, value: 1, to: Date()) ?? Date().addingTimeInterval(86400)
-        }
-
-        let planID = try parseOptionalUUID(args["id"]?.stringValue)
-        let warmup = try args["warmup"].flatMap { try decodeStep($0, field: "warmup") }
-        let cooldown = try args["cooldown"].flatMap { try decodeStep($0, field: "cooldown") }
-        let singleGoal = try args["single_goal"].flatMap { try decodeStep($0, field: "single_goal") }
-        let blocks: [PlannedIntervalBlock] = try (args["blocks"]?.arrayValue ?? []).enumerated().map { idx, item in
-            try decodeBlock(item, index: idx)
-        }
-
-        let now = Date()
-        let planned = PlannedWatchWorkout(
-            id: planID,
-            kind: kind,
-            activityType: activityType,
-            isIndoor: args["is_indoor"]?.boolValue ?? false,
-            displayName: displayName,
-            scheduledFor: scheduledFor,
-            warmup: warmup,
-            blocks: blocks,
-            cooldown: cooldown,
-            singleGoal: singleGoal,
-            pacerDistanceMeters: args["pacer_distance_meters"]?.doubleValue,
-            pacerDurationSeconds: args["pacer_duration_seconds"]?.doubleValue,
-            notes: args["notes"]?.stringValue,
-            status: .pending,
-            createdAt: now,
-            updatedAt: now
-        )
-        return try encodePretty(try await router.scheduleWatchWorkout(planned))
-    }
-
-    private func toolListPlannedWorkouts(args: [String: JSONValue]) throws -> String {
-        let statusFilter: PlannedWorkoutStatus?
-        if let raw = args["status"]?.stringValue, !raw.isEmpty {
-            guard let parsed = PlannedWorkoutStatus(rawValue: raw) else {
-                throw TelegraphError.invalidArguments("Invalid status '\(raw)' (expected pending, scheduled, completed, cancelled)")
-            }
-            statusFilter = parsed
-        } else {
-            statusFilter = nil
-        }
-        return try encodePretty(try router.listPlannedWorkouts(status: statusFilter))
-    }
-
-    private func toolCancelPlannedWorkout(args: [String: JSONValue]) throws -> String {
-        guard let rawID = args["id"]?.stringValue, let id = UUID(uuidString: rawID) else {
-            throw TelegraphError.invalidArguments("Missing or invalid UUID 'id'")
-        }
-        let hardDelete = args["hard_delete"]?.boolValue ?? false
-        return try encodePretty(try router.cancelPlannedWorkout(id: id, hardDelete: hardDelete))
     }
 
     // MARK: - Gram Meal Write Tools (Gram-Exclusive)
@@ -504,47 +429,6 @@ public actor TelegraphMCPServer {
         return number
     }
 
-    private func decodeStep(_ value: JSONValue, field: String) throws -> PlannedWorkoutStep {
-        guard let obj = value.objectValue else {
-            throw TelegraphError.invalidArguments("Field '\(field)' must be an object")
-        }
-        let goalKindRaw = obj["goal_kind"]?.stringValue ?? obj["goalKind"]?.stringValue ?? "open"
-        guard let goalKind = PlannedWorkoutStep.GoalKind(rawValue: goalKindRaw) else {
-            throw TelegraphError.invalidArguments("Invalid goal_kind '\(goalKindRaw)' in '\(field)'")
-        }
-        let alertKind: PlannedWorkoutStep.AlertKind?
-        if let alertRaw = obj["alert_kind"]?.stringValue ?? obj["alertKind"]?.stringValue {
-            guard let parsed = PlannedWorkoutStep.AlertKind(rawValue: alertRaw) else {
-                throw TelegraphError.invalidArguments("Invalid alert_kind '\(alertRaw)' in '\(field)'")
-            }
-            alertKind = parsed
-        } else {
-            alertKind = nil
-        }
-
-        return PlannedWorkoutStep(
-            displayName: obj["display_name"]?.stringValue ?? obj["displayName"]?.stringValue,
-            goalKind: goalKind,
-            goalValue: obj["goal_value"]?.doubleValue ?? obj["goalValue"]?.doubleValue,
-            alertKind: alertKind,
-            alertMin: obj["alert_min"]?.doubleValue ?? obj["alertMin"]?.doubleValue,
-            alertMax: obj["alert_max"]?.doubleValue ?? obj["alertMax"]?.doubleValue
-        )
-    }
-
-    private func decodeBlock(_ value: JSONValue, index: Int) throws -> PlannedIntervalBlock {
-        guard let obj = value.objectValue else {
-            throw TelegraphError.invalidArguments("blocks[\(index)] must be an object")
-        }
-        let iterations = obj["iterations"]?.intValue ?? 1
-        guard let workVal = obj["work"] else {
-            throw TelegraphError.invalidArguments("blocks[\(index)] missing required 'work' step")
-        }
-        let work = try decodeStep(workVal, field: "blocks[\(index)].work")
-        let recovery = try obj["recovery"].flatMap { try decodeStep($0, field: "blocks[\(index)].recovery") }
-        return PlannedIntervalBlock(iterations: iterations, work: work, recovery: recovery)
-    }
-
     private func encodeCompact<T: Encodable>(_ value: T) throws -> Data {
         let encoder = JSONEncoder()
         encoder.dateEncodingStrategy = .iso8601
@@ -559,41 +443,7 @@ public actor TelegraphMCPServer {
     // MARK: - MCP Tool Schema Registry
 
     public static func toolDefinitions() -> [JSONValue] {
-        let stepSchema: JSONValue = .object([
-            "type": .string("object"),
-            "properties": .object([
-                "display_name": .object(["type": .string("string")]),
-                "goal_kind": .object([
-                    "type": .string("string"),
-                    "enum": .array([.string("open"), .string("timeSeconds"), .string("distanceMeters"), .string("energyKcal")])
-                ]),
-                "goal_value": .object(["type": .string("number")]),
-                "alert_kind": .object([
-                    "type": .string("string"),
-                    "enum": .array([
-                        .string("heartRateZone"),
-                        .string("heartRateRange"),
-                        .string("paceRangeSecondsPerKm"),
-                        .string("powerRangeWatts"),
-                        .string("cadenceRange")
-                    ])
-                ]),
-                "alert_min": .object(["type": .string("number")]),
-                "alert_max": .object(["type": .string("number")])
-            ])
-        ])
-
-        let blockSchema: JSONValue = .object([
-            "type": .string("object"),
-            "required": .array([.string("iterations"), .string("work")]),
-            "properties": .object([
-                "iterations": .object(["type": .string("integer"), "minimum": .int(1)]),
-                "work": stepSchema,
-                "recovery": stepSchema
-            ])
-        ])
-
-        return [
+        let health: [JSONValue] = [
             .object([
                 "name": .string("get_cockpit_snapshot"),
                 "description": .string("Compute Ballast's full Recovery, Sleep Performance & Debt, dynamic Strain, Energy Bank, Daytime Stress, cycle-aware Health Monitor, Healthspan, Daily Timeline, and Cardio PRs."),
@@ -676,8 +526,6 @@ public actor TelegraphMCPServer {
                     "type": .string("object"),
                     "properties": .object([
                         "journal_scope": .object(["type": .string("boolean")]),
-                        "strength_scope": .object(["type": .string("boolean")]),
-                        "telegraph_mcp_scope": .object(["type": .string("boolean")]),
                         "private_webhooks_scope": .object(["type": .string("boolean")]),
                         "raw_macro_mcp_write_scope": .object(["type": .string("boolean")]),
                         "healthspan_scope": .object(["type": .string("boolean")]),
@@ -714,58 +562,6 @@ public actor TelegraphMCPServer {
                     "properties": .object([
                         "days": .object(["type": .string("integer"), "default": .int(90)]),
                         "min_samples": .object(["type": .string("integer"), "default": .int(3)])
-                    ])
-                ])
-            ]),
-            .object([
-                "name": .string("schedule_watch_workout"),
-                "description": .string("Validate against WorkoutKit rules and enqueue a PlannedWatchWorkout into iCloud inbox for Ballast to push onto Apple Watch."),
-                "inputSchema": .object([
-                    "type": .string("object"),
-                    "required": .array([.string("activity_type"), .string("display_name")]),
-                    "properties": .object([
-                        "id": .object(["type": .string("string"), "description": .string("Optional UUID for idempotent updates")]),
-                        "kind": .object([
-                            "type": .string("string"),
-                            "enum": .array([.string("custom"), .string("singleGoal"), .string("pacer")]),
-                            "default": .string("custom")
-                        ]),
-                        "activity_type": .object(["type": .string("string"), "description": .string("e.g. running, cycling, walking, swimming, hiit")]),
-                        "display_name": .object(["type": .string("string")]),
-                        "is_indoor": .object(["type": .string("boolean"), "default": .bool(false)]),
-                        "scheduled_for": .object(["type": .string("string"), "description": .string("ISO-8601 timestamp (defaults to tomorrow)")]),
-                        "warmup": stepSchema,
-                        "blocks": .object(["type": .string("array"), "items": blockSchema]),
-                        "cooldown": stepSchema,
-                        "single_goal": stepSchema,
-                        "pacer_distance_meters": .object(["type": .string("number")]),
-                        "pacer_duration_seconds": .object(["type": .string("number")]),
-                        "notes": .object(["type": .string("string")])
-                    ])
-                ])
-            ]),
-            .object([
-                "name": .string("list_planned_workouts"),
-                "description": .string("List planned Apple Watch workouts in the iCloud inbox with optional status filter."),
-                "inputSchema": .object([
-                    "type": .string("object"),
-                    "properties": .object([
-                        "status": .object([
-                            "type": .string("string"),
-                            "enum": .array([.string("pending"), .string("scheduled"), .string("completed"), .string("cancelled")])
-                        ])
-                    ])
-                ])
-            ]),
-            .object([
-                "name": .string("cancel_planned_workout"),
-                "description": .string("Mark a planned workout cancelled so Ballast removes it from Apple Watch WorkoutScheduler (or hard-delete immediately)."),
-                "inputSchema": .object([
-                    "type": .string("object"),
-                    "required": .array([.string("id")]),
-                    "properties": .object([
-                        "id": .object(["type": .string("string"), "description": .string("UUID of the planned workout")]),
-                        "hard_delete": .object(["type": .string("boolean"), "default": .bool(false)])
                     ])
                 ])
             ]),
@@ -864,6 +660,7 @@ public actor TelegraphMCPServer {
                 ])
             ])
         ]
+        return health + TrainingSchemas.definitions
     }
 }
 

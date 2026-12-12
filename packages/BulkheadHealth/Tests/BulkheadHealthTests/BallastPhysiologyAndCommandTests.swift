@@ -28,7 +28,11 @@ private final class LookbackSpyHealthDataSource: HealthKitDataSource, @unchecked
 
     func isHealthDataAvailable() -> Bool { true }
     func requestReadAuthorization() async throws {}
-    func enableBackgroundObservers(onChange: @escaping @Sendable () -> Void) async throws -> Bool { true }
+    func enableBackgroundObservers(onChange: @escaping @Sendable () -> Void) async throws -> Bool {
+        onChange()
+        await Task.yield()
+        return true
+    }
     func fetchWorkoutDeltas(anchorData: Data?) async throws -> WorkoutDeltaBatch {
         WorkoutDeltaBatch(workouts: [], nextAnchorData: anchorData)
     }
@@ -164,6 +168,12 @@ private final class LookbackSpyHealthDataSource: HealthKitDataSource, @unchecked
     }
     _ = await engine.syncNow(dailyLookbackDays: nil, preferBackgroundWebhook: false)
     #expect(spy.requestedLookbacks() == [60, 3, 7])
+
+    // The observer's initial callback must not reduce a new access grant to three days.
+    let connection = try await engine.connect()
+    #expect(connection.status.backgroundDeliveryEnabled)
+    #expect(connection.status.lastError == nil)
+    #expect(spy.requestedLookbacks().dropFirst(3).first == 60)
 }
 #endif
 

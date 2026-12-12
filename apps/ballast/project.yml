@@ -25,8 +25,8 @@ settings:
     SWIFT_STRICT_CONCURRENCY: complete
     ENABLE_USER_SCRIPT_SANDBOXING: YES
     CODE_SIGN_STYLE: Automatic
-    MARKETING_VERSION: "0.2.0"
-    CURRENT_PROJECT_VERSION: "2"
+    MARKETING_VERSION: "0.4.1"
+    CURRENT_PROJECT_VERSION: "5"
 
 targets:
   Ballast:
@@ -58,6 +58,7 @@ targets:
     scheme:
       testTargets:
         - BallastTests
+        - BallastUITests
 
   BallastTests:
     type: bundle.unit-test
@@ -76,4 +77,16 @@ targets:
     settings:
       base:
         PRODUCT_BUNDLE_IDENTIFIER: $(BULKHEAD_BUNDLE_ID_PREFIX).ballast.tests
+        GENERATE_INFOPLIST_FILE: YES
+
+  BallastUITests:
+    type: bundle.ui-testing
+    platform: iOS
+    sources:
+      - path: Tests/BallastUITests
+    dependencies:
+      - target: Ballast
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: $(BULKHEAD_BUNDLE_ID_PREFIX).ballast.uitests
         GENERATE_INFOPLIST_FILE: YES
