@@ -2,9 +2,30 @@
 // INVARIANT: ScaleEngine.shared and UNUserNotificationCenter.delegate are wired in didFinishLaunching before Scene creation.
 // WHY: Ensures headless bluetooth-central wakes and Lock Screen / Apple Watch held-weigh-in actions run cleanly while locked.
 
+import BulkheadSignals
 import SwiftUI
 import UIKit
 @preconcurrency import UserNotifications
+
+/// Match whole addresses so parameters, extra path components and credentials cannot be commands.
+struct TareNavigation {
+    var selectedTab: TareTab = .scale
+    var trendsMetric: BodyMetric = .weight
+
+    mutating func open(_ url: URL) {
+        let address = url.absoluteString
+        if address == "tare://trends" {
+            showTrends(.weight)
+        } else if let metric = BodyMetric.allCases.first(where: { address == "tare://trends/\($0.rawValue.lowercased())" }) {
+            showTrends(metric)
+        }
+    }
+
+    mutating func showTrends(_ metric: BodyMetric) {
+        trendsMetric = metric
+        selectedTab = .trends
+    }
+}
 
 enum TareRuntime {
     static var isRunningUnitTests: Bool {

@@ -2,6 +2,7 @@
 // INVARIANT: Foundation-only value logic; stays strictly neutral when disabled so OSS users cutting, bulking, or maintaining all get honest feedback.
 // WHY: Lets users set a target weight + start date, filter Trends to their goal span, and see momentum-driven ETA without hardcoding weight-loss bias.
 
+import BulkheadSignals
 import Foundation
 
 enum GoalPhasePreference: String, Codable, CaseIterable, Identifiable, Sendable {
@@ -176,7 +177,7 @@ enum WeightGoalEngine {
         analysis: MetricTrendAnalysis,
         calendar: Calendar = .current
     ) -> GoalProgressSummary? {
-        guard goal.isEnabled, analysis.metric == .weight, let latest = analysis.latestPoint else {
+        guard goal.isEnabled, analysis.metric == .weight, let latest = analysis.latestEligiblePoint else {
             return nil
         }
 

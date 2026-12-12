@@ -140,6 +140,23 @@ struct SettingsSheet: View {
                     }
                 }
 
+                Section {
+                    Toggle("Robust Trends & Outliers", isOn: Binding(
+                        get: { eng.outlierSettings.isEnabled },
+                        set: eng.setRobustTrendsEnabled
+                    ))
+                    let count = eng.outlierSettings.manualOverrides.count
+                    if count > 0 {
+                        Button("Reset \(count) Manual Override\(count == 1 ? "" : "s")") {
+                            eng.clearAllOutlierOverrides()
+                        }
+                    }
+                } header: {
+                    Label("Outlier-Aware Trends", systemImage: "chart.line.uptrend.xyaxis")
+                } footer: {
+                    Text("Damp unusual highs and lows. Typical uses the weekly median with 3 or more days. Pace uses the median of trend slopes. Overrides apply to all five measurements for that day on this device. Apple Health stays untouched.")
+                }
+
                 // Wrong-Person Weigh-In Guard
                 Section {
                     Toggle(isOn: Binding(

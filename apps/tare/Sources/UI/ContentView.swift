@@ -2,6 +2,7 @@
 // INVARIANT: Zero duplicate chart UI on Scale tab (BPINP); Liquid Glass stays on hero dial, glance strip, bottom TabView, and floating chrome.
 // WHY: Gives Scale an unobstructed hardware readout with a 1-tap glance bridge to Trends, plus haptic & crisp native tab transitions.
 
+import BulkheadSignals
 import BulkheadUI
 import SwiftUI
 
@@ -11,6 +12,37 @@ enum TareTab: String, Hashable {
     case history
 }
 
+struct OutlierPillSnapshot {
+    let date: Date
+    let info: PointOutlierInfo
+    let version: Int
+    let expires: Date
+    let midnight: Date
+
+    init?(analysis: MetricTrendAnalysis, version: Int, calendar: Calendar = .current) {
+        guard let date = analysis.latestRawDate, let info = analysis.latestOutlier,
+              let midnight = calendar.dateInterval(of: .day, for: date)?.end else { return nil }
+        self.date = date
+        self.info = info
+        self.version = version
+        self.expires = date.addingTimeInterval(30 * 60)
+        self.midnight = midnight
+    }
+
+    func isCurrent(version: Int, latestSyncedAt: Date?) -> Bool {
+        self.version == version && date >= (latestSyncedAt ?? .distantPast)
+    }
+}
+
+extension PointOutlierInfo {
+    var pillStatus: String {
+        if confirmation == .manualOutlier { return "Marked outlier · Damped" }
+        let delta = ChartMetric.weight.formattedSignedDelta(residual)
+        let suffix = dampingWeight < 0.99 ? "· Damped" : "vs trend"
+        return "\(delta) \(kind == .dip ? "dip" : "spike") \(suffix)"
+    }
+}
+
 struct ContentView: View {
     @Environment(ScaleEngine.self) private var engine
     @Environment(\.colorScheme) private var colorScheme
@@ -18,22 +50,24 @@ struct ContentView: View {
 
     @AppStorage(TareOnboarding.hasSeenKey) private var hasSeenWelcome = false
 
-    @State private var selectedTab: TareTab = .scale
-    @State private var trendsMetric: ChartMetric = .weight
+    @State private var navigation = TareNavigation()
     @State private var showLogSheet = false
     @State private var showSettings = false
     @State private var showHeldSheet = false
     @State private var showWelcomeSheet = false
 
-    @State private var cachedWeightAnalysis: MetricTrendAnalysis = MetricTrendEngine.analyze([], metric: .weight)
+    @State private var cachedWeightAnalysis: MetricTrendAnalysis = BodyMeasurementTrendEngine.analyze([], metric: .weight)
+    @State private var cachedPill: OutlierPillSnapshot?
     @State private var cachedGoalProgress: GoalProgressSummary?
     @State private var cachedSparklineValues: [Double] = []
 
     private func refreshWeightSummary() {
         let analysis = engine.trendAnalysis(for: .weight)
         cachedWeightAnalysis = analysis
+        cachedPill = OutlierPillSnapshot(analysis: analysis, version: engine.archiveVersion)
         cachedGoalProgress = WeightGoalEngine.evaluate(goal: engine.weightGoal, analysis: analysis)
-        cachedSparklineValues = analysis.window(for: .thirtyDays).points.map(\.rollingAverage)
+        cachedSparklineValues = analysis.eligibleDayCount >= 2
+            ? analysis.window(for: .thirtyDays).points.map(\.rollingAverage) : []
     }
 
     private var displayedWeight: Double? {
@@ -111,16 +145,16 @@ struct ContentView: View {
     }
 
     var body: some View {
-        TabView(selection: $selectedTab) {
+        TabView(selection: $navigation.selectedTab) {
             Tab("Scale", systemImage: "scalemass.fill", value: TareTab.scale) {
                 scaleTabView
             }
 
             Tab("Trends", systemImage: "chart.xyaxis.line", value: TareTab.trends) {
                 MetricTrendsSheet(
-                    initialMetric: trendsMetric,
+                    initialMetric: navigation.trendsMetric,
                     isEmbeddedTab: true,
-                    externalMetricSelection: $trendsMetric,
+                    externalMetricSelection: $navigation.trendsMetric,
                     onOpenSettings: { showSettings = true }
                 )
             }
@@ -134,7 +168,8 @@ struct ContentView: View {
             .badge(engine.heldWeighIns.count)
         }
         .tint(BulkheadPalette.gaugeEmerald)
-        .sensoryFeedback(.selection, trigger: selectedTab)
+        .onOpenURL { navigation.open($0) }
+        .sensoryFeedback(.selection, trigger: navigation.selectedTab)
         .sensoryFeedback(.success, trigger: engine.syncCount)
         .sensoryFeedback(.warning, trigger: engine.holdCount)
         .sensoryFeedback(.impact(flexibility: .soft), trigger: engine.phase == .measuring)
@@ -154,7 +189,7 @@ struct ContentView: View {
                 onPrimaryAction: { hasSeenWelcome = true },
                 onSecondaryAction: engine.isPaired ? nil : {
                     hasSeenWelcome = true
-                    selectedTab = .scale
+                    navigation.selectedTab = .scale
                     engine.startPairing()
                 }
             )
@@ -225,6 +260,14 @@ struct ContentView: View {
                     heldReviewPill(newest: newestHeld, count: engine.heldWeighIns.count)
                         .padding(.top, 10)
                         .transition(.move(edge: .top).combined(with: .opacity))
+                } else if engine.phase != .measuring, let pill = cachedPill,
+                          pill.isCurrent(version: engine.archiveVersion, latestSyncedAt: engine.latestSyncedAt) {
+                    TimelineView(.explicit([pill.date, pill.expires, pill.midnight].sorted())) { context in
+                        if context.date >= pill.date && context.date < pill.midnight {
+                            outlierPill(date: pill.date, info: pill.info, recent: engine.phase == .synced || context.date < pill.expires)
+                                .padding(.top, 10)
+                        }
+                    }
                 }
 
                 Spacer(minLength: 16)
@@ -338,7 +381,7 @@ struct ContentView: View {
     // MARK: - Iconic Hero Liquid Glass Weight Dial
 
     private var heroDial: some View {
-        let trendKg = cachedWeightAnalysis.dailyPoints.count >= 2 ? cachedWeightAnalysis.latestPoint?.rollingAverage : nil
+        let trendKg = cachedWeightAnalysis.eligibleDayCount >= 2 ? cachedWeightAnalysis.latestEligiblePoint?.rollingAverage : nil
         let direction = cachedWeightAnalysis.overallDirection
 
         return ZStack {
@@ -419,8 +462,7 @@ struct ContentView: View {
         .contentShape(Circle())
         .onTapGesture {
             if engine.phase != .pairing && engine.phase != .measuring && !engine.weighIns.isEmpty {
-                trendsMetric = .weight
-                selectedTab = .trends
+                navigation.showTrends(.weight)
             }
         }
         .accessibilityAddTraits(engine.weighIns.isEmpty ? [] : .isButton)
@@ -441,8 +483,7 @@ struct ContentView: View {
         let trendTint = ChartMetric.weight.trendLineColor(for: colorScheme)
 
         return Button {
-            trendsMetric = .weight
-            selectedTab = .trends
+            navigation.showTrends(.weight)
         } label: {
             HStack(spacing: 12) {
                 // Left: Goal Progress or 30D Change
@@ -594,8 +635,7 @@ struct ContentView: View {
 
     private func metricColumn(icon: String, label: String, value: String, tint: Color, metric: ChartMetric) -> some View {
         Button {
-            trendsMetric = metric
-            selectedTab = .trends
+            navigation.showTrends(metric)
         } label: {
             VStack(spacing: 3) {
                 HStack(spacing: 4) {
@@ -617,7 +657,45 @@ struct ContentView: View {
         .accessibilityLabel("\(label) \(value), open trends")
     }
 
-    // MARK: - Held Weigh-In Review Pill
+    // MARK: - Weigh-In Actions
+
+    @ViewBuilder
+    private func outlierPill(date: Date, info: PointOutlierInfo, recent: Bool) -> some View {
+        if info.confirmation == .manualOutlier {
+            trendAction(info.pillStatus, action: "Undo", tint: BulkheadPalette.marineBrass, date: date, value: nil)
+        } else if info.isFlagged {
+            let dip = info.kind == .dip
+            trendAction(info.pillStatus, action: "Normal",
+                        tint: dip ? .cyan : BulkheadPalette.marineBrass, date: date, value: .normal)
+        } else if recent {
+            if info.confirmation == .manualNormal {
+                trendAction("Counted normal", action: "Auto", tint: .secondary, date: date, value: nil)
+            } else {
+                trendAction(nil, action: "Flag as outlier", tint: .secondary, date: date, value: .outlier)
+            }
+        }
+    }
+
+    private func trendAction(_ status: String?, action: String, tint: Color, date: Date,
+                             value: OutlierOverride?) -> some View {
+        Button {
+            engine.setOutlierOverride(value, for: date)
+        } label: {
+            HStack(spacing: 9) {
+                if let status {
+                    Text(status).monospacedDigit()
+                    Divider().frame(height: 13)
+                }
+                Text(action).foregroundStyle(tint).bold()
+            }
+            .font(.system(size: 13, weight: .medium, design: .rounded))
+            .padding(.horizontal, 14)
+            .padding(.vertical, 8)
+        }
+        .buttonStyle(.plain)
+        .glassEffect(.regular.tint(tint.opacity(0.12)).interactive(), in: .capsule)
+        .accessibilityHint("Applies to all measurements today")
+    }
 
     private func heldReviewPill(newest: HeldWeighIn, count: Int) -> some View {
         Button {

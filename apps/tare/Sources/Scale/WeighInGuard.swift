@@ -2,6 +2,7 @@
 // INVARIANT: Pure Sendable value logic backed by UserDefaults baseline cache; never executes HKQuery (100% locked-screen safe).
 // WHY: Separates close calls, ambiguous readings, and impossible >10% outliers without forcing foreground-only sync or multi-profile bloat.
 
+import BulkheadSignals
 import Foundation
 
 enum WeighInGuardSensitivity: String, Codable, CaseIterable, Identifiable, Sendable {
@@ -363,7 +364,7 @@ enum WeighInGuard {
         if valid.count <= 2 {
             return valid.max()
         }
-        guard let med = median(valid.map(Double.init)) else { return valid.max() }
+        guard let med = RobustStatistics.median(valid.map(Double.init)) else { return valid.max() }
         return Int(med.rounded())
     }
 
@@ -532,7 +533,7 @@ enum WeighInGuard {
             window = Array(ordered.prefix(fallbackRecentCount))
         }
 
-        guard let baselineKg = median(window.map(\.weightKg)),
+        guard let baselineKg = RobustStatistics.median(window.map(\.weightKg)),
               let mostRecentDate = ordered.first?.date else {
             return nil
         }
@@ -564,7 +565,7 @@ enum WeighInGuard {
         let medianImpedanceOhm: Int?
         let impedanceThresholdOhm: Int?
         if recentImpedances.count >= minImpedanceBaselinePoints,
-           let medZ = median(recentImpedances.map(Double.init)) {
+           let medZ = RobustStatistics.median(recentImpedances.map(Double.init)) {
             let roundedMedZ = Int(medZ.rounded())
             medianImpedanceOhm = roundedMedZ
             impedanceThresholdOhm = max(
@@ -586,7 +587,7 @@ enum WeighInGuard {
         let medianNearRSSIDbm: Int?
         let farRSSIThresholdDbm: Int?
         if recentRSSIs.count >= minProximityBaselinePoints,
-           let medRSSI = median(recentRSSIs.map(Double.init)) {
+           let medRSSI = RobustStatistics.median(recentRSSIs.map(Double.init)) {
             let roundedRSSI = Int(medRSSI.rounded())
             if roundedRSSI >= nearBaselineCutoffDbm {
                 medianNearRSSIDbm = roundedRSSI
@@ -687,16 +688,6 @@ enum WeighInGuard {
                 rssiDbm: matched?.rssiDbm
             )
         }
-    }
-
-    static func median(_ values: [Double]) -> Double? {
-        guard !values.isEmpty else { return nil }
-        let sorted = values.sorted()
-        let mid = sorted.count / 2
-        if sorted.count.isMultiple(of: 2) {
-            return (sorted[mid - 1] + sorted[mid]) / 2.0
-        }
-        return sorted[mid]
     }
 }
 
