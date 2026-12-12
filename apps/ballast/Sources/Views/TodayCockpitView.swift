@@ -28,20 +28,8 @@ struct TodayCockpitView: View {
             Group {
                 if let cockpit = state.cockpit, state.hasDailyData {
                     dailySummary(cockpit)
-                } else if state.isSyncing {
-                    ProgressView("Syncing Apple Health…")
                 } else {
-                    ContentUnavailableView {
-                        Label("Your daily check-in", systemImage: "heart.text.square")
-                    } description: {
-                        Text(state.statusMessage ?? "See your sleep, recovery and workouts here.")
-                    } actions: {
-                        Button(BallastOnboarding.connectTitle) {
-                            Task { await state.syncNow(requestAccess: true) }
-                        }
-                        .buttonStyle(.glassProminent)
-                        .controlSize(.large)
-                    }
+                    HealthPlaceholder(state: state)
                 }
             }
             .navigationTitle("Today")
@@ -49,10 +37,10 @@ struct TodayCockpitView: View {
             .toolbar {
                 ToolbarItem(placement: .topBarLeading) {
                     Button("Sync Apple Health", systemImage: "arrow.clockwise") {
-                        Task { await state.syncNow() }
+                        Task { await state.retryHealth() }
                     }
                     .symbolEffect(.rotate, isActive: state.isSyncing)
-                    .disabled(state.isSyncing)
+                    .disabled(state.isSyncing || state.healthSetup == nil)
                 }
                 ToolbarItem(placement: .topBarTrailing) {
                     Button("Settings", systemImage: "gearshape") { state.sheet = .settings }

@@ -10,6 +10,10 @@ struct TrainView: View {
     @Bindable var state: BallastAppState
     @State private var path: [UUID] = []
     @State private var programID: UUID?
+    @State private var overview = false
+    @State private var initialScopeChosen = false
+    @State private var undoRevision: Int?
+    @Environment(\.dynamicTypeSize) private var textSize
     @State private var selectedDay: String?
     @State private var newSlot: TrainingSlot?
     @State private var editingProgram: TrainingProgram?
@@ -58,19 +62,77 @@ struct TrainView: View {
         NavigationStack(path: $path) {
             List {
                 Section {
-                    weekHeader
-                    if state.trainingReviewCount > 0 || !state.ownsCalendar { TrainingReviewButton(state: state) }
-                }
-                weekContents
-                otherWatchWorkouts
-                Section("Recent Workouts") {
-                    if state.recentWorkouts.isEmpty {
-                        Text("Workouts from Apple Health will appear here.").foregroundStyle(.secondary)
+                    Picker("Train view", selection: $overview) {
+                        Text("Week").tag(false)
+                        Text("Programme").tag(true)
                     }
-                    ForEach(state.recentWorkouts) { workout in
-                        WorkoutRow(workout: workout, isExpanded: expandedWorkoutID == workout.id) {
-                            expandedWorkoutID = expandedWorkoutID == workout.id ? nil : workout.id
+                    .pickerStyle(.segmented)
+                    .listRowInsets(EdgeInsets())
+                    .listRowBackground(Color.clear)
+                    .listRowSeparator(.hidden)
+                    .onChange(of: overview) { _, showing in
+                        if showing && program == nil { chooseDefaultProgramme() }
+                    }
+                    if !overview {
+                        weekHeader.listRowBackground(Color.clear).listRowSeparator(.hidden)
+                            .listRowInsets(EdgeInsets(top: 4, leading: 0, bottom: 4, trailing: 0))
+                    }
+                }
+                if !overview && (state.trainingReviewCount > 0 || !state.ownsCalendar || state.trainingUnreadable > 0) {
+                    Section { TrainingReviewButton(state: state, prominent: true) }
+                } else if state.training.canUndo && state.training.receipts.last.map({
+                    $0.revision == state.training.revision && ["accepted", "revised"].contains($0.status)
+                }) == true {
+                    Section {
+                        HStack {
+                            Label("Programme updated", systemImage: "checkmark.circle.fill")
+                            Spacer()
+                            Button("Undo") { undoRevision = state.training.revision }.buttonStyle(.borderless)
                         }
+                    }
+                }
+                if overview {
+                    if let program {
+                        TrainProgrammeView(state: state, program: program, week: week.number ?? 1,
+                                           select: { programID = $0.id; selectedDay = nil },
+                                           focus: { selectedDay = $0 }, openWeek: { overview = false },
+                                           openSlot: { slot in
+                                               selectedDay = slot.day
+                                               overview = false
+                                               path.append(slot.id)
+                                           })
+                    } else if state.ownsCalendar {
+                        Section {
+                            Button("New Programme", systemImage: "calendar.badge.plus") { createProgramme() }
+                        } footer: { Text("Create a programme to compare weeks of running and lifting.") }
+                    }
+                } else {
+                    if let active = state.training.entries.first(where: { $0.lift?.active == true }),
+                       !visibleEntries.contains(where: { $0.id == active.id }) {
+                        NavigationLink(value: active.id) { Label("Resume · \(active.slot.title)", systemImage: "play.fill") }
+                    }
+                    weekContents
+                    otherWatchWorkouts
+                    Section("Recent Workouts") {
+                        if state.recentWorkouts.isEmpty {
+                            Text("Workouts from Apple Health will appear here.").foregroundStyle(.secondary)
+                        }
+                        ForEach(state.recentWorkouts) { workout in
+                            WorkoutRow(workout: workout, isExpanded: expandedWorkoutID == workout.id) {
+                                expandedWorkoutID = expandedWorkoutID == workout.id ? nil : workout.id
+                            }
+                        }
+                    }
+                }
+            }
+            .listSectionSpacing(14)
+            .confirmationDialog("Undo the last edit and update the Watch schedule?", isPresented: Binding(
+                get: { undoRevision != nil }, set: { if !$0 { undoRevision = nil } }
+            ), titleVisibility: .visible, presenting: undoRevision) { revision in
+                Button("Undo Edit") {
+                    Task {
+                        do { try await state.undoTraining(revision) }
+                        catch { state.trainingError = error.localizedDescription }
                     }
                 }
             }
@@ -117,18 +179,40 @@ struct TrainView: View {
             } message: { Text(state.trainingError ?? "") }
         }
         .onAppear { focusFromToday() }
+        .onChange(of: state.training.programs, initial: true) { _, programs in
+            if !initialScopeChosen && !programs.isEmpty {
+                initialScopeChosen = true
+                if programID == nil, selectedDay == nil, programs.count == 1, let only = programs.first,
+                   only.startDay <= today, today <= only.trainEndDay,
+                   state.training.entries.allSatisfy({ $0.slot.programID == only.id || $0.status == .cancelled }) {
+                    programID = only.id
+                }
+            }
+            if program == nil {
+                programID = nil
+                if overview { chooseDefaultProgramme() }
+            }
+        }
         .onChange(of: state.trainingFocus) { _, _ in focusFromToday() }
+    }
+
+    private func chooseDefaultProgramme() {
+        let day = selectedDay ?? today
+        let programs = state.training.programs
+        programID = (programs.first { $0.startDay <= day && day <= $0.trainEndDay } ?? programs.first)?.id
     }
 
     private func focusFromToday() {
         guard let slot = state.trainingFocus else { return }
         path = []
+        overview = false
         programID = slot.programID
         selectedDay = slot.day
         state.trainingFocus = nil
     }
 
     private func focus(_ slot: TrainingSlot) {
+        overview = false
         selectedDay = slot.day
         if programID != nil { programID = slot.programID }
     }
@@ -203,33 +287,54 @@ struct TrainView: View {
                 }
             }
         }
-        ForEach(groups.keys.sorted(), id: \.self) { day in
-            Section(day == today ? "Today" : day.trainWeekdayLabel) {
-                ForEach(groups[day] ?? []) { entry in
-                    NavigationLink(value: entry.id) { sessionLabel(entry) }
+        if !groups.isEmpty {
+            Section {
+                ForEach(week.days, id: \.self) { day in
+                    if let sessions = groups[day] {
+                        ForEach(sessions) { entry in
+                            NavigationLink(value: entry.id) { sessionLabel(entry) }
+                        }
+                    } else {
+                        HStack(spacing: 12) {
+                            dayLabel(day)
+                            Text("Rest").font(.subheadline).foregroundStyle(.secondary).padding(.leading, 35)
+                        }
+                    }
                 }
             }
         }
     }
 
+    private func dayLabel(_ day: String) -> some View {
+        Text(TrainWeek.date(day), format: Date.FormatStyle(calendar: TrainWeek.calendar, timeZone: .gmt).weekday(.abbreviated).day())
+            .font(.footnote.weight(day == today ? .bold : .medium))
+            .foregroundStyle(day == today ? BulkheadPalette.gaugeEmerald : Color.secondary)
+            .frame(width: textSize.isAccessibilitySize ? nil : 58, alignment: .leading)
+            .accessibilityLabel(day == today ? "Today" : day.trainWeekdayLabel)
+    }
+
     private func sessionLabel(_ entry: TrainingEntry) -> some View {
         let slot = entry.slot
-        let cue = [slot.time, slot.trainSummary, entry.trainStatus].compactMap { $0 }.joined(separator: " · ")
-        return HStack(spacing: 12) {
+        let detail = [slot.time, entry.status == .completed ? nil : entry.trainStatus].compactMap { $0 }.joined(separator: " · ")
+        let summary = slot.isStrength ? "\(slot.exercises.reduce(0) { $0 + $1.sets }) sets" : slot.trainSummary
+        let layout = textSize.isAccessibilitySize ? AnyLayout(VStackLayout(alignment: .leading)) : AnyLayout(HStackLayout(spacing: 10))
+        return layout {
+            dayLabel(slot.day)
             Image(systemName: trainingIcon(for: slot.activity))
-                .font(.title3).frame(width: 27)
+                .font(.body.weight(.medium)).frame(width: 25)
                 .foregroundStyle(slot.isStrength ? BulkheadPalette.marineBrass : BulkheadPalette.gaugeEmerald)
             VStack(alignment: .leading, spacing: 3) {
-                Text(slot.title).font(.subheadline.weight(.semibold))
-                Text(cue).font(.caption.monospacedDigit()).foregroundStyle(.secondary)
+                Text(slot.title).font(.body.weight(.medium))
+                if !detail.isEmpty { Text(detail).font(.caption).foregroundStyle(.secondary) }
             }
-            if entry.pinned {
-                Spacer(minLength: 0)
-                Image(systemName: "pin.fill").font(.caption).foregroundStyle(.secondary)
-                    .accessibilityLabel("Pinned")
+            if !textSize.isAccessibilitySize { Spacer(minLength: 0) }
+            Text(summary).font(.subheadline.monospacedDigit()).foregroundStyle(.secondary)
+            if entry.status == .completed {
+                Image(systemName: "checkmark.circle.fill").foregroundStyle(BulkheadPalette.gaugeEmerald).accessibilityLabel("Completed")
+            } else if entry.pinned {
+                Image(systemName: "pin.fill").font(.caption).foregroundStyle(.secondary).accessibilityLabel("Pinned")
             }
-        }
-        .padding(.vertical, 4)
+        }.padding(.vertical, 5)
     }
 
     @ViewBuilder private var otherWatchWorkouts: some View {
@@ -257,9 +362,11 @@ struct TrainView: View {
     @ViewBuilder private var addActions: some View {
         Button("New Run", systemImage: "figure.run") { add(lift: false) }
         Button("New Strength Session", systemImage: "dumbbell.fill") { add(lift: true) }
-        Button("New Programme", systemImage: "calendar.badge.plus") {
-            editingProgram = TrainingProgram(name: "", startDay: defaultDay, weeks: 8)
-        }
+        Button("New Programme", systemImage: "calendar.badge.plus") { createProgramme() }
+    }
+
+    private func createProgramme() {
+        editingProgram = TrainingProgram(name: "", startDay: defaultDay, weeks: 8)
     }
 
     private var defaultDay: String { week.days.contains(today) ? today : week.days[0] }

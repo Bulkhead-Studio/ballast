@@ -20,6 +20,19 @@ public struct TrainingProgram: Codable, Identifiable, Equatable, Sendable {
     }
 }
 
+// Counts use the parent exercise's measurement (reps, reps per side, or seconds).
+public struct WarmupSet: Codable, Equatable, Sendable {
+    public var count: Int
+    public var load: Double?
+    public var restSeconds: Int?
+
+    public init(count: Int, load: Double? = nil, restSeconds: Int? = nil) {
+        self.count = count
+        self.load = load
+        self.restSeconds = restSeconds
+    }
+}
+
 public struct StrengthExercise: Codable, Equatable, Sendable {
     public var name: String
     public var group: String?
@@ -30,6 +43,14 @@ public struct StrengthExercise: Codable, Equatable, Sendable {
     public var unit: String
     public var rpe: Double?
     public var restSeconds: Int?
+    public var variantID: String?
+    public var stationID: UUID?
+    public var pairTotal: Bool?
+    public var seconds: Int?
+    public var rir: Double?
+    public var policy: LiftPolicy?
+    public var warmups: [WarmupSet]?
+    public var transitionSeconds: Int?
 
     public init(name: String, group: String? = nil, sets: Int = 3, minReps: Int = 8, maxReps: Int = 10,
                 load: Double? = nil, unit: String = "kg", rpe: Double? = nil, restSeconds: Int? = nil) {
@@ -55,6 +76,14 @@ public struct StrengthExercise: Codable, Equatable, Sendable {
                   unit: try c.decodeIfPresent(String.self, forKey: .unit) ?? "kg",
                   rpe: try c.decodeIfPresent(Double.self, forKey: .rpe),
                   restSeconds: try c.decodeIfPresent(Int.self, forKey: .restSeconds))
+        variantID = try c.decodeIfPresent(String.self, forKey: .variantID)
+        stationID = try c.decodeIfPresent(UUID.self, forKey: .stationID)
+        pairTotal = try c.decodeIfPresent(Bool.self, forKey: .pairTotal)
+        seconds = try c.decodeIfPresent(Int.self, forKey: .seconds)
+        rir = try c.decodeIfPresent(Double.self, forKey: .rir)
+        policy = try c.decodeIfPresent(LiftPolicy.self, forKey: .policy)
+        warmups = try c.decodeIfPresent([WarmupSet].self, forKey: .warmups)
+        transitionSeconds = try c.decodeIfPresent(Int.self, forKey: .transitionSeconds)
     }
 }
 
@@ -191,6 +220,7 @@ public struct TrainingEntry: Codable, Equatable, Identifiable, Sendable {
     public internal(set) var delivery: TrainingDelivery = .pending
     public internal(set) var workoutID: UUID?
     public internal(set) var watchCompleted = false
+    public internal(set) var lift: LiftRecord?
     var suppressAutoLink = false
 
     public init(slot: TrainingSlot) { self.slot = slot }
@@ -221,8 +251,10 @@ public struct TrainingBatch: Codable, Equatable, Sendable, Identifiable {
     public let id: UUID
     public let baseRevision: Int
     public let actions: [TrainingAction]
+    public let customExercises: [LiftVariant]?
 
-    public init(id: UUID, baseRevision: Int, actions: [TrainingAction]) {
+    public init(id: UUID, baseRevision: Int, actions: [TrainingAction], customExercises: [LiftVariant]? = nil) {
+        self.customExercises = customExercises
         self.id = id
         self.baseRevision = baseRevision
         self.actions = actions
@@ -260,6 +292,8 @@ public struct TrainingReceipt: Codable, Equatable, Identifiable, Sendable {
     public let message: String?
     public let digest: String
     public let agentID: String
+    // Preserve the submitted digest for idempotent retries, even after revision or undo.
+    public internal(set) var appliedDigest: String?
 }
 
 public struct TrainingGrant: Codable, Equatable, Sendable {
@@ -311,6 +345,7 @@ struct TrainingUndo: Codable, Equatable, Sendable {
     let programs: [TrainingProgram]
     let before: [TrainingEntry]
     let created: [UUID]
+    var previousLibrary: StrengthLibrary?
 }
 
 public struct TrainingCalendar: Codable, Equatable, Sendable {
@@ -325,6 +360,8 @@ public struct TrainingCalendar: Codable, Equatable, Sendable {
     public internal(set) var grant: TrainingGrant?
     public var canUndo: Bool { undo?.revision == revision }
     public internal(set) var ownerID: UUID?
+    var library: StrengthLibrary?
+    public var strengthLibrary: StrengthLibrary { library ?? StrengthLibrary() }
     var undo: TrainingUndo?
     var submitted: [String: PlannedWatchWorkout] = [:]
     public init() {}

@@ -10,6 +10,7 @@ private struct TrainEditorForm<Fields: View>: View {
     let title: String
     let revision: Int
     let canSave: Bool
+    var library: StrengthLibrary? = nil
     let actions: () -> [TrainingAction]
     let onSave: () -> Void
     @ViewBuilder var fields: () -> Fields
@@ -33,7 +34,7 @@ private struct TrainEditorForm<Fields: View>: View {
                             Task {
                                 defer { saving = false }
                                 do {
-                                    try await state.saveTraining(changes, baseRevision: revision)
+                                    try await state.saveTraining(changes, baseRevision: revision, library: library)
                                     onSave()
                                     dismiss()
                                 } catch {
@@ -135,6 +136,7 @@ struct TrainSessionEditor: View {
     let onSave: (TrainingSlot) -> Void
     @State private var calendar: TrainingCalendar
     @State private var draft: TrainDraft
+    @State private var library: StrengthLibrary
     @State private var allFuture = false
     @State private var occurrences = 1
 
@@ -144,6 +146,7 @@ struct TrainSessionEditor: View {
         self.onSave = onSave
         _calendar = State(initialValue: state.training)
         _draft = State(initialValue: TrainDraft(slot))
+        _library = State(initialValue: state.training.strengthLibrary)
     }
 
     private var program: TrainingProgram? { calendar.programs.first { $0.id == draft.slot.programID } }
@@ -152,7 +155,7 @@ struct TrainSessionEditor: View {
     private var future: [TrainingSlot] {
         guard let original else { return [] }
         return calendar.entries.filter {
-            $0.status == .planned && !$0.pinned && $0.slot.day > original.day &&
+            $0.status == .planned && $0.lift == nil && !$0.pinned && $0.slot.day > original.day &&
             $0.slot.programID == original.programID && $0.slot.activity == original.activity &&
             $0.slot.kind == original.kind && $0.slot.seriesID == (original.seriesID ?? original.id)
         }.map(\.slot)
@@ -175,6 +178,7 @@ struct TrainSessionEditor: View {
     var body: some View {
         let title = isNew ? (draft.slot.isStrength ? "New Lift" : "New Run") : "Edit Session"
         TrainEditorForm(state: state, title: title, revision: calendar.revision, canSave: ready,
+                        library: library == calendar.strengthLibrary ? nil : library,
                         actions: { actions }, onSave: { onSave(draft.value) }) {
             Section {
                 TextField("Session Name", text: $draft.slot.title)
@@ -193,7 +197,7 @@ struct TrainSessionEditor: View {
             }
             schedule
             if draft.slot.isStrength {
-                TrainStrengthFields(exercises: $draft.exercises)
+                TrainStrengthFields(exercises: $draft.exercises, library: $library, calendar: calendar)
             } else {
                 TrainRunFields(draft: $draft)
             }
@@ -212,7 +216,7 @@ struct TrainSessionEditor: View {
 
     private var ready: Bool {
         let slot = draft.value
-        guard !slot.title.isEmpty, isNew || slot != original else { return false }
+        guard !slot.title.isEmpty, isNew || slot != original || library != calendar.strengthLibrary else { return false }
         if slot.isStrength {
             return !slot.exercises.isEmpty && slot.exercises.allSatisfy {
                 !$0.name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty && $0.minReps <= $0.maxReps
@@ -264,7 +268,7 @@ struct TrainSessionEditor: View {
     }
 }
 
-private struct TrainDayPicker: View {
+struct TrainDayPicker: View {
     let label: String
     @Binding var day: String
     var program: TrainingProgram?

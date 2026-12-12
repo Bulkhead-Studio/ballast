@@ -46,7 +46,7 @@ public struct MCPResponse: Codable, Equatable, Sendable {
 
 public actor TelegraphMCPServer {
     public static let serverName = "telegraph-mcp"
-    public static let serverVersion = "0.4.0"
+    public static let serverVersion = "0.5.0"
     public static let protocolVersion = "2025-11-25"
 
     let router: BallastCommandRouter

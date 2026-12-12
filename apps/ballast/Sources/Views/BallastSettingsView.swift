@@ -141,6 +141,11 @@ private struct BridgeSettingsView: View {
                     get: { state.config.scopes.telegraphMCP },
                     set: { v in Task { await state.updateConfig(BallastConfigPatch(telegraphMCPScope: v)) } }
                 ))
+                Toggle("Share Strength Log & Gyms", isOn: Binding(
+                    get: { state.config.scopes.strength },
+                    set: { v in Task { await state.updateConfig(BallastConfigPatch(strengthScope: v)) } }
+                ))
+                .disabled(!state.config.scopes.telegraphMCP)
                 Toggle("Private Delta Webhooks", isOn: Binding(
                     get: { state.config.scopes.privateWebhooks },
                     set: { v in Task { await state.updateConfig(BallastConfigPatch(privateWebhooksScope: v)) } }

@@ -39,6 +39,7 @@ private func callMCP(_ server: TelegraphMCPServer, _ payload: String) async thro
         "log_journal_entry",
         "get_journal_impacts",
         "get_training_context",
+        "get_strength_context",
         "get_training_program",
         "preview_training_change",
         "apply_training_change",

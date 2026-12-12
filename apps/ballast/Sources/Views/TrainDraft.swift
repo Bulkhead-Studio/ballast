@@ -43,7 +43,7 @@ struct TrainWeek {
         calendar.date(byAdding: .day, value: count, to: date(day)).map(key) ?? day
     }
 
-    private static func distance(from first: String, to last: String) -> Int {
+    static func distance(from first: String, to last: String) -> Int {
         calendar.dateComponents([.day], from: date(first), to: date(last)).day ?? 0
     }
 

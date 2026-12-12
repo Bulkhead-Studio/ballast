@@ -155,60 +155,6 @@ private struct TrainAlertFields: View {
     }
 }
 
-struct TrainStrengthFields: View {
-    @Binding var exercises: [TrainExercise]
-
-    var body: some View {
-        Section("Exercises") {
-            ForEach($exercises) { $item in
-                DisclosureGroup {
-                    TrainExerciseFields(exercise: $item.target)
-                } label: {
-                    LabeledContent(item.target.name.isEmpty ? "New Exercise" : item.target.name,
-                                   value: item.target.trainReps)
-                }
-            }
-            .onDelete { exercises.remove(atOffsets: $0) }
-            .onMove { exercises.move(fromOffsets: $0, toOffset: $1) }
-            Button("Add Exercise", systemImage: "plus") {
-                exercises.append(TrainExercise(target: StrengthExercise(name: "")))
-            }
-            .disabled(exercises.count >= 64)
-        }
-    }
-}
-
-private struct TrainExerciseFields: View {
-    @Binding var exercise: StrengthExercise
-
-    var body: some View {
-        TextField("Exercise Name", text: $exercise.name)
-        Stepper("Sets · \(exercise.sets)", value: $exercise.sets, in: 1...100)
-        Stepper("Min reps · \(exercise.minReps)", value: $exercise.minReps, in: 1...1000)
-            .onChange(of: exercise.minReps) { _, reps in exercise.maxReps = max(reps, exercise.maxReps) }
-        Stepper("Max reps · \(exercise.maxReps)", value: $exercise.maxReps, in: exercise.minReps...1000)
-        TextField("Group (optional)", text: Binding(
-            get: { exercise.group ?? "" }, set: { exercise.group = $0.isEmpty ? nil : $0 }
-        ))
-        HStack {
-            TextField("Load", value: $exercise.load, format: .number).keyboardType(.decimalPad)
-            Picker("Unit", selection: $exercise.unit) {
-                Text("kg").tag("kg")
-                Text("lb").tag("lb")
-            }
-            .labelsHidden()
-        }
-        LabeledContent("Effort") {
-            TextField("RPE 1–10", value: $exercise.rpe, format: .number)
-                .keyboardType(.decimalPad).multilineTextAlignment(.trailing)
-        }
-        LabeledContent("Rest") {
-            TextField("Seconds", value: $exercise.restSeconds, format: .number)
-                .keyboardType(.numberPad).multilineTextAlignment(.trailing)
-        }
-    }
-}
-
 private struct TrainDuration: View {
     let label: String
     @Binding var seconds: Double
@@ -289,6 +235,7 @@ extension PlannedWorkoutStep {
 
 extension StrengthExercise {
     var trainReps: String {
-        minReps == maxReps ? "\(sets) × \(minReps)" : "\(sets) × \(minReps)–\(maxReps)"
+        if let seconds { return "\(sets) × \(seconds) sec" }
+        return minReps == maxReps ? "\(sets) × \(minReps)" : "\(sets) × \(minReps)–\(maxReps)"
     }
 }

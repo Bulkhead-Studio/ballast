@@ -55,7 +55,13 @@ enum TrainingSchemas {
     ], ["iterations", "work"]), max: 64)
 
     private static let exercises = array(object([
+        "variant_id": string, "station_id": uuid, "pair_total": bool, "seconds": integer(1, 86400), "rir": number,
+        "policy": object(["max_jump_percent": integer(0, 100), "allow_more_reps": bool],
+                         ["max_jump_percent", "allow_more_reps"]),
         "name": string, "group": string, "sets": integer(1, 100),
+        "warmups": array(object(["count": integer(1, 86400), "load": number, "rest_seconds": integer(0, 3600)],
+                                ["count"]), max: 12),
+        "transition_seconds": integer(0, 3600),
         "min_reps": integer(1, 1000), "max_reps": integer(1, 1000),
         "load": number, "unit": choice("kg", "lb"), "rpe": number, "rest_seconds": integer(0, 3600)
     ], ["name"]), max: 64)
@@ -76,12 +82,17 @@ enum TrainingSchemas {
     ])])
 
     private static let batch: ToolFields = [
+        "custom_exercises": array(object([
+            "id": uuid, "name": string, "family": string, "aliases": array(string, max: 16),
+            "kind": choice("dumbbell", "barbell", "stack", "assistance", "bodyweight"),
+            "measure": choice("reps", "eachSide", "seconds")
+        ], ["id", "name", "family", "kind", "measure", "aliases"]), min: 1, max: 64),
         "change_id": uuid, "base_revision": integer(), "actions": array(action, min: 1, max: 512)
     ]
 
     private static let receipt = object([
-        "id": uuid, "status": choice("queued", "accepted", "rejected"), "revision": integer(),
-        "agent_id": string, "digest": string, "message": string
+        "id": uuid, "status": choice("queued", "accepted", "revised", "rejected"), "revision": integer(),
+        "agent_id": string, "digest": string, "applied_digest": string, "message": string
     ], ["id", "status", "revision", "agent_id", "digest"], open: true)
 
     private static let preview = object([
@@ -125,6 +136,12 @@ enum TrainingSchemas {
     private static let watchReceipt = object(["session_id": uuid, "receipt": receipt], ["session_id", "receipt"])
 
     static let definitions: [JSONValue] = [
+        tool("get_strength_context",
+             "Read-only. Search variants by query and gym. Supply session_id or variant_id for actual sets, skips and substitutions, newest first. Each history page has up to 40 rows. Station weights are individual dumbbells or one plate per available pair. Bar or stack starts at base. Use the returned IDs in a preview, seconds for timed work and pair_total only for two dumbbells.",
+             object(["query": string, "gym": string, "variant_id": string, "session_id": uuid, "offset": integer(0, 1_000_000)]),
+             object(["revision": integer(), "variants": array(object([:], open: true)),
+                     "stations": array(object([:], open: true)), "history": array(object([:], open: true)),
+                     "next_offset": integer()], ["revision", "variants", "stations", "history"], open: true)),
         tool("get_training_context",
              "Read programme summaries, permitted actions, recent outcomes, schedule capacity and freshness. Use get_workouts for workout metrics.",
              object([:]), context),
@@ -134,10 +151,10 @@ enum TrainingSchemas {
                      "change_id": uuid, "detail": bool, "offset": integer(0, 1_000_000), "limit": integer(1, 100)]),
              calendar),
         tool("preview_training_change",
-             "Validate one batch without writing. Supply stable UUIDs. Define a programme before its sessions. Each put sets a whole slot. repeat_weeks includes the first week. Use custom for alerts, singleGoal for one goal, pacer for distance with time, or activity strength_training with exercises. Only timed cardio syncs to Watch. Pinned and completed sessions are protected.",
+             "Validate one batch without writing. Supply stable UUIDs. Define a programme before its sessions. Each put sets a whole slot. repeat_weeks includes the first week. Use custom for alerts, singleGoal for one goal, pacer for distance with time, or activity strength_training with exercises. Use custom_exercises only with strength sharing, a fresh UUID and a matching variant_id in the same batch. New definitions always require review. Strength sets exclude warmups. A warmup count uses the movement’s reps or seconds. transition_seconds is the rest between paired exercises. Only timed cardio syncs to Watch. Pinned and completed sessions are protected.",
              object(batch, ["change_id", "base_revision", "actions"]), preview),
         tool("apply_training_change",
-             "Queue the exact previewed batch plus digest for Ballast approval. Reuse change_id for retries. Read the receipt and scheduler state separately. Queued never means scheduled.",
+             "Queue the exact previewed batch plus digest for Ballast approval. Reuse change_id for retries. Read the receipt and scheduler state separately. Queued never means scheduled. A revised receipt keeps your digest and reports applied_digest for the user edit. Read the current plan again.",
              object(batch.merging(["digest": string]) { _, new in new }, ["change_id", "base_revision", "actions", "digest"]),
              receipt, write: true, destructive: true),
         tool("schedule_watch_workout",

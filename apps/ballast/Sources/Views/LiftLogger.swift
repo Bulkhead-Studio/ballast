@@ -1,0 +1,354 @@
+// LiftLogger — Confirm the active target, resume rest and correct individual efforts.
+// INVARIANT: The displayed revision travels with each tap. A draft never commits on dismissal.
+// WHY: Make an ordinary set one explicit action and keep exceptions behind a second control.
+
+import SwiftUI
+import BulkheadHealth
+import BulkheadUI
+
+struct LiftLogger: View {
+    let state: BallastAppState
+    let sessionID: UUID
+    @Environment(\.dismiss) private var dismiss
+    @State private var finishing = false
+    @State private var editing: SetDraft?
+    @State private var swapping = false
+    @State private var busy = false
+    @State private var failure: String?
+    @State private var workoutEffort: Int?
+    private var library: StrengthLibrary { state.training.strengthLibrary }
+    private var log: LiftRecord? { state.training.entries.first { $0.id == sessionID }?.lift }
+
+    var body: some View {
+        let revision = state.training.revision
+        NavigationStack {
+            ScrollViewReader { reader in
+                ScrollView {
+                    if let log {
+                        let remaining = log.remaining
+                        let next = remaining.first
+                        LazyVStack(spacing: 12) {
+                            if let next {
+                                Button {
+                                    withAnimation { reader.scrollTo(LiftAnchor.pending(next.id), anchor: .center) }
+                                } label: {
+                                    context(next, log)
+                                }.buttonStyle(.plain)
+                            }
+                            ForEach(LiftBlock.make(log, remaining: remaining)) { block in
+                                LiftTable(block: block, log: log, next: next, calendar: state.training, sessionID: sessionID,
+                                          edit: { line in
+                                    editing = SetDraft(revision: revision, exercise: line.exercise, library: library,
+                                                       row: line.row, warmup: line.warmup, position: line.target?.id)
+                                }, confirm: { target in
+                                    let draft = SetDraft(revision: revision, exercise: target.exercise, library: library,
+                                                         warmup: target.isWarmup)
+                                    commit(.recordSet(target.id, draft.result), revision)
+                                }, commit: { commit($0, revision) }, swap: { swapping = true })
+                            }
+                            if let effort = log.workoutEffort {
+                                LabeledContent("Workout effort", value: "\(effort) / 10")
+                            }
+                            if log.owner == .watch {
+                                Label(log.finishedAt == nil ? "Recording on Apple Watch" : "Recorded on Apple Watch",
+                                      systemImage: "applewatch")
+                            } else if log.finishedAt == nil && next == nil {
+                                if log.rows.contains(where: { $0.performance != nil }) {
+                                    LabeledContent("Workout effort") {
+                                        Picker("Workout effort", selection: $workoutEffort) {
+                                            Text("Unrated").tag(Int?.none)
+                                            ForEach(1...10, id: \.self) { Text("\($0)").tag(Optional($0)) }
+                                        }.labelsHidden()
+                                    }
+                                    Text("Save the set log here. Link an Apple Health workout separately.")
+                                        .font(.footnote).foregroundStyle(.secondary)
+                                } else {
+                                    Text("All sets skipped. Restore a set or close without logging a workout.")
+                                    Button("Close Empty Lift") { commit(.discardEmpty, revision, close: true) }
+                                }
+                            }
+                        }.padding(.horizontal, 16).padding(.bottom, 24)
+                    }
+                }
+                .background(Color(uiColor: .systemGroupedBackground))
+            }
+            .safeAreaInset(edge: .bottom) {
+                if let log, let deadline = log.restUntil, deadline > .now {
+                    RestCountdown(deadline: deadline, readOnly: log.owner == .watch) { commit(.endRest, revision) }
+                        .id(deadline)
+                }
+            }
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .cancellationAction) {
+                    Button("Close", systemImage: "chevron.down") { dismiss() }
+                }
+                if let log {
+                    ToolbarItem(placement: .principal) {
+                        VStack(spacing: 1) {
+                            Text(state.training.entries.first { $0.id == sessionID }?.slot.title ?? "Lift")
+                                .font(.headline).lineLimit(1)
+                            HStack(spacing: 5) {
+                                if log.finishedAt == nil, log.owner == .phone { Text(log.startedAt, style: .timer) }
+                                let count = log.rows.filter { $0.performance != nil }.count
+                                Text("\(count) logged")
+                            }.font(.caption.monospacedDigit()).foregroundStyle(.secondary)
+                        }
+                    }
+                    if log.owner == .phone {
+                        if log.canUndo {
+                            ToolbarItem(placement: .primaryAction) {
+                                Button("Undo", systemImage: "arrow.uturn.backward") { commit(.undo, revision) }
+                            }
+                        }
+                        if log.finishedAt == nil {
+                            ToolbarItem(placement: .confirmationAction) {
+                                if log.next == nil && log.rows.contains(where: { $0.performance != nil }) {
+                                    Button("Finish") { commit(.finish(effort: workoutEffort), revision, close: true) }
+                                        .accessibilityLabel("Finish Lift")
+                                } else {
+                                    Menu("Lift Options", systemImage: "ellipsis") {
+                                        if !log.rows.contains(where: { $0.performance != nil }) {
+                                            Button("Close Empty Lift", systemImage: "xmark.circle", role: .destructive) {
+                                                commit(.discardEmpty, revision, close: true)
+                                            }
+                                        } else {
+                                            Button("Finish Early", systemImage: "flag.checkered") { finishing = true }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            .confirmationDialog("Skip remaining sets and finish?", isPresented: $finishing, titleVisibility: .visible) {
+                Button("Skip Remaining Sets and Finish") {
+                    commit(.finishEarly(effort: workoutEffort), revision, close: true)
+                }
+            }
+            .sheet(item: $editing) { draft in
+                SetEditor(draft: draft, library: library,
+                          suggestion: state.training.suggestion(for: draft.exercise, excluding: sessionID)) { action in
+                    try await state.performLift(.init(sessionID: sessionID, revision: draft.revision, action: action))
+                }
+            }
+            .sheet(isPresented: $swapping) {
+                ExercisePicker(library: .constant(library), calendar: state.training, canCreate: false) {
+                    commit(.swap($0), revision)
+                }
+            }
+            .alert("Couldn’t Update Lift", isPresented: Binding(get: { failure != nil }, set: { _ in failure = nil })) {
+                Button("OK", role: .cancel) {}
+            } message: { Text(failure ?? "") }
+        }
+        .disabled(busy)
+        .interactiveDismissDisabled(busy)
+    }
+
+    private func context(_ next: LiftTarget, _ log: LiftRecord) -> some View {
+        let e = next.exercise
+        let group = e.group.flatMap { $0.isEmpty ? nil : $0 }
+        let label = "Superset"
+        let cues = [
+            e.seconds == nil && e.minReps != e.maxReps ? "\(e.minReps)–\(e.maxReps) reps" : nil,
+            e.rir.map { "\($0.formatted()) RIR" }, e.rpe.map { "RPE \($0.formatted())" },
+            library.station(e.stationID).map { "\($0.gym) · \($0.name)" }
+        ].compactMap { $0 }
+        return VStack(alignment: .leading, spacing: 3) {
+            HStack(spacing: 6) {
+                if group != nil { Label(label, systemImage: "link").font(.subheadline.weight(.semibold)) }
+                Text(next.setLabel).font(.subheadline.weight(.medium))
+                Spacer(minLength: 0)
+                if let rest = log.restSeconds(after: next), rest > 0 {
+                    Label("\(rest)s", systemImage: "timer").font(.subheadline).foregroundStyle(.tint)
+                }
+            }
+            if !cues.isEmpty {
+                Text(cues.joined(separator: " · ")).font(.footnote).foregroundStyle(.secondary)
+            }
+            if !next.isWarmup, let advice = state.training.suggestion(for: e, excluding: sessionID), advice.kind != .hold {
+                Text(advice.reason).font(.footnote).foregroundStyle(.secondary)
+            }
+        }.padding(.horizontal, 5).frame(minHeight: 44).contentShape(Rectangle())
+    }
+
+    private func commit(_ action: LiftAction, _ revision: Int, close: Bool = false) {
+        guard !busy else { return }
+        busy = true
+        let operation = LiftOperation(sessionID: sessionID, revision: revision, action: action)
+        Task {
+            defer { busy = false }
+            do {
+                try await state.performLift(operation)
+                if close { dismiss() }
+            } catch { failure = error.localizedDescription }
+        }
+    }
+}
+
+private struct RestCountdown: View {
+    let deadline: Date
+    let readOnly: Bool
+    let stop: () -> Void
+    @State private var expired = false
+    var body: some View {
+        if !expired {
+            HStack {
+                Label("Rest", systemImage: "timer")
+                Text(timerInterval: min(Date.now, deadline)...deadline, countsDown: true)
+                    .monospacedDigit().bold()
+                Spacer()
+                if !readOnly { Button("End Rest", action: stop).frame(minHeight: 44) }
+            }
+            .padding(.horizontal).glassEffect().padding(.horizontal)
+            .task {
+                try? await Task.sleep(for: .seconds(max(0, deadline.timeIntervalSinceNow)))
+                if !Task.isCancelled { expired = true }
+            }
+        }
+    }
+}
+
+extension SetPerformance {
+    func label(_ exercise: StrengthExercise, _ library: StrengthLibrary) -> String {
+        var parts = segments.map { segment in
+            var text = segment.side.map { $0 == .left ? "L " : "R " } ?? ""
+            if let amount = segment.load { text += exercise.weight(amount, library) + " × " }
+            text += "\(segment.count)" + (exercise.seconds == nil ? " reps" : " sec")
+            if segment.partials > 0 { text += " + \(segment.partials) partial" }
+            if segment.misses > 0 { text += " · \(segment.misses) missed" }
+            return text
+        }
+        switch effort {
+        case .rir(let n): parts.append("\(n.formatted()) RIR")
+        case .rpe(let n): parts.append("RPE \(n.formatted())")
+        case nil: break
+        }
+        return parts.joined(separator: " · ")
+    }
+}
+
+private extension LiftTarget {
+    var setLabel: String {
+        isWarmup ? "Warm-up \(round) of \(exercise.warmups?.count ?? 0)" : "Set \(round) of \(exercise.sets)"
+    }
+}
+
+private struct SetDraft: Identifiable {
+    let id = UUID()
+    let revision: Int
+    let exercise: StrengthExercise
+    var position: LiftSetID?
+    let correcting: UUID?
+    let plannedWarmup: Bool
+    var result: SetPerformance
+
+    init(revision: Int, exercise: StrengthExercise, library: StrengthLibrary, row: LiftRow? = nil, warmup: Bool = false, position: LiftSetID? = nil) {
+        self.position = position
+        self.plannedWarmup = warmup
+        self.revision = revision
+        self.exercise = exercise
+        self.correcting = row?.id
+        let sides: [SetSegment.Side?] = library.variant(exercise.variantID)?.measure == .eachSide ? [.left, .right] : [nil]
+        let parts = sides.map { SetSegment(load: exercise.load, count: exercise.seconds ?? exercise.minReps, side: $0) }
+        result = row?.performance ?? SetPerformance(segments: parts, warmup: warmup)
+    }
+}
+
+private struct SetEditor: View {
+    @State var draft: SetDraft
+    let library: StrengthLibrary
+    let suggestion: LiftSuggestion?
+    let save: (LiftAction) async throws -> Void
+    @Environment(\.dismiss) private var dismiss
+    @State private var failure: String?
+    @State private var busy = false
+
+    var body: some View {
+        NavigationStack {
+            Form {
+                Section(draft.exercise.name) {
+                    if draft.correcting == nil && !draft.plannedWarmup {
+                        Toggle("Warm-up", isOn: $draft.result.warmup)
+                        if let suggestion, suggestion.kind != .hold, !draft.result.warmup {
+                            let load = suggestion.load.map { draft.exercise.weight($0, library) + " × " } ?? ""
+                            let suffix = draft.exercise.seconds == nil ? "reps" : "sec"
+                            Button("Use suggestion · \(load)\(suggestion.count) \(suffix)") {
+                                for i in draft.result.segments.indices {
+                                    draft.result.segments[i].count = suggestion.count
+                                    draft.result.segments[i].load = suggestion.load
+                                }
+                            }
+                        }
+                    }
+                    Picker("Actual effort", selection: $draft.result.effort) {
+                        Text("Unrated").tag(SetEffort?.none)
+                        ForEach(0...10, id: \.self) { n in Text("\(n) RIR").tag(Optional(SetEffort.rir(Double(n)))) }
+                        ForEach(2...20, id: \.self) { n in
+                            let rating = Double(n) / 2
+                            Text("RPE \(rating.formatted())").tag(Optional(SetEffort.rpe(rating)))
+                        }
+                    }
+                }
+                ForEach(draft.result.segments.indices, id: \.self) { i in
+                    segment($draft.result.segments[i], number: i + 1)
+                }
+                if draft.result.segments.count < 20, let last = draft.result.segments.last {
+                    Button("Add Drop Segment", systemImage: "plus") { draft.result.segments.append(last) }
+                }
+                if let failure { Text(failure).foregroundStyle(.red) }
+            }
+            .navigationTitle(draft.correcting == nil ? "Adjust Set" : "Correct Set")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .cancellationAction) { Button("Cancel") { dismiss() } }
+                ToolbarItem(placement: .confirmationAction) {
+                    Button(draft.correcting == nil ? "Log Set" : "Save") {
+                        busy = true
+                        Task {
+                            defer { busy = false }
+                            do {
+                                let action = draft.correcting.map { LiftAction.correct($0, draft.result) }
+                                    ?? draft.position.map { .recordSet($0, draft.result) } ?? .record(draft.result)
+                                try await save(action)
+                                dismiss()
+                            } catch { failure = error.localizedDescription }
+                        }
+                    }
+                }
+            }
+        }
+        .disabled(busy)
+        .interactiveDismissDisabled(busy)
+    }
+
+    private func segment(_ value: Binding<SetSegment>, number: Int) -> some View {
+        let exercise = draft.exercise
+        return Section("Segment \(number)") {
+            if value.wrappedValue.side != nil {
+                Picker("Side", selection: value.side) {
+                    Text("Left").tag(Optional(SetSegment.Side.left))
+                    Text("Right").tag(Optional(SetSegment.Side.right))
+                }
+            }
+            if library.variant(exercise.variantID)?.kind != .bodyweight {
+                LabeledContent("Load · \(exercise.unit) \(exercise.basis(library))") {
+                    TextField("Load", value: value.load, format: .number)
+                        .keyboardType(.decimalPad).multilineTextAlignment(.trailing)
+                }
+            }
+            LabeledContent(exercise.seconds == nil ? "Reps" : "Seconds") {
+                TextField("Completed", value: value.count, format: .number)
+                    .keyboardType(.numberPad).multilineTextAlignment(.trailing)
+            }
+            if exercise.seconds == nil {
+                Stepper("Partial · \(value.wrappedValue.partials)", value: value.partials, in: 0...100)
+                Stepper("Missed · \(value.wrappedValue.misses)", value: value.misses, in: 0...100)
+            }
+            if draft.result.segments.count > 1 {
+                Button("Remove Segment", role: .destructive) { draft.result.segments.remove(at: number - 1) }
+            }
+        }
+    }
+}

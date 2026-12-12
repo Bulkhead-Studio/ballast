@@ -66,7 +66,7 @@ enum TrainingDay {
 }
 
 extension TrainingSlot {
-    func validate(field: String) throws {
+    func validate(field: String, library: StrengthLibrary, newTargets: Bool) throws {
         guard !title.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty, title.count <= 120,
               (notes?.count ?? 0) <= 2000, (0...999).contains(order) else {
             throw TrainingError.invalid(field, "Provide a name up to 120 characters, a short note and a valid order.")
@@ -84,15 +84,7 @@ extension TrainingSlot {
                   (1...64).contains(exercises.count) else {
                 throw TrainingError.invalid(field + ".exercises", "A strength session needs 1–64 exercises and no cardio targets.")
             }
-            for (index, e) in exercises.enumerated() {
-                guard !e.name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty, e.name.count <= 120,
-                      (e.group?.count ?? 0) <= 80, (1...100).contains(e.sets), (1...1000).contains(e.minReps),
-                      (e.minReps...1000).contains(e.maxReps), ["kg", "lb"].contains(e.unit),
-                      (0...5000).contains(e.load ?? 0), (1...10).contains(e.rpe ?? 1),
-                      (0...3600).contains(e.restSeconds ?? 0) else {
-                    throw TrainingError.invalid("\(field).exercises[\(index)]", "Check the exercise name, sets, rep range, load, effort and rest.")
-                }
-            }
+            for exercise in exercises { try library.validate(exercise, checkInventory: newTargets) }
             return
         }
         guard exercises.isEmpty, (!intervalFields || kind == .custom), (goal == nil || kind == .singleGoal),
@@ -116,6 +108,7 @@ extension TrainingSlot {
 
 extension TrainingCalendar {
     static let agentActions = ["program", "put", "move", "skip", "cancel"]
+    static let delegableActions = ["put", "move"]
 
     func applying(_ batch: TrainingBatch, agentID: String?, now: Date, workouts: [WorkoutDeltaRecord] = []) throws
         -> (calendar: Self, preview: TrainingPreview) {
@@ -127,6 +120,23 @@ extension TrainingCalendar {
         let actions = try batch.expanded()
         var changedPrograms = Set<UUID>()
         var authorized = agentID != nil && grant?.agentID == agentID
+        if let definitions = batch.customExercises {
+            // A programme grant never delegates permanent library additions.
+            authorized = false
+            let used = Set(actions.filter { $0.kind == .put }.flatMap { $0.slot?.exercises.compactMap(\.variantID) ?? [] })
+            guard (1...64).contains(definitions.count), definitions.allSatisfy({ used.contains($0.id) }) else {
+                throw TrainingError.invalid("customExercises", "Include each new exercise in a proposed strength session.")
+            }
+            // An undone creation can leave a cancelled occurrence pointing to its old UUID.
+            let occupied = Set(entries.flatMap { $0.slot.exercises.compactMap { $0.variantID?.lowercased() } })
+            guard !definitions.contains(where: { occupied.contains($0.id.lowercased()) }) else {
+                throw TrainingError.conflict("customExercises", "A session already references that exercise ID. Use a fresh UUID.")
+            }
+            var library = strengthLibrary
+            library.custom.append(contentsOf: definitions)
+            try library.validate(previous: strengthLibrary)
+            next.library = library
+        }
         for action in actions where action.kind == .program {
             guard let program = action.program, changedPrograms.insert(program.id).inserted,
                   !program.name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty, program.name.count <= 120,
@@ -153,7 +163,8 @@ extension TrainingCalendar {
                 throw TrainingError.invalid(field, "Unknown session. Refresh the programme.")
             }
             if let prior {
-                guard prior.status != .cancelled,
+                guard prior.lift == nil || (prior.lift?.finishedAt != nil && (action.kind == .link || action.kind == .unlink)),
+                      prior.status != .cancelled,
                       prior.status != .completed || action.kind == .link || action.kind == .unlink,
                       agentID == nil || (!prior.pinned && prior.status == .planned) else {
                     throw TrainingError.conflict(field, "\(prior.slot.title) is pinned, skipped, cancelled or completed.")
@@ -177,7 +188,7 @@ extension TrainingCalendar {
                     entry.slot.day = day
                     if let time = action.time { entry.slot.time = time }
                 } else { throw TrainingError.invalid(field, "Missing workout or date.") }
-                try entry.slot.validate(field: field)
+                try entry.slot.validate(field: field, library: next.strengthLibrary, newTargets: action.kind == .put && prior?.slot.exercises != entry.slot.exercises)
                 entry.status = .planned
                 if prior != nil && agentID == nil { entry.pinned = true }
                 if prior == nil { preview.created += 1; created.append(id) }
@@ -203,14 +214,17 @@ extension TrainingCalendar {
             case .unlink:
                 entry.workoutID = nil
                 entry.suppressAutoLink = true
-                entry.status = entry.watchCompleted ? .completed : .planned
+                entry.status = entry.watchCompleted || entry.lift?.finishedAt != nil ? .completed : .planned
             }
             if let grant {
-                let today = BulkheadHealthCodec.dayString(from: now, timeZone: TimeZone(identifier: entry.slot.timeZone) ?? .current)
-                let covered = [prior?.slot, entry.slot].compactMap { $0 }.allSatisfy {
-                    $0.programID == grant.programID && $0.day >= today && $0.day <= grant.throughDay
+                let covered = [prior?.slot, entry.slot].compactMap { $0 }.allSatisfy { slot in
+                    guard slot.programID == grant.programID, slot.day <= grant.throughDay,
+                          let zone = TimeZone(identifier: slot.timeZone) else { return false }
+                    if slot.time == nil { return slot.day >= BulkheadHealthCodec.dayString(from: now, timeZone: zone) }
+                    return slot.date.map { $0 > now } ?? false
                 }
-                authorized = authorized && covered && grant.actions.contains(action.kind.rawValue)
+                authorized = authorized && covered && Self.delegableActions.contains(action.kind.rawValue)
+                    && grant.actions.contains(action.kind.rawValue)
             } else { authorized = false }
             entry.delivery = entry.status == .planned && entry.slot.watchPlan != nil ? .pending : .notApplicable
             preview.affectedIDs.append(id)
@@ -232,6 +246,7 @@ extension TrainingCalendar {
         }.count
         next.revision += 1
         next.undo = TrainingUndo(revision: next.revision, programs: programs, before: original, created: created)
+        if batch.customExercises != nil { next.undo?.previousLibrary = strengthLibrary }
         preview.requiresApproval = !authorized
         return (next, preview)
     }
@@ -250,7 +265,32 @@ extension TrainingCalendar {
             } else { entries[i].status = .cancelled }
         }
         programs = undo.programs
+        if let grant, !programs.contains(where: { $0.id == grant.programID }) { self.grant = nil }
+        if let previous = undo.previousLibrary { library = previous }
         self.undo = nil
         revision += 1
+    }
+}
+
+extension TrainingCalendar {
+    // Shift civil days, retaining local clocks across DST. Only the chosen occurrence can override a pin.
+    public func reschedule(_ id: UUID, to day: String, shiftRemaining: Bool) throws -> [TrainingAction] {
+        guard let first = entries.first(where: { $0.id == id }), first.lift == nil,
+              first.status == .planned || first.status == .skipped,
+              let old = TrainingDay.date(first.slot.day), let new = TrainingDay.date(day), old != new else {
+            throw TrainingError.invalid("day", "Choose a different date for an unfinished session.")
+        }
+        let offset = Int(new.timeIntervalSince(old) / 86400)
+        var actions: [TrainingAction] = [.move(id, day: day, time: nil)]
+        if shiftRemaining, let program = first.slot.programID {
+            for item in entries.sorted(by: { $0.slot.day < $1.slot.day }) where
+                item.slot.programID == program && item.slot.day > first.slot.day && item.slot.isStrength &&
+                !item.pinned && item.lift == nil && item.status == .planned {
+                guard let date = TrainingDay.date(item.slot.day) else { throw TrainingError.invalid("day", "Invalid date.") }
+                actions.append(.move(item.id, day: TrainingDay.shift(date, by: offset), time: nil))
+            }
+        }
+        _ = try applying(.init(id: UUID(), baseRevision: revision, actions: actions), agentID: nil, now: Date())
+        return actions
     }
 }

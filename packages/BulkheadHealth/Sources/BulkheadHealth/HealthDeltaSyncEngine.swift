@@ -114,7 +114,13 @@ struct BodyArchiveRead {
     }
 }
 
+// HealthKit discloses whether a permission sheet is needed, never which reads were granted.
+public enum HealthSetup: Equatable, Sendable {
+    case firstRequest, reviewChanges, reviewed, locked, unavailable
+}
+
 public protocol HealthKitDataSource: Sendable {
+    func readRequestStatus() async throws -> HKAuthorizationRequestStatus
     func isHealthDataAvailable() -> Bool
     func requestReadAuthorization() async throws
     func enableBackgroundObservers(onChange: @escaping @Sendable () async -> Void) async throws -> Bool
@@ -126,6 +132,7 @@ public protocol HealthKitDataSource: Sendable {
 }
 
 public extension HealthKitDataSource {
+    func readRequestStatus() async throws -> HKAuthorizationRequestStatus { .unknown }
     func fetchMedications(doseLookbackDays: Int, referenceDate: Date) async throws -> MedicationsSnapshot? { nil }
     func fetchTelemetryMetadata(referenceDate: Date) async -> HealthKitTelemetryMetadata { HealthKitTelemetryMetadata() }
     func requestMedicationPerObjectAuthorization() async throws {}
@@ -150,6 +157,13 @@ public struct SyncRunOutcome: Equatable, Sendable {
     }
 }
 
+private extension DailyHealthSummary {
+    var hasReadings: Bool {
+        sleep != nil || recovery?.isEmpty == false || activity?.isEmpty == false ||
+            bodyComposition?.isEmpty == false || nutrition?.isEmpty == false
+    }
+}
+
 public actor HealthDeltaSyncEngine {
     public static let workoutAnchorKey = "hk.anchor.workouts.v1"
     public static let defaultInitialBackfillDays = 60
@@ -169,7 +183,7 @@ public actor HealthDeltaSyncEngine {
     private var cloudKitSubscriptionActive = false
     private var isSyncing = false
     private var pendingObservers: [CheckedContinuation<Void, Never>] = []
-    private var observerDidSync: (@Sendable () async -> Void)?
+    private var observerDidSync: (@Sendable (SyncRunOutcome) async -> Void)?
     private var waitingConnections: [CheckedContinuation<Void, Never>] = []
 
     public init(
@@ -204,25 +218,36 @@ public actor HealthDeltaSyncEngine {
 
         // An observer can fire during registration. Reserve the first full import before
         // installing the observers so their short refresh cannot displace it.
-        while isSyncing {
-            await withCheckedContinuation { waitingConnections.append($0) }
-        }
-        try Task.checkCancellation()
-        isSyncing = true
+        try await reserveRead()
         defer { finishSync() }
         try await installObservers()
         return await performSync(dailyLookbackDays: Self.defaultInitialBackfillDays,
                                  preferBackgroundWebhook: false, now: Date())
     }
 
-    /// HealthKit observer queries live for one process. A device-local anchor lets upgrades
-    /// resume the five body streams without opening consent on launch or trusting iCloud state.
-    public func resumeObserversIfConnected(onSync: (@Sendable () async -> Void)? = nil) async {
+    /// Restore this phone's setup independently of the availability of iCloud snapshots.
+    /// An anchor records an earlier sync, not permission to read any particular sample.
+    @discardableResult
+    public func resumeObserversIfConnected(onSync: (@Sendable (SyncRunOutcome) async -> Void)? = nil) async -> HealthSetup {
         observerDidSync = onSync
-        guard dataSource.isHealthDataAvailable(),
-              (try? anchorStore.loadAnchorData(forKey: Self.workoutAnchorKey)) != nil,
-              !isSyncing else { return }
-        try? await installObservers()
+        guard dataSource.isHealthDataAvailable() else { return .unavailable }
+        let setup: HealthSetup
+        do {
+            let request = try await dataSource.readRequestStatus()
+            switch request {
+            case .unnecessary: setup = .reviewed
+            case .shouldRequest:
+                let prior = try anchorStore.loadAnchorData(forKey: Self.workoutAnchorKey) != nil
+                setup = prior ? .reviewChanges : .firstRequest
+            default: setup = .unavailable
+            }
+        } catch {
+            return Self.isDatabaseInaccessibleError(error) || error as? HealthSyncError == .databaseInaccessible ? .locked : .unavailable
+        }
+        if setup == .reviewed || setup == .reviewChanges {
+            try? await installObservers()
+        }
+        return setup
     }
 
     private func installObservers() async throws {
@@ -245,14 +270,22 @@ public actor HealthDeltaSyncEngine {
         Task {
             let batch = pendingObservers
             pendingObservers.removeAll()
-            _ = await performSync(dailyLookbackDays: Self.defaultIncrementalBackgroundDays,
-                                  preferBackgroundWebhook: true, now: Date())
+            let outcome = await performSync(dailyLookbackDays: Self.defaultIncrementalBackgroundDays,
+                                            preferBackgroundWebhook: true, now: Date())
             for observer in batch { observer.resume() }
             if pendingObservers.isEmpty, let observerDidSync {
-                Task { await observerDidSync() }
+                Task { await observerDidSync(outcome) }
             }
             finishSync()
         }
+    }
+
+    private func reserveRead() async throws {
+        while isSyncing {
+            await withCheckedContinuation { waitingConnections.append($0) }
+        }
+        try Task.checkCancellation()
+        isSyncing = true
     }
 
     private func finishSync() {
@@ -295,6 +328,22 @@ public actor HealthDeltaSyncEngine {
         defer { finishSync() }
         return await performSync(dailyLookbackDays: dailyLookbackDays,
                                  preferBackgroundWebhook: preferBackgroundWebhook, now: now)
+    }
+
+    // Only fill gaps on a cold launch. A partial read must never replace populated days
+    // or erase the body archive. Full sync owns deletions, workout anchors and webhooks.
+    public func recoverDailyReadings() async throws {
+        try await reserveRead()
+        defer { finishSync() }
+        let history = try await dataSource.fetchDailyHistory(
+            days: Self.defaultIncrementalForegroundDays, referenceDate: Date(),
+            bodyOutlierDiscovery: try containerStore.loadConfig()?.bodyOutlierDiscovery ?? false
+        )
+        try Task.checkCancellation()
+        for day in history.summaries where day.hasReadings {
+            let previous = try containerStore.loadDailySummaries(days: 1, exactDay: day.day).first
+            if previous?.hasReadings != true { try containerStore.saveDailySummary(day) }
+        }
     }
 
     private func performSync(dailyLookbackDays: Int?, preferBackgroundWebhook: Bool, now: Date) async -> SyncRunOutcome {
@@ -478,6 +527,10 @@ public final class LiveHealthKitDataSource: HealthKitDataSource, @unchecked Send
 
     public func isHealthDataAvailable() -> Bool {
         HKHealthStore.isHealthDataAvailable()
+    }
+
+    public func readRequestStatus() async throws -> HKAuthorizationRequestStatus {
+        try await store.statusForAuthorizationRequest(toShare: [], read: BallastHealthKitPermissions.readTypes())
     }
 
     public func requestReadAuthorization() async throws {

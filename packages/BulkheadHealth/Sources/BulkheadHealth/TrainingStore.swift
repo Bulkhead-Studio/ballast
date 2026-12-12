@@ -33,6 +33,12 @@ extension BallastCommandRouter {
         guard Set(calendar.entries.map(\.id)).count == calendar.entries.count else {
             throw TrainingError.conflict("calendar", "Calendar contains conflicting session IDs.")
         }
+        let logs = calendar.entries.compactMap(\.lift)
+        guard Set(logs.map(\.id)).count == logs.count,
+              logs.filter(\.active).count <= 1,
+              calendar.entries.allSatisfy({ $0.lift?.matches($0) != false }) else {
+            throw TrainingError.conflict("lift", "The saved set log conflicts with its plan. The file was left untouched.")
+        }
         return calendar
     }
 
@@ -94,9 +100,27 @@ extension BallastCommandRouter {
         return request.queued
     }
 
+    func checkStrengthAccess(_ batch: TrainingBatch, in calendar: TrainingCalendar) throws {
+        guard try !getConfig().scopes.strength else { return }
+        guard batch.customExercises == nil else {
+            throw TrainingError(code: "disabled", field: "strength_scope", message: "Strength sharing is off.")
+        }
+        for action in try batch.expanded() {
+            let prior = calendar.entries.first { $0.id == (action.slot?.id ?? action.id) }
+            let proposals = (action.slot?.exercises ?? []) + (prior?.slot.exercises ?? [])
+            if (action.kind == .put || action.kind == .move) && proposals.contains(where: {
+                $0.stationID != nil || $0.variantID.flatMap(UUID.init(uuidString:)) != nil
+            }) {
+                throw TrainingError(code: "disabled", field: "strength_scope", message: "Strength sharing is off.")
+            }
+        }
+    }
+
     public func trainingPreview(_ batch: TrainingBatch, agentID: String) throws -> TrainingPreview {
         try checkAccess(agentID)
-        return try trainingCalendar().applying(batch, agentID: agentID, now: Date()).preview
+        let calendar = try trainingCalendar()
+        try checkStrengthAccess(batch, in: calendar)
+        return try calendar.applying(batch, agentID: agentID, now: Date()).preview
     }
 
     public func submitTraining(_ batch: TrainingBatch, digest: String, agentID: String) async throws -> TrainingReceipt {
@@ -112,6 +136,7 @@ extension BallastCommandRouter {
             guard prior.digest == digest, prior.agentID == agentID else { throw mismatch }
             return prior.queued
         }
+        try checkStrengthAccess(batch, in: calendar)
         _ = try calendar.applying(batch, agentID: agentID, now: Date())
         let change = TrainingRequest(batch: batch, agentID: agentID, digest: digest, submittedAt: Date())
         do {

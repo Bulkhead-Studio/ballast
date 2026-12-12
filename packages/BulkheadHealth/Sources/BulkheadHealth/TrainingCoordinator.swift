@@ -13,8 +13,10 @@ public actor WorkoutInboxProcessor {
 
     private enum Command: Sendable {
         case sync
-        case save(TrainingBatch)
-        case review(UUID, String, Bool)
+        case save(TrainingBatch, StrengthLibrary?, Bool)
+        case lift(LiftOperation)
+        case watch(WatchBatch)
+        case review(UUID, String, Bool, TrainingProposal?)
         case undo(Int)
         case grant(TrainingGrant?)
         case claim
@@ -30,13 +32,27 @@ public actor WorkoutInboxProcessor {
         try await perform(.sync, now: now)
     }
 
-    public func save(_ actions: [TrainingAction], baseRevision: Int, now: Date = Date()) async throws {
+    public func save(_ actions: [TrainingAction], baseRevision: Int, library: StrengthLibrary? = nil,
+                     pinNew: Bool = false, now: Date = Date()) async throws {
         let batch = TrainingBatch(id: UUID(), baseRevision: baseRevision, actions: actions)
-        _ = try await perform(.save(batch), now: now)
+        _ = try await perform(.save(batch, library, pinNew), now: now)
+    }
+
+    public func performLift(_ operation: LiftOperation, now: Date = Date()) async throws {
+        _ = try await perform(.lift(operation), now: now)
+    }
+
+    public func receive(_ batch: WatchBatch) async throws {
+        _ = try await perform(.watch(batch), now: Date())
     }
 
     public func review(_ id: UUID, digest: String, approve: Bool, now: Date = Date()) async throws {
-        _ = try await perform(.review(id, digest, approve), now: now)
+        _ = try await perform(.review(id, digest, approve, nil), now: now)
+    }
+
+    public func approve(_ proposal: TrainingProposal, now: Date = Date()) async throws {
+        let request = proposal.request
+        _ = try await perform(.review(request.id, request.digest, true, proposal), now: now)
     }
 
     public func setGrant(_ grant: TrainingGrant?) async throws {
@@ -72,6 +88,19 @@ public actor WorkoutInboxProcessor {
         } else if let owner = calendar.ownerID, owner != deviceID {
             throw TrainingError.conflict("owner", "Another iPhone manages this schedule. Change the device in Training Options.")
         }
+        // A set confirmation has no Watch scheduling or inbox side effects.
+        switch command {
+        case .watch, .lift:
+            if case .watch(let batch) = command { try calendar.receive(batch) }
+            if case .lift(let operation) = command { try calendar.performLift(operation, now: now) }
+            try Task.checkCancellation()
+            if calendar != initial {
+                calendar.ownerID = deviceID
+                try router.persist(calendar)
+            }
+            return InboxSyncReport()
+        default: break
+        }
         let old = try router.store.loadPlannedWorkouts(status: nil)
         for plan in old where !calendar.entries.contains(where: { $0.id == plan.id }) {
             var entry = TrainingEntry(slot: TrainingSlot(watchPlan: plan))
@@ -92,27 +121,39 @@ public actor WorkoutInboxProcessor {
         for plan in old { try router.store.deletePlannedWorkout(id: plan.id) }
 
         let requests = try router.trainingRequests()
-        var decision: (id: UUID, approve: Bool)?
+        var decision: (id: UUID, approve: Bool, proposal: TrainingProposal?)?
         switch command {
-        case .save(let batch):
+        case .save(let batch, let library, let pinNew):
+            let previous = calendar.strengthLibrary
+            if let library {
+                try library.validate(previous: previous)
+                calendar.library = library
+            }
             calendar = try calendar.applying(batch, agentID: nil, now: now, workouts: workouts).calendar
-        case .review(let id, let digest, let approve):
+            if previous != calendar.strengthLibrary { calendar.undo?.previousLibrary = previous }
+            if pinNew {
+                let created = Set(calendar.undo?.created ?? [])
+                for i in calendar.entries.indices where created.contains(calendar.entries[i].id) {
+                    calendar.entries[i].pinned = true
+                }
+            }
+        case .review(let id, let digest, let approve, let proposal):
             guard requests.contains(where: { $0.id == id && $0.digest == digest }) else {
                 throw TrainingError.conflict("id", "This request has changed. Refresh Train.")
             }
-            decision = (id, approve)
+            decision = (id, approve, proposal)
         case .undo(let revision):
             try calendar.revert(baseRevision: revision)
         case .grant(let grant):
             if let grant {
                 guard !grant.agentID.isEmpty, grant.agentID.count <= 80, TrainingDay.date(grant.throughDay) != nil,
                       calendar.programs.contains(where: { $0.id == grant.programID }),
-                      !grant.actions.isEmpty, grant.actions.allSatisfy(["put","move","skip","cancel"].contains) else {
+                      !grant.actions.isEmpty, grant.actions.allSatisfy(TrainingCalendar.delegableActions.contains) else {
                     throw TrainingError.invalid("grant", "Choose an agent, programme, end date and actions.")
                 }
             }
             calendar.grant = grant
-        case .sync, .claim: break
+        case .sync, .claim, .lift, .watch: break
         }
 
         var resolved: [UUID] = []
@@ -120,26 +161,48 @@ public actor WorkoutInboxProcessor {
         let enabled = try router.getConfig().scopes.telegraphMCP
         for request in requests {
             let selected = request.id == decision?.id
+            // A manual decision commits only the batch on screen. Normal sync handles the rest.
+            if decision != nil && !selected { continue }
             let denied = selected && decision?.approve == false
+            var appliedDigest: String?
             var failure: String?
             do {
                 guard !denied, enabled else {
                     throw TrainingError.invalid("request", denied ? "Declined in Train." : "Telegraph is disabled.")
                 }
+                try router.checkStrengthAccess(request.batch, in: calendar)
                 let result = try calendar.applying(request.batch, agentID: request.agentID, now: now)
                 guard result.preview.digest == request.digest else {
                     throw TrainingError.conflict("digest", "The preview has changed.")
                 }
                 guard selected || !result.preview.requiresApproval else { continue }
-                calendar = result.calendar
+                if let proposal = decision?.proposal, !proposal.edits.isEmpty {
+                    guard proposal.request == request else {
+                        throw TrainingError.conflict("digest", "Refresh the proposal before applying your version.")
+                    }
+                    let batch = proposal.batch
+                    try router.checkStrengthAccess(batch, in: calendar)
+                    let revised = try calendar.applying(batch, agentID: request.agentID, now: now)
+                    calendar = revised.calendar
+                    for i in calendar.entries.indices where proposal.edits[calendar.entries[i].id] != nil {
+                        calendar.entries[i].pinned = true
+                    }
+                    appliedDigest = revised.preview.digest
+                } else {
+                    calendar = result.calendar
+                }
             } catch let error as TrainingError {
                 failure = error.message
                 if selected && !denied { reviewFailure = error }
             }
-            calendar.receipts.append(TrainingReceipt(id: request.id, status: failure == nil ? "accepted" : "rejected",
-                revision: calendar.revision, message: failure, digest: request.digest, agentID: request.agentID))
+            let status = failure != nil ? "rejected" : appliedDigest == nil ? "accepted" : "revised"
+            let note = appliedDigest == nil ? failure : "Applied with edits in Train. Refresh the programme."
+            calendar.receipts.append(TrainingReceipt(id: request.id, status: status,
+                revision: calendar.revision, message: note, digest: request.digest, agentID: request.agentID,
+                appliedDigest: appliedDigest))
             resolved.append(request.id)
         }
+        try Task.checkCancellation()
         if calendar != initial || !calendar.entries.isEmpty { calendar.ownerID = deviceID }
         if calendar != initial { try router.persist(calendar) }
         for id in resolved { try? router.removeRequest(id) }
@@ -158,7 +221,16 @@ private extension TrainingCalendar {
         var changed = false
         for i in entries.indices {
             var entry = entries[i]
-            guard entry.status == .planned || entry.status == .completed else { continue }
+            if let log = entry.lift, log.owner == .watch, log.finishedAt != nil,
+               !entry.suppressAutoLink, entry.workoutID == nil {
+                let identifier = StrengthWorkoutMetadataSeam(externalUUID: log.id).syncIdentifier
+                let matches = workouts.filter { $0.id == log.id && $0.syncIdentifier == identifier }
+                if matches.count == 1, linked.insert(log.id).inserted {
+                    entries[i].workoutID = log.id
+                    changed = true
+                }
+            }
+            guard entry.lift == nil, entry.status == .planned || entry.status == .completed else { continue }
             if done.contains(entry.id) { entry.watchCompleted = true }
             if !entry.suppressAutoLink, entry.workoutID == nil, let matches = recorded[entry.id],
                matches.count == 1, let workout = matches.first, linked.insert(workout.id).inserted {

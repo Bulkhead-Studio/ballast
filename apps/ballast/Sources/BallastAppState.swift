@@ -46,6 +46,10 @@ final class BallastAppState {
     var syncStatus: SyncStatusRecord = SyncStatusRecord()
     var recentWorkouts: [WorkoutDeltaRecord] = []
     var latestDailySummary: DailyHealthSummary?
+    private(set) var healthSetup: HealthSetup?
+    private(set) var healthError: String?
+    private(set) var snapshotError: String?
+    private(set) var waitingForUnlock = false
     var isSyncing = false
     var syncFeedbackTick = 0
     var statusMessage: String?
@@ -67,6 +71,8 @@ final class BallastAppState {
     var watchAuthState: WatchSchedulerAuthState = .notDetermined
 
     // Watch plans
+    private let liftLink = LiftLink()
+    private(set) var wrist: WatchReport?
     var training = TrainingCalendar()
     var trainingFocus: TrainingSlot?
     var trainingRequests: [TrainingRequest] = []
@@ -157,28 +163,70 @@ final class BallastAppState {
     func bootstrap() async {
         guard !didBootstrap else { return }
         didBootstrap = true
+        liftLink.activate { [weak self] data in
+            Task { await self?.receiveWatch(data) }
+        }
         refreshSiblingDetection()
         aiAvailability = BallastAIService.availabilityReport()
-        await syncEngine.resumeObserversIfConnected { [weak self] in
-            await self?.refreshAfterObserver()
-        }
+        await restoreHealth()
         await refreshTraining()
-        await refreshLocalSnapshot()
         cloudKitResult = await cloudKitCoordinator.ensurePrivateSubscription()
         await syncEngine.setCloudKitSubscriptionActive(cloudKitResult.state == .active)
         pendingWebhookCount = await webhookDispatcher.pendingDeliveries().count
     }
 
-    private func refreshAfterObserver() async {
+    private func restoreHealth() async {
+        healthSetup = nil
+        waitingForUnlock = false
+        healthError = nil
+        let setup = await syncEngine.resumeObserversIfConnected { [weak self] result in
+            await self?.refreshAfterObserver(result)
+        }
+        if setup == .firstRequest { healthSetup = setup }
+        await refreshLocalSnapshot()
+        guard healthSetup == nil else { return }
+        healthSetup = setup
+        // One bounded recovery on launch. No consent request, dietary writes or polling.
+        if setup == .reviewed && !hasDailyData && !isSyncing && snapshotError == nil {
+            isSyncing = true
+            defer { isSyncing = false }
+            do {
+                try await syncEngine.recoverDailyReadings()
+                await refreshLocalSnapshot()
+            } catch {
+                if HealthDeltaSyncEngine.isDatabaseInaccessibleError(error) || error as? HealthSyncError == .databaseInaccessible {
+                    healthSetup = .locked
+                } else {
+                    healthError = error.localizedDescription
+                }
+            }
+        }
+    }
+
+    func retryHealth() async {
+        guard !isSyncing, let healthSetup else { return }
+        if healthSetup == .unavailable || healthSetup == .locked { await restoreHealth() }
+        else { await syncNow() }
+    }
+
+    private func refreshAfterObserver(_ result: SyncRunOutcome) async {
+        recordHealthResult(result)
         guard UIApplication.shared.applicationState == .active else { return }
         await refreshLocalSnapshot()
     }
 
+    private func recordHealthResult(_ outcome: SyncRunOutcome) {
+        syncStatus = outcome.status
+        waitingForUnlock = outcome.deferredUntilUnlock
+        healthError = outcome.status.lastError
+    }
+
     func onBecomeActive() async {
+        if healthSetup == .locked { await restoreHealth(); return }
         refreshSiblingDetection()
         aiAvailability = BallastAIService.availabilityReport()
         if let outcome = await syncEngine.retryIfNeededOnUnlock() {
-            syncStatus = outcome.status
+            recordHealthResult(outcome)
         } else {
             await refreshTraining()
         }
@@ -188,13 +236,14 @@ final class BallastAppState {
     }
 
     func onProtectedDataAvailable() async {
+        if healthSetup == .locked { await restoreHealth(); return }
         guard let outcome = await syncEngine.retryIfNeededOnUnlock() else { return }
-        syncStatus = outcome.status
+        recordHealthResult(outcome)
         await refreshLocalSnapshot()
     }
 
     func performBackgroundRefresh() async {
-        _ = await syncEngine.syncNow(dailyLookbackDays: nil, preferBackgroundWebhook: true)
+        recordHealthResult(await syncEngine.syncNow(dailyLookbackDays: nil, preferBackgroundWebhook: true))
         await refreshLocalSnapshot()
     }
 
@@ -239,15 +288,18 @@ final class BallastAppState {
         isSyncing = true
         defer { isSyncing = false }
 
+        healthError = nil
         let outcome: SyncRunOutcome
         do {
             outcome = requestAccess ? try await syncEngine.connect() : await syncEngine.syncNow()
+            if requestAccess { healthSetup = .reviewed }
         } catch {
+            healthError = error.localizedDescription
             statusMessage = error.localizedDescription
             return
         }
         _ = try? await dietaryProcessor.processInbox(gramInstalled: isGramInstalled)
-        syncStatus = outcome.status
+        recordHealthResult(outcome)
         syncFeedbackTick += 1
         if outcome.deferredUntilUnlock {
             statusMessage = "iPhone locked — queued retry on unlock"
@@ -328,9 +380,9 @@ final class BallastAppState {
         await readTraining()
     }
 
-    func saveTraining(_ actions: [TrainingAction], baseRevision: Int) async throws {
+    func saveTraining(_ actions: [TrainingAction], baseRevision: Int, library: StrengthLibrary? = nil) async throws {
         do {
-            try await inboxProcessor.save(actions, baseRevision: baseRevision)
+            try await inboxProcessor.save(actions, baseRevision: baseRevision, library: library, pinNew: true)
         } catch {
             await readTraining()
             throw error
@@ -338,9 +390,69 @@ final class BallastAppState {
         await readTraining()
     }
 
-    func reviewTraining(_ request: TrainingRequest, approve: Bool) async throws {
+    func prepareWatch(sessionID: UUID, revision: Int) async throws {
+        guard let wrist, wrist.active == nil else { throw CocoaError(.featureUnsupported) }
+        try await performLift(.init(sessionID: sessionID, revision: revision, action: .prepareWatch(wrist.device)))
+        try publishWatch()
+    }
+
+    func retryWatch() {
+        liftLink.refresh()
+    }
+
+    private func publishWatch() throws {
+        guard ownsCalendar, let wrist else { return }
+        let current = training.entries.first { $0.lift?.watchID == wrist.device && $0.lift?.finishedAt == nil }
+        let offer = current.flatMap { WatchOffer($0, library: training.strengthLibrary) }
+        let released = wrist.active.flatMap { id in
+            training.entries.contains { $0.lift?.id == id && $0.lift?.finishedAt != nil } ? id : nil
+        }
+        try liftLink.publish(PhoneReport(offer: offer, released: released))
+    }
+
+    private func receiveWatch(_ data: Data?) async {
+        guard let data, data.count < 64_000, let report = try? JSONDecoder().decode(WatchReport.self, from: data)
+        else { wrist = nil; return }
+        wrist = report
         do {
-            try await inboxProcessor.review(request.id, digest: request.digest, approve: approve)
+            if let batch = report.batch {
+                do { try await inboxProcessor.receive(batch) }
+                catch {
+                    // An empty cancellation may already be durable even though its reply was lost.
+                    let router = commandRouter
+                    let snapshot = try await Task.detached { try router.trainingCalendar() }.value
+                    guard batch.isCancellation, snapshot.ownerID == trainingDeviceID,
+                          !snapshot.entries.contains(where: { $0.lift?.id == batch.execution }) else { throw error }
+                }
+            }
+            await readTraining()
+            if let batch = report.batch, batch.isCancellation {
+                try liftLink.publish(PhoneReport(offer: nil, released: batch.execution))
+            } else {
+                try publishWatch()
+            }
+        } catch { trainingError = error.localizedDescription }
+    }
+
+    func performLift(_ operation: LiftOperation) async throws {
+        do {
+            try await inboxProcessor.performLift(operation)
+            let router = commandRouter
+            let snapshot = try await Task.detached(priority: .userInitiated) { try router.trainingCalendar() }.value
+            if snapshot.revision >= training.revision {
+                calendarRead += 1
+                training = snapshot
+            }
+        } catch {
+            await readTraining()
+            throw error
+        }
+    }
+
+    func reviewTraining(_ request: TrainingRequest, accepting proposal: TrainingProposal?) async throws {
+        do {
+            if let proposal { try await inboxProcessor.approve(proposal) }
+            else { try await inboxProcessor.review(request.id, digest: request.digest, approve: false) }
         } catch {
             await readTraining()
             throw error
@@ -460,13 +572,13 @@ final class BallastAppState {
             let loadedConfig = (try? router.getConfig()) ?? BallastConfig()
             let workouts = (try? store.loadWorkouts(since: nil, activityType: nil, limit: 25)) ?? []
             let dailies = (try? store.loadDailySummaries(days: 1, exactDay: nil)) ?? []
-            let computedCockpit = try? router.cockpitSnapshot()
+            let cockpitResult = Result { try router.cockpitSnapshot() }
             let computedExplain = try? router.explainRecovery()
             let computedTrends = try? router.trends(days: days)
             let loadedJournal = (try? router.journalEntries(days: 60)) ?? []
             let computedImpacts = (try? router.journalImpacts(days: 90)) ?? []
             let weightImpacts = (try? router.weightTagImpacts(days: 90)) ?? []
-            return (status, loadedConfig, workouts, dailies.first, computedCockpit, computedExplain, computedTrends, loadedJournal, computedImpacts, weightImpacts)
+            return (status, loadedConfig, workouts, dailies.first, cockpitResult, computedExplain, computedTrends, loadedJournal, computedImpacts, weightImpacts)
         }.value
 
         guard read == snapshotRead else { return }
@@ -474,7 +586,12 @@ final class BallastAppState {
         config = snapshot.1
         recentWorkouts = snapshot.2
         latestDailySummary = snapshot.3
-        cockpit = snapshot.4
+        switch snapshot.4 {
+        case .success(let loaded):
+            snapshotError = nil
+            cockpit = loaded
+        case .failure(let error): snapshotError = error.localizedDescription
+        }
         recoveryExplanation = snapshot.5
         if days == trendsWindowDays { trendsReport = snapshot.6 }
         journalEntries = snapshot.7
@@ -482,7 +599,7 @@ final class BallastAppState {
         weightTagImpacts = snapshot.9
 
         await readTraining()
-        if let computedCockpit = snapshot.4 {
+        if case .success(let computedCockpit) = snapshot.4 {
             let brief = await aiService.generateMorningBrief(cockpit: computedCockpit, mode: snapshot.1.aiMode)
             if read == snapshotRead { morningBrief = brief }
         } else {

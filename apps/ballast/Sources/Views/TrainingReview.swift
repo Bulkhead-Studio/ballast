@@ -8,11 +8,40 @@ import BulkheadHealth
 struct TrainingReviewButton: View {
     let state: BallastAppState
 
+    var prominent = false
+    @State private var openRequest: TrainingRequest?
+
     var body: some View {
-        let count = state.trainingReviewCount
-        let title = state.ownsCalendar ? (count == 0 ? "Programme Changes" : "Review Changes (\(count))") : "Manage on This iPhone"
-        Button(title, systemImage: "checklist") {
-            state.sheet = .trainingReview
+        let count = state.trainingRequests.reduce(0) { $0 + $1.batch.actions.count }
+        let title = state.ownsCalendar ? (count == 0 ? "Programme Changes" : "Review \(count) " + (count == 1 ? "change" : "changes")) : "Manage on This iPhone"
+        Button {
+            if prominent && state.ownsCalendar && state.trainingRequests.count == 1 && state.trainingUnreadable == 0 {
+                openRequest = state.trainingRequests.first
+            } else { state.sheet = .trainingReview }
+        } label: {
+            if prominent {
+                HStack(spacing: 12) {
+                    Image(systemName: "checklist").font(.title3).foregroundStyle(.tint)
+                    VStack(alignment: .leading, spacing: 3) {
+                        Text(title).font(.headline)
+                        if state.ownsCalendar, let first = state.trainingRequests.first {
+                            Text(state.trainingRequests.count > 1 ? "\(state.trainingRequests.count) proposals" : "\(first.agentID) · via Telegraph")
+                                .font(.footnote).foregroundStyle(.secondary)
+                        }
+                    }
+                    Spacer()
+                    Image(systemName: "chevron.right").font(.footnote.bold()).foregroundStyle(.tertiary)
+                }.foregroundStyle(.primary).padding(.vertical, 2).contentShape(Rectangle())
+            } else { Label(title, systemImage: "checklist") }
+        }
+        .buttonStyle(.plain)
+        .sheet(item: $openRequest) { request in
+            NavigationStack {
+                TrainProposalReview(state: state, request: request)
+                    .toolbar { ToolbarItem(placement: .cancellationAction) {
+                        Button("Close", systemImage: "xmark") { openRequest = nil }
+                    } }
+            }
         }
     }
 }
@@ -91,72 +120,15 @@ struct TrainingReviewSheet: View {
             Label("No pending changes", systemImage: "checkmark.circle")
         }
         ForEach(state.trainingRequests) { request in
-            Section {
-                ForEach(Array(request.batch.actions.enumerated()), id: \.offset) { _, action in
-                    proposal(action)
-                }
-                Button("Approve Changes") { perform { try await state.reviewTraining(request, approve: true) } }
-                    .disabled(request.batch.baseRevision != state.training.revision || !state.config.scopes.telegraphMCP)
-                Button("Decline", role: .destructive) { perform { try await state.reviewTraining(request, approve: false) } }
-            } header: {
-                Text(request.agentID)
-            } footer: {
-                if request.batch.baseRevision != state.training.revision {
-                    Text("Your calendar changed. Request an updated proposal.")
-                }
-            }
-        }
-    }
-
-    @ViewBuilder private func proposal(_ action: TrainingAction) -> some View {
-        let prior = state.training.entries.first { $0.id == (action.slot?.id ?? action.id) }
-        if let program = action.program {
-            LabeledContent(program.name, value: "\(program.weeks) weeks")
-            Text("From \(program.startDay) · \(program.timeZone)").font(.caption)
-        } else if let slot = action.slot {
-            DisclosureGroup {
-                if let prior { Text("Previously · \(prior.slot.title) · \(prior.slot.day) · \(prior.slot.trainSummary)") }
-                Text("\(slot.day) · \(slot.time ?? "Any time") · \(slot.timeZone)")
-                Text(slot.trainSummary)
-                if slot.isStrength {
-                    ForEach(Array(slot.exercises.enumerated()), id: \.offset) { _, exercise in
-                        let weight = exercise.load.map { " · \($0.formatted()) \(exercise.unit)" } ?? ""
-                        let effort = exercise.rpe.map { " · RPE \($0.formatted())" } ?? ""
-                        let rest = exercise.restSeconds.map { " · \($0) sec rest" } ?? ""
-                        let group = exercise.group.map { "\($0) · " } ?? ""
-                        Text("\(group)\(exercise.name) · \(exercise.trainReps)\(weight)\(effort)\(rest)")
-                    }
-                }
-                if let warmup = slot.warmup { step("Warm-up", warmup) }
-                ForEach(Array(slot.blocks.enumerated()), id: \.offset) { _, block in
-                    step("\(block.iterations) × work", block.work)
-                    if let recovery = block.recovery { step("Recovery", recovery) }
-                }
-                if let cooldown = slot.cooldown { step("Cooldown", cooldown) }
-                if let notes = slot.notes { Text(notes) }
+            NavigationLink {
+                TrainProposalReview(state: state, request: request)
             } label: {
-                VStack(alignment: .leading) {
-                    Text(slot.title)
-                    let count = action.repeatWeeks ?? 1
-                    Text(count > 1 ? "\(slot.day) · \(count) weeks" : slot.day)
-                        .font(.caption).foregroundStyle(.secondary)
-                }
-            }
-        } else {
-            LabeledContent(action.kind.rawValue.capitalized, value: prior?.slot.title ?? "Session")
-            if let previous = prior?.slot {
-                let source = "\(previous.day) \(previous.time ?? "")"
-                if let day = action.day {
-                    Text("\(source) → \(day) \(action.time ?? previous.time ?? "")").font(.footnote)
-                } else {
-                    Text(source).font(.footnote)
+                VStack(alignment: .leading, spacing: 4) {
+                    Text(request.agentID).font(.headline)
+                    Text("Review changes · \(request.batch.actions.count)").font(.subheadline).foregroundStyle(.secondary)
                 }
             }
         }
-    }
-
-    private func step(_ name: String, _ step: PlannedWorkoutStep) -> some View {
-        LabeledContent(name, value: [step.displayName, step.trainLabel, step.trainAlert].compactMap { $0 }.joined(separator: " · "))
     }
 
     @ViewBuilder private var permissions: some View {
@@ -165,8 +137,11 @@ struct TrainingReviewSheet: View {
                 let name = state.training.programs.first { $0.id == grant.programID }?.name ?? "this programme"
                 Text("\(grant.agentID) can edit and move sessions in \(name) through \(grant.throughDay).")
                 Button("Revoke Access", role: .destructive) { perform { try await state.changeDelegation(nil) } }
-            } else if !state.training.programs.isEmpty && !state.training.receipts.isEmpty {
-                let agents = Set(state.training.receipts.filter { $0.status == "accepted" }.map(\.agentID))
+            } else if !state.training.programs.isEmpty {
+                let agents = Set(state.training.receipts.filter { ["accepted", "revised"].contains($0.status) }.map(\.agentID))
+                if agents.isEmpty {
+                    Text("You can delegate after reviewing your first proposal.").foregroundStyle(.secondary)
+                }
                 ForEach(agents.sorted(), id: \.self) { agent in
                     NavigationLink("Delegate to \(agent)") {
                         TrainingGrantView(state: state, agent: agent)
@@ -176,7 +151,7 @@ struct TrainingReviewSheet: View {
         } header: {
             Text("Agent Access")
         } footer: {
-            Text("By default, each batch needs approval here. Pinned workouts always stay protected.")
+            Text("Review first by default. Delegation never changes pinned sessions or completed work. Skips and cancellations need approval.")
         }
     }
 

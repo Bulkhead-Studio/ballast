@@ -187,7 +187,10 @@ private actor ObservedScale: HealthKitDataSource {
     private(set) var reads = 0
     private(set) var release: CheckedContinuation<Void, Never>?
     nonisolated let started = AsyncStream.makeStream(of: Void.self)
+    private var request: HKAuthorizationRequestStatus = .shouldRequest
+    func setRequest(_ status: HKAuthorizationRequestStatus) { request = status }
     nonisolated func isHealthDataAvailable() -> Bool { true }
+    func readRequestStatus() async throws -> HKAuthorizationRequestStatus { request }
     func requestReadAuthorization() async throws { Issue.record("Restoring observers must never prompt") }
     func enableBackgroundObservers(onChange: @escaping @Sendable () async -> Void) async throws -> Bool {
         self.onChange = onChange
@@ -211,6 +214,83 @@ private actor ObservedScale: HealthKitDataSource {
     func finishFirstRead() { release?.resume(); release = nil }
 }
 
+@Test func reviewedHealthRestoresObserversWithoutAnAnchorOrAnyReadings() async throws {
+    let dir = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+    defer { try? FileManager.default.removeItem(at: dir) }
+    let source = ObservedScale()
+    let store = CoordinatedContainerFileStore(rootURL: dir)
+    let engine = HealthDeltaSyncEngine(dataSource: source, containerStore: store, anchorStore: InMemoryAnchorStore())
+    await source.setRequest(.unknown)
+    #expect(await engine.resumeObserversIfConnected() == .unavailable)
+    #expect(await source.onChange == nil)
+    await source.setRequest(.unnecessary)
+    #expect(await engine.resumeObserversIfConnected() == .reviewed)
+    #expect(await source.onChange != nil)
+    #expect(await source.reads == 0)
+}
+
+@Test func localRecoveryRestoresTodayWithoutSendingEventsOrChangingWorkoutSync() async throws {
+    let dir = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+    defer { try? FileManager.default.removeItem(at: dir) }
+    let store = CoordinatedContainerFileStore(rootURL: dir)
+    let anchors = InMemoryAnchorStore()
+    let transport = WebhookCapture()
+    let dispatcher = WebhookDispatcher(
+        configuration: WebhookConfiguration(endpointURL: URL(string: "https://example.test/health"), isEnabled: true, authMode: .none),
+        keychain: InMemoryKeychainStore(), transport: transport, queueFileURL: dir.appendingPathComponent("queue.json")
+    )
+    let source = BodyHistorySource(samples: [reading(Date(), 70)])
+    let engine = HealthDeltaSyncEngine(dataSource: source, containerStore: store, anchorStore: anchors, webhookDispatcher: dispatcher)
+    try await engine.recoverDailyReadings()
+    #expect(try store.loadDailySummaries(days: 1, exactDay: nil).first?.bodyComposition?.weightKg == 70)
+    #expect(try anchors.loadAnchorData(forKey: HealthDeltaSyncEngine.workoutAnchorKey) == nil)
+    #expect(try store.loadSyncStatus() == nil)
+    #expect(await transport.payload == nil)
+}
+
+@Test func emptyRecoveryPreservesPopulatedDaysAndBodyHistory() async throws {
+    let dir = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+    defer { try? FileManager.default.removeItem(at: dir) }
+    let store = CoordinatedContainerFileStore(rootURL: dir)
+    let now = Date()
+    let day = BulkheadHealthCodec.dayString(from: now)
+    try store.saveDailySummary(.init(day: day, bodyComposition: .init(weightKg: 70)))
+    let archive = BodyTrendSnapshot.analyze(weights: [reading(now, 70)], generatedAt: now)
+    try store.saveBodyTrends(archive)
+    for readings in [[], [reading(now, 72)]] {
+        let source = BodyHistorySource(samples: readings)
+        let engine = HealthDeltaSyncEngine(dataSource: source, containerStore: store, anchorStore: InMemoryAnchorStore())
+        try await engine.recoverDailyReadings()
+        #expect(try store.loadDailySummaries(days: 1, exactDay: day).first?.bodyComposition?.weightKg == 70)
+        #expect(try store.loadBodyTrends()?.weight?.latest?.rawValue == 70)
+    }
+}
+
+@Test(.timeLimit(.minutes(1))) func coldRecoveryWaitsForTheOutstandingObserver() async throws {
+    let dir = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+    defer { try? FileManager.default.removeItem(at: dir) }
+    let source = ObservedScale()
+    await source.setRequest(.unnecessary)
+    let engine = HealthDeltaSyncEngine(dataSource: source, containerStore: CoordinatedContainerFileStore(rootURL: dir),
+                                       anchorStore: InMemoryAnchorStore())
+    let feedback = AsyncStream.makeStream(of: SyncRunOutcome.self)
+    await engine.resumeObserversIfConnected { result in feedback.continuation.yield(result) }
+    let notify = try #require(await source.onChange)
+    let observing = Task { await notify() }
+    var started = source.started.stream.makeAsyncIterator()
+    await started.next()
+    let recovery = Task { try await engine.recoverDailyReadings() }
+    try await Task.sleep(for: .milliseconds(25))
+    #expect(await source.reads == 1)
+    await source.finishFirstRead()
+    try await recovery.value
+    await observing.value
+    #expect(await source.reads == 2)
+    var results = feedback.stream.makeAsyncIterator()
+    let result = await results.next()
+    #expect(result?.status.lastSuccessAt != nil)
+}
+
 @Test(.timeLimit(.minutes(1))) func observedChangeDuringAnImportIsAcknowledgedOnlyAfterItsOwnRead() async throws {
     let dir = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
     defer { try? FileManager.default.removeItem(at: dir) }
@@ -218,10 +298,10 @@ private actor ObservedScale: HealthKitDataSource {
     let source = ObservedScale()
     let anchors = InMemoryAnchorStore()
     let engine = HealthDeltaSyncEngine(dataSource: source, containerStore: store, anchorStore: anchors)
-    await engine.resumeObserversIfConnected()
+    #expect(await engine.resumeObserversIfConnected() == .firstRequest)
     #expect(await source.onChange == nil)
     try anchors.saveAnchorData(Data([1]), forKey: HealthDeltaSyncEngine.workoutAnchorKey)
-    await engine.resumeObserversIfConnected()
+    #expect(await engine.resumeObserversIfConnected() == .reviewChanges)
     let callback = await source.onChange
     let notify = try #require(callback)
     let initial = Task { await engine.syncNow() }

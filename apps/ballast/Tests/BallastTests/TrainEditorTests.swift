@@ -86,3 +86,48 @@ import BulkheadHealth
     #expect(jog.trainLabel == "1:30")
     #expect(short.trainLabel == "30 sec")
 }
+
+@Test func programmeOverviewCountsOnlyPlannedWorkAndTimedRuns() {
+    let program = TrainingProgram(name: "Winter", startDay: "2027-03-10", timeZone: "America/New_York", weeks: 8)
+    func entry(_ day: String) -> TrainingSlot {
+        TrainingSlot(programID: program.id, day: day, timeZone: program.timeZone, title: "Run")
+    }
+    var intervals = entry("2027-03-16")
+    intervals.kind = .custom
+    intervals.warmup = .init(goalKind: .timeSeconds, goalValue: 240)
+    intervals.blocks = [.init(iterations: 4, work: .init(goalKind: .timeSeconds, goalValue: 120),
+                              recovery: .init(goalKind: .timeSeconds, goalValue: 60))]
+    intervals.cooldown = .init(goalKind: .timeSeconds, goalValue: 240)
+    var mixed = intervals
+    mixed.id = UUID()
+    mixed.cooldown = .init(goalKind: .distanceMeters, goalValue: 400)
+    var pacer = entry("2027-03-17")
+    pacer.kind = .pacer
+    pacer.durationSeconds = 1800
+    pacer.distanceMeters = 5000
+    var outside = entry("2027-03-09")
+    outside.goal = .init(goalKind: .timeSeconds, goalValue: 600)
+    let block = TrainProgramme(program: program, entries: [intervals, mixed, pacer, outside].map(TrainingEntry.init))
+    #expect(block.weeks.count == 8)
+    #expect(block.weeks[0].seconds == 1200 && block.weeks[0].runs == 2 && block.weeks[0].untimed == 1)
+    #expect(block.weeks[1].start == "2027-03-17" && block.weeks[1].seconds == 1800)
+}
+
+@Test func plannedTargetsNeverMergeNamesGymsOrLoadConventions() throws {
+    let program = TrainingProgram(name: "Base", startDay: "2027-03-01", weeks: 6)
+    var first = try #require(StrengthLibrary().variant("bench.db")?.prescription())
+    first.stationID = UUID()
+    first.warmups = [.init(count: 3)]
+    var pair = first
+    pair.pairTotal = true
+    var other = first
+    other.stationID = UUID()
+    let legacy = StrengthExercise(name: first.name)
+    let slot = TrainingSlot(programID: program.id, day: program.startDay, title: "Press", activity: "strength_training",
+                            exercises: [first, pair, other, legacy, legacy])
+    let rows = [slot] + TrainWeek.copies(of: [slot], count: 2)
+    let block = TrainProgramme(program: program, entries: rows.map(TrainingEntry.init))
+    #expect(block.weeks.map(\.sets) == [15,15,15,0,0,0])
+    #expect(Set(block.targets.map(\.key)).count == 9)
+    #expect(block.targets.filter { $0.key == block.targets[0].key }.map(\.week) == [1,2,3])
+}

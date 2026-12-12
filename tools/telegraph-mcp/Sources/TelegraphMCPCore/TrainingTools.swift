@@ -86,6 +86,8 @@ extension TelegraphMCPServer {
     func trainingTool(_ name: String, _ args: ToolFields) async throws -> JSONValue {
         try TrainingSchemas.validate(name, args)
         switch name {
+        case "get_strength_context":
+            return try strength(args)
         case "get_training_context":
             var context = try wire(router.trainingContext(agentID: agentID)).objectValue ?? [:]
             context["agent_id"] = .string(agentID)
@@ -97,7 +99,8 @@ extension TelegraphMCPServer {
                   let revision = args["base_revision"]?.intValue, let input = args["actions"] else {
                 throw ToolIssue("arguments", "Supply change_id, base_revision and actions")
             }
-            let batch = TrainingBatch(id: change, baseRevision: revision, actions: try decode(input))
+            let batch = TrainingBatch(id: change, baseRevision: revision, actions: try decode(input),
+                                      customExercises: try args["custom_exercises"].map { try decode($0) })
             if name == "preview_training_change" {
                 return try wire(router.trainingPreview(batch, agentID: agentID))
             }
@@ -112,6 +115,54 @@ extension TelegraphMCPServer {
         default:
             throw ToolIssue("name", "Unsupported training tool")
         }
+    }
+
+    private func strength(_ args: ToolFields) throws -> JSONValue {
+        guard try router.getConfig().scopes.strength else {
+            throw ToolIssue("strength_scope", "Enable strength sharing in Ballast first.", code: "disabled")
+        }
+        let calendar = try router.trainingCalendar()
+        let library = calendar.strengthLibrary
+        let gym = args["gym"]?.stringValue
+        let variant = args["variant_id"]?.stringValue
+        let session = args["session_id"]?.stringValue.flatMap(UUID.init(uuidString:))
+        let offset = args["offset"]?.intValue ?? 0
+        let variants = library.search(args["query"]?.stringValue ?? "", gym: gym, recent: calendar.recentVariants(gym: gym))
+            .filter { variant == nil || $0.id == variant }
+        let stations = library.stations.filter { gym == nil || $0.gym == gym }
+        var output: ToolFields = [
+            "revision": .int(calendar.revision), "stations": try wire(stations),
+            "variants": try wire(Array(variants.prefix(40))), "history": .array([])
+        ]
+        guard session != nil || variant != nil else { return .object(output) }
+        let entries = calendar.entries.filter { $0.lift != nil && (session == nil || $0.id == session) }
+            .sorted { ($0.lift?.startedAt ?? .distantPast, $0.id.uuidString) > ($1.lift?.startedAt ?? .distantPast, $1.id.uuidString) }
+        var results = [JSONValue]()
+        var seen = 0
+        for entry in entries {
+            guard let log = entry.lift else { continue }
+            for row in log.rows.reversed() {
+                guard variant == nil || variant == row.exercise.variantID,
+                      gym == nil || gym == library.station(row.exercise.stationID)?.gym else { continue }
+                defer { seen += 1 }
+                if seen < offset { continue }
+                if results.count == 40 {
+                    output["next_offset"] = .int(seen)
+                    output["history"] = .array(results)
+                    return .object(output)
+                }
+                var item = try wire(row).objectValue ?? [:]
+                item["session_id"] = .string(entry.id.uuidString)
+                item["skipped"] = .bool(row.performance == nil)
+                item["warmup"] = .bool(row.isWarmup)
+                item["planned"] = try wire(log.plan[row.index])
+                item["finished"] = .bool(log.finishedAt != nil)
+                if let effort = log.workoutEffort { item["workout_effort"] = .int(effort) }
+                results.append(.object(item))
+            }
+        }
+        output["history"] = .array(results)
+        return .object(output)
     }
 
     private func program(_ args: ToolFields) throws -> JSONValue {
@@ -147,6 +198,7 @@ extension TelegraphMCPServer {
             ($0.slot.day, $0.slot.time ?? "", $0.slot.order, $0.id.uuidString) <
             ($1.slot.day, $1.slot.time ?? "", $1.slot.order, $1.id.uuidString)
         }
+        let shareStrength = try router.getConfig().scopes.strength
         let page = try entries.dropFirst(offset).prefix(limit).map { entry -> JSONValue in
             let slot = entry.slot
             var row: ToolFields = [
@@ -159,7 +211,18 @@ extension TelegraphMCPServer {
             if let id = slot.programID { row["program_id"] = .string(id.uuidString) }
             if let id = slot.seriesID { row["series_id"] = .string(id.uuidString) }
             if let id = entry.workoutID { row["workout_id"] = .string(id.uuidString) }
-            if detail { row["slot"] = try wire(slot) }
+            if detail {
+                var plan = slot
+                if !shareStrength {
+                    for i in plan.exercises.indices {
+                        plan.exercises[i].stationID = nil
+                        if plan.exercises[i].variantID.flatMap(UUID.init(uuidString:)) != nil {
+                            plan.exercises[i].variantID = nil
+                        }
+                    }
+                }
+                row["slot"] = try wire(plan)
+            }
             return .object(row)
         }
         output["programs"] = try wire(calendar.programs.filter { programID == nil || $0.id == programID })

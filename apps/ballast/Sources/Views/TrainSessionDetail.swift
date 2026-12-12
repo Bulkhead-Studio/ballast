@@ -11,8 +11,12 @@ struct TrainSessionDetail: View {
     let id: UUID
     let onSave: (TrainingSlot) -> Void
     @Environment(\.dismiss) private var dismiss
+    @State private var logging = false
+    @State private var setAsideRevision: Int?
+    @State private var moving = false
     @State private var editing: TrainingSlot?
     @State private var copying: TrainingSlot?
+    @State private var target: TrainTarget?
     @State private var removalRevision: Int?
     @State private var busy = false
     @State private var failure: String?
@@ -34,11 +38,14 @@ struct TrainSessionDetail: View {
                     if let status = entry.trainStatus { Text(status).foregroundStyle(.secondary) }
                     if let notes = slot.notes, !notes.isEmpty { Text(notes).font(.subheadline) }
                 }
+                if state.ownsCalendar && slot.isStrength && (entry.status == .planned || entry.lift != nil) {
+                    liftActions(entry)
+                }
                 prescription(slot)
                 if state.ownsCalendar {
                     if entry.status == .planned && !slot.isStrength { watchSection(entry) }
-                    if entry.status == .planned || entry.status == .completed { workoutLink(entry) }
-                    actions(entry)
+                    if entry.status == .completed || (entry.status == .planned && entry.lift == nil) { workoutLink(entry) }
+                    if entry.lift == nil || entry.status == .completed { actions(entry) }
                 }
             } else {
                 ContentUnavailableView("Session Removed", systemImage: "calendar.badge.minus")
@@ -47,13 +54,23 @@ struct TrainSessionDetail: View {
         .navigationTitle(entry?.slot.title ?? "Session")
         .navigationBarTitleDisplayMode(.inline)
         .toolbar {
-            if state.ownsCalendar, let entry, entry.status == .planned {
+            if state.ownsCalendar, let entry, entry.status == .planned, entry.lift == nil {
                 Button("Edit") { editing = entry.slot }
             }
         }
         .disabled(busy)
+        .sheet(isPresented: $logging) { LiftLogger(state: state, sessionID: id) }
+        .sheet(isPresented: $moving) {
+            if let entry { TrainReschedule(state: state, entry: entry, onSave: onSave) }
+        }
         .sheet(item: $editing) { slot in
             TrainSessionEditor(state: state, slot: slot, isNew: false, onSave: onSave)
+        }
+        .sheet(item: $target) { selection in
+            TrainTargetEditor(target: selection, calendar: state.training, reviewing: false) { slot in
+                try await state.saveTraining([.put(slot)], baseRevision: selection.revision)
+                onSave(slot)
+            }
         }
         .sheet(item: $copying) { slot in
             TrainSessionEditor(state: state, slot: slot, isNew: true, onSave: onSave)
@@ -73,19 +90,34 @@ struct TrainSessionDetail: View {
     @ViewBuilder private func prescription(_ slot: TrainingSlot) -> some View {
         if slot.isStrength {
             Section("Exercises") {
-                ForEach(Array(slot.exercises.enumerated()), id: \.offset) { _, item in
-                    let details = [
-                        item.group.map { "Group \($0)" },
-                        item.load.map { "\($0.formatted()) \(item.unit)" },
-                        item.rpe.map { "RPE \($0.formatted())" },
-                        item.restSeconds.map { "Rest \($0) sec" }
-                    ].compactMap { $0 }
-                    VStack(alignment: .leading, spacing: 3) {
-                        LabeledContent(item.name, value: item.trainReps)
-                        if !details.isEmpty {
-                            Text(details.joined(separator: " · ")).font(.caption).foregroundStyle(.secondary)
-                        }
+                ForEach(slot.exercises.indices, id: \.self) { index in
+                    let item = slot.exercises[index]
+                    let editable = state.ownsCalendar && entry?.status == .planned && entry?.lift == nil
+                    let library = state.training.strengthLibrary
+                    let revision = state.training.revision
+                    Button {
+                        target = TrainTarget(slot: slot, index: index, revision: revision)
+                    } label: {
+                        HStack(spacing: 10) {
+                            if let group = item.group, !group.isEmpty {
+                                let order = slot.exercises[...index].filter { $0.group == group }.count
+                                Text("\(group)\(order)").font(.subheadline.bold()).foregroundStyle(.tint)
+                            }
+                            VStack(alignment: .leading, spacing: 5) {
+                                HStack(spacing: 6) {
+                                    if let kind = Equipment(item, in: library) {
+                                        TrainEquipmentGlyph(kind: kind, width: 22).foregroundStyle(.secondary)
+                                    }
+                                    Text(item.name).font(.headline)
+                                }
+                                Text(item.summary(library)).font(.subheadline).foregroundStyle(.secondary)
+                            }
+                            Spacer(minLength: 0)
+                            if editable { Image(systemName: "chevron.right").font(.caption.bold()).foregroundStyle(.tertiary) }
+                        }.frame(minHeight: 44).contentShape(Rectangle())
                     }
+                    .buttonStyle(.plain)
+                    .disabled(!editable)
                 }
             }
         } else {
@@ -101,6 +133,77 @@ struct TrainSessionDetail: View {
                     LabeledContent(slot.kind == .pacer ? "Pacer" : "Goal", value: slot.trainSummary)
                 }
                 if state.ownsCalendar, let plan = slot.watchPlan { WorkoutPreviewButton(plan: plan) }
+            }
+        }
+    }
+
+    @ViewBuilder private func liftActions(_ entry: TrainingEntry) -> some View {
+        let revision = state.training.revision
+        Section {
+            if let log = entry.lift {
+                Button(log.owner == .phone && log.finishedAt == nil ? "Resume Lift" : "View Log", systemImage: "list.bullet.clipboard") {
+                    logging = true
+                }
+                if log.owner == .watch && log.finishedAt == nil {
+                    if log.setAside == true {
+                        Text("Set aside. Other lifts can start while this one waits for the original Watch.")
+                    } else {
+                        Button("Set Aside Lost Watch Session") { setAsideRevision = revision }
+                            .confirmationDialog("Keep this lift reserved and allow other lifts to start?",
+                                                isPresented: Binding(get: { setAsideRevision != nil },
+                                                                     set: { if !$0 { setAsideRevision = nil } }),
+                                                titleVisibility: .visible, presenting: setAsideRevision) { held in
+                                Button("Set Aside") {
+                                    Task {
+                                        do { try await state.performLift(.init(sessionID: id, revision: held, action: .setWatchAside)) }
+                                        catch { failure = error.localizedDescription }
+                                    }
+                                }
+                            } message: { _ in
+                                Text("Only the original Watch can finish this lift. Its sets can still sync later.")
+                            }
+                    }
+                    let paired = state.wrist?.active == log.id
+                    Label(paired ? "On Apple Watch" : "Waiting for Apple Watch", systemImage: "applewatch")
+                    Button("Retry Watch Sync", systemImage: "arrow.triangle.2.circlepath") { state.retryWatch() }
+                    Text("Finish or return this session from the same Watch. This phone shows confirmed sets.")
+                        .font(.footnote).foregroundStyle(.secondary)
+                }
+                if log.finishedAt != nil {
+                    ForEach(Array(log.plan.enumerated()), id: \.offset) { _, exercise in
+                        if let advice = state.training.suggestion(for: exercise) {
+                            VStack(alignment: .leading) {
+                                Text("\(exercise.name) · \(advice.kind == .hold ? "Hold" : "Next")").font(.headline)
+                                if advice.kind != .hold {
+                                    let weight = advice.load.map { exercise.weight($0, state.training.strengthLibrary) + " × " } ?? ""
+                                    Text("\(weight)\(advice.count) \(exercise.seconds == nil ? "reps" : "sec")")
+                                }
+                                Text(advice.reason).font(.subheadline).foregroundStyle(.secondary)
+                            }
+                        }
+                    }
+                }
+            } else {
+                if let wrist = state.wrist, wrist.active == nil {
+                    Button("Prepare on Apple Watch", systemImage: "applewatch") {
+                        busy = true
+                        Task {
+                            defer { busy = false }
+                            do { try await state.prepareWatch(sessionID: id, revision: revision) }
+                            catch { failure = error.localizedDescription }
+                        }
+                    }
+                }
+                Button("Start Lift", systemImage: "play.fill") {
+                    busy = true
+                    Task {
+                        defer { busy = false }
+                        do {
+                            try await state.performLift(.init(sessionID: id, revision: revision, action: .start))
+                            logging = true
+                        } catch { failure = error.localizedDescription }
+                    }
+                }
             }
         }
     }
@@ -168,25 +271,35 @@ struct TrainSessionDetail: View {
     private func actions(_ entry: TrainingEntry) -> some View {
         let revision = state.training.revision
         return Section {
-            if entry.pinned && entry.status == .planned {
-                Button("Allow Agent Edits", systemImage: "pin.slash") { commit(.unlock(id), revision: revision) }
+            if entry.status != .completed {
+                Button("Move Session", systemImage: "calendar.badge.clock") { moving = true }
             }
             if entry.status == .planned {
                 Button("Skip Session", systemImage: "forward.end") { commit(.skip(id), revision: revision) }
             } else if entry.status == .skipped {
                 Button("Restore Session", systemImage: "arrow.uturn.backward") { commit(.put(entry.slot), revision: revision) }
             }
-            Button("Use as Template", systemImage: "doc.on.doc") {
-                var slot = entry.slot
-                slot.id = UUID()
-                slot.seriesID = nil
-                slot.programID = nil
-                slot.day = BulkheadHealthCodec.dayString(from: Date())
-                slot.timeZone = TimeZone.current.identifier
-                copying = slot
-            }
-            if entry.status != .completed {
-                Button("Remove Session", systemImage: "trash", role: .destructive) { removalRevision = revision }
+            Menu("Session Options", systemImage: "ellipsis.circle") {
+                if entry.status != .completed && state.config.scopes.telegraphMCP {
+                    ShareLink(item: "Use Telegraph to preview a revised week around session \(id.uuidString). Read the current revision, preserve fixed runs, pins and completed work. Show me the changes before submitting.") {
+                        Label("Ask My Agent to Revise Week", systemImage: "square.and.arrow.up")
+                    }
+                }
+                if entry.pinned && entry.status == .planned {
+                    Button("Allow Agent Edits", systemImage: "pin.slash") { commit(.unlock(id), revision: revision) }
+                }
+                Button("Use as Template", systemImage: "doc.on.doc") {
+                    var slot = entry.slot
+                    slot.id = UUID()
+                    slot.seriesID = nil
+                    slot.programID = nil
+                    slot.day = BulkheadHealthCodec.dayString(from: Date())
+                    slot.timeZone = TimeZone.current.identifier
+                    copying = slot
+                }
+                if entry.status != .completed {
+                    Button("Remove Session", systemImage: "trash", role: .destructive) { removalRevision = revision }
+                }
             }
         }
     }
@@ -223,19 +336,26 @@ extension TrainingSlot {
 
 extension TrainingEntry {
     var isLate: Bool {
-        guard status == .planned, delivery != .scheduled, slot.time != nil, let date = slot.date else { return false }
+        guard status == .planned, delivery != .scheduled, lift == nil, let date = slot.date else { return false }
+        if slot.time == nil {
+            return slot.day < BulkheadHealthCodec.dayString(from: .now, timeZone: TimeZone(identifier: slot.timeZone) ?? .current)
+        }
         return Calendar.current.compare(date, to: .now, toGranularity: .minute) == .orderedAscending
     }
 
     var trainStatus: String? {
+        if let lift, workoutID == nil {
+            if lift.setAside == true && lift.finishedAt == nil { return "Waiting for Watch" }
+            return lift.finishedAt == nil ? "In progress" : "Logged"
+        }
         switch status {
         case .completed: return workoutID == nil ? "Completed on Watch" : "Workout linked"
         case .cancelled: return "Cancelled"
         case .skipped: return "Skipped"
         case .planned: break
         }
-        guard slot.time != nil else { return nil }
         if isLate { return "Overdue" }
+        guard slot.time != nil else { return nil }
         guard !slot.isStrength else { return nil }
         switch delivery {
         case .scheduled: return "Scheduled"

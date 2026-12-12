@@ -218,3 +218,167 @@ private struct OfflineWatch: WatchWorkoutScheduling {
         return try WorkoutPlanBuilder.buildWorkoutPlan(from: planned)
     }
 }
+
+@Test func strengthIsScopedAndPlanningCannotSupplyResults() async throws {
+    let dir = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+    defer { try? FileManager.default.removeItem(at: dir) }
+    let store = CoordinatedContainerFileStore(rootURL: dir)
+    let server = TelegraphMCPServer(store: store)
+    let router = BallastCommandRouter(store: store)
+    let query = #"{"query":"OHP"}"#
+    let denied = try await invoke(server, "get_strength_context", query, fails: true)
+    #expect(denied["error"]?.objectValue?["code"] == .string("disabled"))
+    _ = try router.updateConfig(.init(strengthScope: true))
+    let result = try await invoke(server, "get_strength_context", query)
+    #expect(result["variants"]?.arrayValue?.first?.objectValue?["id"] == .string("press.bar"))
+    let id = UUID()
+    let change = UUID()
+    let body = """
+    "change_id":"\(change)","base_revision":0,"actions":[
+    {"kind":"put","slot":{"id":"\(id)","title":"Upper","day":"2027-03-10","time_zone":"UTC","activity":"strength_training","exercises":[{"name":"Push-up","variant_id":"pushup","sets":1,"warmups":[{"count":3,"rest_seconds":45}],"rir":2,"policy":{"max_jump_percent":5,"allow_more_reps":true}}]}}]
+    """
+    let invalid = body.replacingOccurrences(of: "\"sets\":1", with: "\"sets\":1,\"actual\":10")
+    _ = try await invoke(server, "preview_training_change", "{\(invalid)}", fails: true)
+    let preview = try await invoke(server, "preview_training_change", "{\(body)}")
+    let digest = try #require(preview["digest"]?.stringValue)
+    let apply = "{\(body),\"digest\":\"\(digest)\"}"
+    _ = try await invoke(server, "apply_training_change", apply)
+    #expect(try router.trainingCalendar().entries.isEmpty)
+    let phone = WorkoutInboxProcessor(store: store, scheduler: OfflineWatch())
+    try await phone.review(change, digest: digest, approve: true)
+    let lookup = #"{"session_id":"\#(id)"}"#
+    let empty = try await invoke(server, "get_strength_context", lookup)
+    #expect(empty["history"] == .array([]))
+    try await phone.performLift(.init(sessionID: id, revision: 1, action: .start))
+    try await phone.performLift(.init(sessionID: id, revision: 2, action: .skip))
+    try await phone.performLift(.init(sessionID: id, revision: 3, action: .record(.init(
+        segments: [.init(count: 6, misses: 1)], effort: .rir(0)))))
+    _ = try await invoke(server, "apply_training_change", apply)
+    let actual = try await invoke(server, "get_strength_context", lookup)
+    let rows = try #require(actual["history"]?.arrayValue)
+    #expect(rows.count == 2)
+    #expect(rows[1].objectValue?["warmup"] == .bool(true))
+    #expect(rows[1].objectValue?["skipped"] == .bool(true))
+    #expect(rows[1].objectValue?["performance"] == nil)
+    #expect(rows[0].objectValue?["performance"]?.objectValue?["segments"]?.arrayValue?.first?.objectValue?["misses"] == .int(1))
+    _ = try router.updateConfig(.init(strengthScope: false))
+    _ = try await invoke(server, "get_strength_context", lookup, fails: true)
+}
+
+@Test func privateStationsStayHiddenAcrossPreviewAndRevocation() async throws {
+    let dir = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+    defer { try? FileManager.default.removeItem(at: dir) }
+    let store = CoordinatedContainerFileStore(rootURL: dir)
+    let server = TelegraphMCPServer(store: store)
+    let router = BallastCommandRouter(store: store)
+    let phone = WorkoutInboxProcessor(store: store, scheduler: OfflineWatch())
+    var library = StrengthLibrary()
+    let rack = GymStation(gym: "East", name: "TemporaryRackName", kind: .dumbbell, weights: [20, 25])
+    library.stations = [rack]
+    var press = try #require(library.variant("bench.db")?.prescription(at: rack))
+    press.load = 20
+    let lift = TrainingSlot(day: "2027-03-10", title: "Lift", activity: "strength_training", exercises: [press])
+    try await phone.save([.put(lift)], baseRevision: 0, library: library)
+    let page = try await invoke(server, "get_training_program", #"{"detail":true}"#)
+    let slot = try #require(page["sessions"]?.arrayValue?.first?.objectValue?["slot"]?.objectValue)
+    #expect(slot["exercises"]?.arrayValue?.first?.objectValue?["station_id"] == nil)
+    let id = UUID()
+    let body = """
+    "change_id":"\(id)","base_revision":1,"actions":[{"kind":"put","slot":{"id":"\(UUID())","title":"Press","day":"2027-03-12","time_zone":"UTC","activity":"strength_training","exercises":[{"name":"Dumbbell bench press","variant_id":"bench.db","station_id":"\(rack.id)","load":20}]}}]
+    """
+    let probe = body.replacingOccurrences(of: "\"load\":20", with: "\"load\":22.5")
+    let denied = try await invoke(server, "preview_training_change", "{\(probe)}", fails: true)
+    #expect(denied["error"]?.objectValue?["code"] == .string("disabled"))
+    _ = try router.updateConfig(.init(strengthScope: true))
+    let preview = try await invoke(server, "preview_training_change", "{\(body)}")
+    let digest = try #require(preview["digest"]?.stringValue)
+    _ = try await invoke(server, "apply_training_change", "{\(body),\"digest\":\"\(digest)\"}")
+    _ = try router.updateConfig(.init(strengthScope: false))
+    await #expect(throws: TrainingError.self) { try await phone.review(id, digest: digest, approve: true) }
+    #expect(try router.trainingCalendar().entries.count == 1)
+}
+
+@Test func editedProposalReturnsSchemaValidReceiptAndPinnedTargets() async throws {
+    let dir = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+    defer { try? FileManager.default.removeItem(at: dir) }
+    let store = CoordinatedContainerFileStore(rootURL: dir)
+    let router = BallastCommandRouter(store: store)
+    let server = TelegraphMCPServer(store: store)
+    let change = UUID(), slotID = UUID()
+    let body = """
+    "change_id":"\(change)","base_revision":0,"actions":[{"kind":"put","slot":{"id":"\(slotID)","title":"Easy","day":"2027-03-10","time_zone":"UTC","goal":{"goal_kind":"timeSeconds","goal_value":1200}}}]
+    """
+    let preview = try await invoke(server, "preview_training_change", "{\(body)}")
+    let digest = try #require(preview["digest"]?.stringValue)
+    let args = "{\(body),\"digest\":\"\(digest)\"}"
+    _ = try await invoke(server, "apply_training_change", args)
+    let request = try #require(router.trainingRequests().first)
+    let calendar = try router.trainingCalendar()
+    var draft = try TrainingProposal(request, in: calendar)
+    var run = try #require(draft.proposed[slotID])
+    run.goal = .init(goalKind: .timeSeconds, goalValue: 1500)
+    try draft.replaceTarget(run, in: calendar)
+    try await WorkoutInboxProcessor(store: store, scheduler: OfflineWatch()).approve(draft)
+    let receipt = try await invoke(server, "apply_training_change", args)
+    #expect(receipt["status"] == .string("revised"))
+    #expect(receipt["digest"] == .string(digest))
+    #expect(receipt["applied_digest"]?.stringValue != nil && receipt["applied_digest"] != receipt["digest"])
+    let tool = try #require(TrainingSchemas.definitions.first { $0.objectValue?["name"] == .string("apply_training_change") })
+    let fields = try #require(tool.objectValue?["outputSchema"]?.objectValue?["properties"]?.objectValue)
+    let statuses = try #require(fields["status"]?.objectValue?["enum"]?.arrayValue)
+    #expect(statuses.contains(.string("revised")))
+    #expect(fields["applied_digest"] != nil)
+    let readback = try await invoke(server, "get_training_program", #"{"detail":true}"#)
+    let item = try #require(readback["sessions"]?.arrayValue?.first?.objectValue)
+    #expect(item["pinned"] == .bool(true))
+    #expect(item["slot"]?.objectValue?["goal"]?.objectValue?["goal_value"] == .int(1500))
+}
+
+@Test func customExerciseNeedsExplicitReviewEvenWithAGrant() async throws {
+    let dir = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+    defer { try? FileManager.default.removeItem(at: dir) }
+    let store = CoordinatedContainerFileStore(rootURL: dir)
+    let router = BallastCommandRouter(store: store)
+    let server = TelegraphMCPServer(store: store, agentID: "coach")
+    let processor = WorkoutInboxProcessor(store: store, scheduler: OfflineWatch())
+    let day = BulkheadHealthCodec.dayString(from: Date().addingTimeInterval(86400))
+    let program = TrainingProgram(name: "Winter", startDay: day, timeZone: "UTC", weeks: 4)
+    try await processor.save([.program(program)], baseRevision: 0)
+    try await processor.setGrant(.init(agentID: "coach", programID: program.id, throughDay: day, actions: ["put"]))
+    let id = UUID().uuidString, change = UUID(), session = UUID()
+    let body = """
+    "change_id":"\(change)","base_revision":1,"custom_exercises":[
+      {"id":"\(id)","name":"Paused row","family":"Pull","kind":"dumbbell","measure":"eachSide","aliases":["Pause row"]}
+    ],"actions":[{"kind":"put","slot":{"id":"\(session)","program_id":"\(program.id)","title":"Upper","day":"\(day)","time_zone":"UTC","activity":"strength_training","exercises":[{"name":"Paused row","variant_id":"\(id)","sets":2}]}}]
+    """
+    _ = try await invoke(server, "preview_training_change", "{\(body)}", fails: true)
+    _ = try router.updateConfig(.init(strengthScope: true))
+    let bad = body.replacingOccurrences(of: "\"family\":", with: "\"media_url\":\"https://example.invalid\",\"family\":")
+    _ = try await invoke(server, "preview_training_change", "{\(bad)}", fails: true)
+    let preview = try await invoke(server, "preview_training_change", "{\(body)}")
+    #expect(preview["requires_approval"] == .bool(true))
+    let digest = try #require(preview["digest"]?.stringValue)
+    let apply = "{\(body),\"digest\":\"\(digest)\"}"
+    _ = try await invoke(server, "apply_training_change", apply)
+    _ = try await processor.processInbox()
+    let before = try router.trainingCalendar()
+    #expect(before.entries.isEmpty && before.strengthLibrary.custom.isEmpty)
+    var draft = try TrainingProposal(try #require(router.trainingRequests().first), in: before)
+    var edited = try #require(draft.proposed[session])
+    edited.exercises[0].sets = 3
+    try draft.replaceTarget(edited, in: before)
+    try await processor.approve(draft)
+    _ = try await invoke(server, "apply_training_change", apply)
+    let result = try router.trainingCalendar()
+    #expect(result.strengthLibrary.custom.map(\.id) == [id])
+    #expect(result.entries.first?.slot == edited)
+    let conflict = body.replacingOccurrences(of: "base_revision\":1", with: "base_revision\":2")
+    _ = try await invoke(server, "preview_training_change", "{\(conflict)}", fails: true)
+    try await processor.revert(baseRevision: 2)
+    #expect(try router.trainingCalendar().strengthLibrary.custom.isEmpty)
+    let recycled = body.replacingOccurrences(of: "base_revision\":1", with: "base_revision\":3")
+        .replacingOccurrences(of: session.uuidString, with: UUID().uuidString)
+        .replacingOccurrences(of: change.uuidString, with: UUID().uuidString)
+        .replacingOccurrences(of: "Paused row", with: "Different row")
+    _ = try await invoke(server, "preview_training_change", "{\(recycled)}", fails: true)
+}

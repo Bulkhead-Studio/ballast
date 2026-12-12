@@ -219,7 +219,8 @@ struct BallastRootView: View {
                 }
             }
         }
-        .onAppear {
+        .onChange(of: state.healthSetup, initial: true) { _, setup in
+            guard setup == .firstRequest else { return }
             let isTesting = ProcessInfo.processInfo.environment["XCTestConfigurationFilePath"] != nil
             if !isTesting && !hasSeenWelcome && !state.hasDailyData && state.sheet == nil {
                 state.sheet = .welcome

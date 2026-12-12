@@ -143,3 +143,19 @@ import BulkheadHealth
     state.cockpit = engine.evaluateCockpit(targetDay: "2026-12-08", dailySummaries: [], workouts: [workout])
     #expect(state.hasDailyData)
 }
+
+@Test func emptyTodayOffersConsentOnlyWhenHealthKitNeedsARequest() {
+    func view(_ setup: HealthSetup?, syncing: Bool = false, locked: Bool = false, error: String? = nil) -> HealthPlaceholderState {
+        .init(setup: setup, syncing: syncing, waitingForUnlock: locked, error: error)
+    }
+    #expect(view(nil) == .loading)
+    #expect(view(.firstRequest) == .connect)
+    #expect(view(.firstRequest, syncing: true) == .syncing)
+    #expect(view(.reviewChanges) == .review)
+    #expect(view(.reviewed) == .empty)
+    #expect(view(.reviewed, syncing: true) == .syncing)
+    #expect(view(.reviewed, locked: true, error: "Locked") == .locked)
+    #expect(view(.locked) == .locked)
+    #expect(view(.reviewed, error: "Could not read") == .failure("Could not read"))
+    #expect(view(.unavailable) != .connect)
+}

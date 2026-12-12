@@ -19,9 +19,18 @@ Give each agent its own server and fixed `--agent-id` (default `local`). Clients
 2. Read `get_training_program` with optional `program_id`, `session_id`, `from_day`, `through_day` and `detail`. Follow `next_offset` for more results. Use `detail: true` before replacing a prescription.
 3. Call `preview_training_change` with a new `change_id` UUID, `base_revision` and `actions`. A batch supports up to 512 expanded actions. Use `program`, `put`, `move`, `skip` or `cancel`. A `put` replaces one complete slot. The first week counts toward `repeat_weeks`.
 4. Review the diff. Send the same arguments plus the returned `digest` to `apply_training_change`. Retry unchanged with the same change ID. If the revision changed, refresh and preview a new batch.
-5. A queued change waits for the phone. Read its receipt via `get_training_program` with `change_id` alone. Check each session’s delivery and completion separately. Only timed cardio can sync to WorkoutKit.
+5. A queued change waits for the phone. Read its receipt via `get_training_program` with `change_id` alone. A `revised` receipt keeps the original `digest` and identifies the user’s version with `applied_digest`. Read the updated sessions before planning again. Check delivery and completion separately. Only timed cardio can sync to WorkoutKit.
 
 [Mixed programme tests](Tests/TelegraphMCPTests/TrainingToolsTests.swift) exercise the actual JSON-RPC requests, approval and readback. [Tool schemas](Sources/TelegraphMCPCore/TrainingSchemas.swift) specify fields and units. Structured results include a JSON text fallback.
+
+## Strength
+
+- Enable **Share Strength Log & Gyms** in Ballast’s Agent Bridge settings. With it off, ordinary training plans remain available. Gym identities and actual sets stay private.
+- Call **get_strength_context** with a search query and optional gym. Use the returned variant and station IDs in the existing preview flow. Supply a session or variant ID for history and follow the next offset. A skip has no performance. Compare planned targets with the segments and effort on the actual row.
+- [Exercise fields](Sources/TelegraphMCPCore/TrainingSchemas.swift) include seconds, RIR, pair total and a progression policy. Dumbbell inventory uses individual weights. Each plate entry represents one available pair. Agent changes can prescribe work but cannot log a result. [Permission and replay tests](Tests/TelegraphMCPTests/TrainingToolsTests.swift) cover the boundary.
+
+- For a new movement, put `custom_exercises` beside `actions` with a fresh UUID `id`, `name`, `family`, equipment `kind`, `measure` and `aliases` (an empty array is fine). Use the same ID as `variant_id` in a strength session in this batch. Strength sharing and explicit approval are required. Definitions contain no URLs or attachments.
+- `sets` counts work only. Optional `warmups` each carry a `count` in reps or seconds, optional `load` in the exercise’s units and optional `rest_seconds`. For supersets, `transition_seconds` overrides rest between movements in the same round. A zero duration turns that rest off. History marks a skipped warm-up with both `skipped` and `warmup`.
 
 ## Measurement trends
 
