@@ -39,6 +39,7 @@ final class BallastAppState {
     var trendsReport: BallastTrendsReport?
     var journalEntries: [JournalEntry] = []
     var journalImpacts: [JournalTagImpact] = []
+    var weightTagImpacts: [WeightTagImpact] = []
     var morningBrief: BallastMorningBrief?
     var aiAvailability: BallastAIAvailabilityReport = BallastAIService.availabilityReport()
 
@@ -53,7 +54,7 @@ final class BallastAppState {
     var isTareInstalled = false
     var isGramInstalled = false
     var showsBody: Bool {
-        isTareInstalled || cockpit?.bodyComposition?.weightKg != nil || cockpit?.bodyComposition?.bodyFatPercent != nil
+        isTareInstalled || cockpit?.bodyComposition != nil || cockpit?.bodyTrends?.trendWeightKg != nil
     }
     var showsNutrition: Bool {
         isGramInstalled || cockpit?.nutrition?.energyKcal != nil || cockpit?.nutrition?.proteinGrams != nil
@@ -104,6 +105,7 @@ final class BallastAppState {
 
     private var didBootstrap = false
     private var trendsWindowDays: Int = 30
+    private var snapshotRead = 0
 
     init() {
         let bundleID = Bundle.main.bundleIdentifier ?? "studio.bulkhead.dev.ballast"
@@ -157,11 +159,19 @@ final class BallastAppState {
         didBootstrap = true
         refreshSiblingDetection()
         aiAvailability = BallastAIService.availabilityReport()
+        await syncEngine.resumeObserversIfConnected { [weak self] in
+            await self?.refreshAfterObserver()
+        }
         await refreshTraining()
         await refreshLocalSnapshot()
         cloudKitResult = await cloudKitCoordinator.ensurePrivateSubscription()
         await syncEngine.setCloudKitSubscriptionActive(cloudKitResult.state == .active)
         pendingWebhookCount = await webhookDispatcher.pendingDeliveries().count
+    }
+
+    private func refreshAfterObserver() async {
+        guard UIApplication.shared.applicationState == .active else { return }
+        await refreshLocalSnapshot()
     }
 
     func onBecomeActive() async {
@@ -270,6 +280,7 @@ final class BallastAppState {
         let report = await Task.detached(priority: .userInitiated) {
             try? router.trends(days: days)
         }.value
+        guard days == trendsWindowDays, let report, report.vitals == nil || config.vitalsOutlierDiscovery else { return }
         trendsReport = report
     }
 
@@ -281,25 +292,17 @@ final class BallastAppState {
     }
 
     func toggleJournalTag(_ tag: String) async throws {
-        let canonical = JournalTagEntry.canonicalTag(tag)
-        let day = BulkheadHealthCodec.dayString(from: Date())
-        let existing = try containerStore.loadJournalEntries(days: nil, exactDay: day).first
-        var currentTags = existing?.tags ?? []
-        if currentTags.contains(where: { $0.tag == canonical }) {
-            currentTags.removeAll { $0.tag == canonical }
-        } else {
-            currentTags.append(JournalTagEntry(tag: canonical, source: "manual"))
-        }
-        try containerStore.saveJournalEntry(JournalEntry(
-            day: day,
-            tags: currentTags.sorted { $0.tag < $1.tag },
-            note: existing?.note
-        ))
+        try commandRouter.toggleJournalTag(tag)
         await refreshLocalSnapshot()
     }
 
     func askBoundedQuestion(_ question: String) async -> BallastEphemeralAnswer {
         await aiService.askBoundedQuestion(question, router: commandRouter, mode: config.aiMode)
+    }
+
+    func openBodyTrends() async {
+        if isTareInstalled, let url = URL(string: "tare://trends"), await UIApplication.shared.open(url) { return }
+        if let health = URL(string: "x-apple-health://") { await UIApplication.shared.open(health) }
     }
 
     func openSiblingVessel(_ scheme: String) {
@@ -447,6 +450,8 @@ final class BallastAppState {
     }
 
     private func refreshLocalSnapshot() async {
+        snapshotRead += 1
+        let read = snapshotRead
         let store = containerStore
         let router = commandRouter
         let days = trendsWindowDays
@@ -460,22 +465,26 @@ final class BallastAppState {
             let computedTrends = try? router.trends(days: days)
             let loadedJournal = (try? router.journalEntries(days: 60)) ?? []
             let computedImpacts = (try? router.journalImpacts(days: 90)) ?? []
-            return (status, loadedConfig, workouts, dailies.first, computedCockpit, computedExplain, computedTrends, loadedJournal, computedImpacts)
+            let weightImpacts = (try? router.weightTagImpacts(days: 90)) ?? []
+            return (status, loadedConfig, workouts, dailies.first, computedCockpit, computedExplain, computedTrends, loadedJournal, computedImpacts, weightImpacts)
         }.value
 
+        guard read == snapshotRead else { return }
         syncStatus = snapshot.0
         config = snapshot.1
         recentWorkouts = snapshot.2
         latestDailySummary = snapshot.3
         cockpit = snapshot.4
         recoveryExplanation = snapshot.5
-        trendsReport = snapshot.6
+        if days == trendsWindowDays { trendsReport = snapshot.6 }
         journalEntries = snapshot.7
         journalImpacts = snapshot.8
+        weightTagImpacts = snapshot.9
 
         await readTraining()
         if let computedCockpit = snapshot.4 {
-            morningBrief = await aiService.generateMorningBrief(cockpit: computedCockpit, mode: snapshot.1.aiMode)
+            let brief = await aiService.generateMorningBrief(cockpit: computedCockpit, mode: snapshot.1.aiMode)
+            if read == snapshotRead { morningBrief = brief }
         } else {
             morningBrief = nil
         }

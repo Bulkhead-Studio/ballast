@@ -46,7 +46,7 @@ public struct MCPResponse: Codable, Equatable, Sendable {
 
 public actor TelegraphMCPServer {
     public static let serverName = "telegraph-mcp"
-    public static let serverVersion = "0.3.1"
+    public static let serverVersion = "0.4.0"
     public static let protocolVersion = "2025-11-25"
 
     let router: BallastCommandRouter
@@ -218,6 +218,16 @@ public actor TelegraphMCPServer {
         }) {
             throw ToolIssue(key, "Only Ballast can change agent or training access", code: "forbidden")
         }
+        let scopes = try router.getConfig().scopes
+        for (field, granted) in [("journal_scope", scopes.journal), ("healthspan_scope", scopes.healthspan)] {
+            if !granted && args[field] == .bool(true) {
+                throw ToolIssue(field, "Re-enable this scope in Ballast Settings", code: "forbidden")
+            }
+        }
+        for key in ["body_outlier_discovery", "vitals_outlier_discovery", "journal_scope", "healthspan_scope"]
+        where args[key] != nil && args[key]?.boolValue == nil {
+            throw ToolIssue(key, "Expected a Boolean")
+        }
         var aiMode: BallastAIMode?
         if let rawMode = args["ai_mode"]?.stringValue, !rawMode.isEmpty {
             guard let parsed = BallastAIMode(rawValue: rawMode) else {
@@ -234,6 +244,8 @@ public actor TelegraphMCPServer {
             sleepGoalHours: try optionalDouble(args, key: "sleep_goal_hours"),
             maxHeartRateBPM: try optionalDouble(args, key: "max_heart_rate_bpm"),
             preferredSleepSource: args["preferred_sleep_source"]?.stringValue,
+            bodyOutlierDiscovery: args["body_outlier_discovery"]?.boolValue,
+            vitalsOutlierDiscovery: args["vitals_outlier_discovery"]?.boolValue,
             allowRawMacroWriteAlongsideGram: args["allow_raw_macro_write_alongside_gram"]?.boolValue
         )
         return try encodePretty(try router.updateConfig(patch))
@@ -271,8 +283,15 @@ public actor TelegraphMCPServer {
 
     private func toolGetJournalImpacts(args: [String: JSONValue]) throws -> String {
         let days = args["days"]?.intValue ?? 90
-        let minSamples = args["min_samples"]?.intValue ?? 3
-        return try encodePretty(try router.journalImpacts(days: days, minSamplesPerGroup: max(1, minSamples)))
+        let minimum = max(JournalImpactCalculator.minimumPairs, args["min_samples"]?.intValue ?? 3)
+        switch args["outcome"] {
+        case .string("weight"):
+            return try encodePretty(try router.weightTagImpacts(days: days, minSamplesPerGroup: minimum))
+        case nil, .string("recovery"):
+            return try encodePretty(try router.journalImpacts(days: days, minSamplesPerGroup: minimum))
+        default:
+            throw ToolIssue("outcome", "Choose recovery or weight")
+        }
     }
 
     // MARK: - Raw HealthKit Read Tools
@@ -446,7 +465,7 @@ public actor TelegraphMCPServer {
         let health: [JSONValue] = [
             .object([
                 "name": .string("get_cockpit_snapshot"),
-                "description": .string("Compute Ballast's full Recovery, Sleep Performance & Debt, dynamic Strain, Energy Bank, Daytime Stress, cycle-aware Health Monitor, Healthspan, Daily Timeline, and Cardio PRs."),
+                "description": .string("Return scores, Health Monitor, latest measured body values and trend estimates, daily timeline, and permitted Healthspan and Journal details."),
                 "inputSchema": .object([
                     "type": .string("object"),
                     "properties": .object([
@@ -456,7 +475,7 @@ public actor TelegraphMCPServer {
             ]),
             .object([
                 "name": .string("explain_recovery"),
-                "description": .string("Return transparent score drivers (nocturnal HRV RMSSD/SDNN, RHR, sleep, vitals vs 60d baseline) explaining today's Recovery score."),
+                "description": .string("Explain Recovery from the day's readings and preceding 60-day baselines, including samples withheld by vitals discovery."),
                 "inputSchema": .object([
                     "type": .string("object"),
                     "properties": .object([
@@ -466,11 +485,11 @@ public actor TelegraphMCPServer {
             ]),
             .object([
                 "name": .string("get_trends"),
-                "description": .string("Return multi-day Recovery, Sleep, Strain, HRV, RHR, Weight, Nutrition trends plus 30/90d Healthspan velocity and Cardio PRs."),
+                "description": .string("Return 1–365 days of scores, body trends, cardio records and permitted Healthspan data. Vitals discovery adds markers, raw and typical means and weekly rhythms."),
                 "inputSchema": .object([
                     "type": .string("object"),
                     "properties": .object([
-                        "days": .object(["type": .string("integer"), "default": .int(30)])
+                        "days": .object(["type": .string("integer"), "minimum": .int(1), "maximum": .int(365), "default": .int(30)])
                     ])
                 ])
             ]),
@@ -516,15 +535,17 @@ public actor TelegraphMCPServer {
             ]),
             .object([
                 "name": .string("get_ballast_config"),
-                "description": .string("Read Ballast's synced scopes, AI mode, sleep goal, max HR, preferred sleep source, and raw-macro double-write guard."),
+                "description": .string("Read Ballast scopes, independent body and vitals discovery modes, calibration, AI mode and nutrition safeguards."),
                 "inputSchema": .object(["type": .string("object"), "properties": .object([:])])
             ]),
             .object([
                 "name": .string("set_ballast_config"),
-                "description": .string("Patch Ballast's synced scopes, AI mode, sleep goal, max HR, preferred sleep source, or raw-macro guard in private iCloud config/."),
+                "description": .string("Patch discovery modes, AI mode, calibration and sharing preferences. Restore disabled Journal or Healthspan access on iPhone."),
                 "inputSchema": .object([
                     "type": .string("object"),
                     "properties": .object([
+                        "body_outlier_discovery": .object(["type": .string("boolean"), "description": .string("Use Tare’s robust trend and flag unusual measurements. Off by default.")]),
+                        "vitals_outlier_discovery": .object(["type": .string("boolean"), "description": .string("Protect Recovery baselines and report weekly patterns. Off by default.")]),
                         "journal_scope": .object(["type": .string("boolean")]),
                         "private_webhooks_scope": .object(["type": .string("boolean")]),
                         "raw_macro_mcp_write_scope": .object(["type": .string("boolean")]),
@@ -556,12 +577,13 @@ public actor TelegraphMCPServer {
             ]),
             .object([
                 "name": .string("get_journal_impacts"),
-                "description": .string("Compute paired next-day Recovery, Sleep, and HRV impact deltas for logged Journal tags (including read-only Gram alcohol/late-meal context)."),
+                "description": .string("Compare next-day readings by Journal and Gram tags. Weight requires body discovery and compares logged days by mean residual (kg) and confirmed spike rates (0–1). Associations do not establish cause."),
                 "inputSchema": .object([
                     "type": .string("object"),
                     "properties": .object([
                         "days": .object(["type": .string("integer"), "default": .int(90)]),
-                        "min_samples": .object(["type": .string("integer"), "default": .int(3)])
+                        "outcome": .object(["type": .string("string"), "enum": .array([.string("recovery"), .string("weight")]), "default": .string("recovery")]),
+                        "min_samples": .object(["type": .string("integer"), "minimum": .int(3), "default": .int(3)])
                     ])
                 ])
             ]),

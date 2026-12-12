@@ -33,6 +33,8 @@ public protocol HealthContainerStore: Sendable {
     func loadWorkouts(since: Date?, activityType: String?, limit: Int?) throws -> [WorkoutDeltaRecord]
     func saveDailySummary(_ summary: DailyHealthSummary) throws
     func loadDailySummaries(days: Int?, exactDay: String?) throws -> [DailyHealthSummary]
+    func saveBodyTrends(_ snapshot: BodyTrendSnapshot) throws
+    func loadBodyTrends() throws -> BodyTrendSnapshot?
     func saveSyncStatus(_ status: SyncStatusRecord) throws
     func loadSyncStatus() throws -> SyncStatusRecord?
     func loadPlannedWorkouts(status: PlannedWorkoutStatus?) throws -> [PlannedWatchWorkout]
@@ -56,6 +58,8 @@ public protocol HealthContainerStore: Sendable {
 }
 
 public extension HealthContainerStore {
+    func saveBodyTrends(_ snapshot: BodyTrendSnapshot) throws {}
+    func loadBodyTrends() throws -> BodyTrendSnapshot? { nil }
     func saveMedicationsSnapshot(_ snapshot: MedicationsSnapshot) throws {}
     func loadMedicationsSnapshot() throws -> MedicationsSnapshot? { nil }
 }
@@ -187,6 +191,25 @@ public final class CoordinatedContainerFileStore: HealthContainerStore, @uncheck
         }
         rows.sort { $0.id > $1.id }
         return days.flatMap { $0 > 0 ? Array(rows.prefix($0)) : nil } ?? rows
+    }
+
+    // MARK: - Derived body trends (separate from daily summaries and webhook payloads)
+
+    private var bodyTrendsFile: URL { directoryURL("derived").appendingPathComponent("body-trends.json") }
+
+    public func saveBodyTrends(_ snapshot: BodyTrendSnapshot) throws {
+        try writeJSON(snapshot, to: bodyTrendsFile)
+    }
+
+    public func loadBodyTrends() throws -> BodyTrendSnapshot? {
+        guard let data = try readData(from: bodyTrendsFile) else { return nil }
+        let snapshot = try BulkheadHealthCodec.makeDecoder().decode(BodyTrendSnapshot.self, from: data)
+        guard snapshot.schemaVersion == BodyTrendSnapshot.currentSchema,
+              snapshot.algorithmVersion == BodyTrendSnapshot.currentAlgorithm else { return nil }
+        // Never present an old cache as a successful refresh after a failed or locked read.
+        if let status = try loadSyncStatus(), status.lastError != nil,
+           let started = status.lastSyncStartedAt, started >= snapshot.generatedAt { return nil }
+        return snapshot
     }
 
     // MARK: - Sync Status

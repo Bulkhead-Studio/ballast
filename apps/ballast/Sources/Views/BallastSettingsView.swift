@@ -51,6 +51,21 @@ struct BallastSettingsView: View {
                     Text("Optional for briefs, questions and habit logging. Ballast keeps no chat history.")
                 }
 
+                Section {
+                    Toggle("Body Measurements", isOn: Binding(
+                        get: { state.config.bodyOutlierDiscovery },
+                        set: { enabled in Task { await state.updateConfig(.init(bodyOutlierDiscovery: enabled)) } }
+                    ))
+                    Toggle("Overnight Vitals", isOn: Binding(
+                        get: { state.config.vitalsOutlierDiscovery },
+                        set: { enabled in Task { await state.updateConfig(.init(vitalsOutlierDiscovery: enabled)) } }
+                    ))
+                } header: {
+                    Text("Outlier Discovery")
+                } footer: {
+                    Text("Smooth unusual weigh-ins or keep short-lived changes out of your Recovery baseline. Today’s readings and alerts stay visible.")
+                }
+
                 Section("Calibration") {
                     Stepper(
                         value: Binding(

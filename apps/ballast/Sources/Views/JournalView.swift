@@ -89,6 +89,25 @@ struct JournalView: View {
                     }
                 }
 
+                if state.config.bodyOutlierDiscovery, !state.weightTagImpacts.isEmpty {
+                    Section {
+                        ForEach(state.weightTagImpacts) { impact in
+                            DisclosureGroup {
+                                LabeledContent("With habit · \(impact.withTagPairs) days",
+                                               value: impact.transientRateWithTag.formatted(.percent.precision(.fractionLength(0))))
+                                LabeledContent("Other logs · \(impact.comparisonPairs) days",
+                                               value: impact.transientRateWithoutTag.formatted(.percent.precision(.fractionLength(0))))
+                            } label: {
+                                LabeledContent(tagTitle(impact.tag), value: String(format: "%+.2f kg", impact.residualDeltaKg))
+                            }
+                        }
+                    } header: {
+                        Text("Next-Day Weight")
+                    } footer: {
+                        Text("Compared with other logged days, after adjusting for your trend. Tap a habit for spike rates.")
+                    }
+                }
+
                 Section("Next-Day Differences") {
                     if state.journalImpacts.isEmpty {
                         Text("Compare at least 3 days with a habit and 3 days without it.")

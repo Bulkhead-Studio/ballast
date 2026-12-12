@@ -28,17 +28,15 @@ private final class LookbackSpyHealthDataSource: HealthKitDataSource, @unchecked
 
     func isHealthDataAvailable() -> Bool { true }
     func requestReadAuthorization() async throws {}
-    func enableBackgroundObservers(onChange: @escaping @Sendable () -> Void) async throws -> Bool {
-        onChange()
-        await Task.yield()
-        return true
+    func enableBackgroundObservers(onChange: @escaping @Sendable () async -> Void) async throws -> Bool {
+        true
     }
     func fetchWorkoutDeltas(anchorData: Data?) async throws -> WorkoutDeltaBatch {
         WorkoutDeltaBatch(workouts: [], nextAnchorData: anchorData)
     }
-    func fetchDailySummaries(days: Int, referenceDate: Date) async throws -> [DailyHealthSummary] {
+    func fetchDailyHistory(days: Int, referenceDate: Date, bodyOutlierDiscovery: Bool) async throws -> DailyHealthBatch {
         lock.withLock { recordedDays.append(days) }
-        return []
+        return DailyHealthBatch(summaries: [], bodyTrends: .analyze(weights: [], generatedAt: referenceDate))
     }
     func requestedLookbacks() -> [Int] {
         lock.withLock { recordedDays }
@@ -169,7 +167,7 @@ private final class LookbackSpyHealthDataSource: HealthKitDataSource, @unchecked
     _ = await engine.syncNow(dailyLookbackDays: nil, preferBackgroundWebhook: false)
     #expect(spy.requestedLookbacks() == [60, 3, 7])
 
-    // The observer's initial callback must not reduce a new access grant to three days.
+    // A new access grant requests a full import even when many empty days were already saved.
     let connection = try await engine.connect()
     #expect(connection.status.backgroundDeliveryEnabled)
     #expect(connection.status.lastError == nil)

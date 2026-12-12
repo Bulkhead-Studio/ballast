@@ -28,6 +28,7 @@ let package = Package(
             name: "TelegraphMCPTests",
             dependencies: [
                 "TelegraphMCPCore",
+                .product(name: "BulkheadSignals", package: "BulkheadCore"),
                 .product(name: "BulkheadHealth", package: "BulkheadHealth")
             ]
         )

@@ -545,6 +545,8 @@ public struct BallastCockpitSnapshot: Codable, Equatable, Sendable {
     public let timeline: [TimelineEntry]
     public let personalRecords: [CardioPersonalRecord]
     public let limitedAccessWarning: String?
+    public let vitalsBaselines: [VitalsBaseline]?
+    public var bodyTrends: BodyTrendSnapshot? = nil
 
     public init(
         day: String,
@@ -561,7 +563,8 @@ public struct BallastCockpitSnapshot: Codable, Equatable, Sendable {
         nutrition: NutritionSummary?,
         timeline: [TimelineEntry],
         personalRecords: [CardioPersonalRecord],
-        limitedAccessWarning: String? = nil
+        limitedAccessWarning: String? = nil,
+        vitalsBaselines: [VitalsBaseline]? = nil
     ) {
         self.day = day
         self.generatedAt = generatedAt
@@ -578,6 +581,7 @@ public struct BallastCockpitSnapshot: Codable, Equatable, Sendable {
         self.timeline = timeline
         self.personalRecords = personalRecords
         self.limitedAccessWarning = limitedAccessWarning
+        self.vitalsBaselines = vitalsBaselines
     }
 }
 
@@ -589,6 +593,7 @@ public struct RecoveryExplanation: Codable, Equatable, Sendable {
     public let headline: String
     public let drivers: [ScoreDriver]
     public let healthMonitor: HealthMonitorReport
+    public let vitalsBaselines: [VitalsBaseline]?
 
     public init(
         day: String,
@@ -597,7 +602,8 @@ public struct RecoveryExplanation: Codable, Equatable, Sendable {
         confidence: BaselineConfidence,
         headline: String,
         drivers: [ScoreDriver],
-        healthMonitor: HealthMonitorReport
+        healthMonitor: HealthMonitorReport,
+        vitalsBaselines: [VitalsBaseline]? = nil
     ) {
         self.day = day
         self.score = score
@@ -606,6 +612,7 @@ public struct RecoveryExplanation: Codable, Equatable, Sendable {
         self.headline = headline
         self.drivers = drivers
         self.healthMonitor = healthMonitor
+        self.vitalsBaselines = vitalsBaselines
     }
 }
 
@@ -620,6 +627,7 @@ public struct DailyTrendPoint: Codable, Equatable, Identifiable, Sendable {
     public let restingHeartRateBPM: Double?
     public let weightKg: Double?
     public let energyKcal: Double?
+    public let hrvSeries: String?
 
     public init(
         day: String,
@@ -630,7 +638,8 @@ public struct DailyTrendPoint: Codable, Equatable, Identifiable, Sendable {
         hrvMs: Double?,
         restingHeartRateBPM: Double?,
         weightKg: Double?,
-        energyKcal: Double?
+        energyKcal: Double?,
+        hrvSeries: String? = nil
     ) {
         self.day = day
         self.recoveryScore = recoveryScore
@@ -641,6 +650,7 @@ public struct DailyTrendPoint: Codable, Equatable, Identifiable, Sendable {
         self.restingHeartRateBPM = restingHeartRateBPM
         self.weightKg = weightKg
         self.energyKcal = energyKcal
+        self.hrvSeries = hrvSeries
     }
 }
 
@@ -651,6 +661,8 @@ public struct BallastTrendsReport: Codable, Equatable, Sendable {
     public let personalRecords: [CardioPersonalRecord]
     public let sleepRegularityIndex: Double?
     public let latestACWR: EWMAACWRAssessment?
+    public let vitals: VitalsTrendReport?
+    public var bodyTrends: BodyTrendSnapshot? = nil
 
     public init(
         daysRequested: Int,
@@ -658,7 +670,8 @@ public struct BallastTrendsReport: Codable, Equatable, Sendable {
         healthspan: HealthspanAssessment?,
         personalRecords: [CardioPersonalRecord],
         sleepRegularityIndex: Double? = nil,
-        latestACWR: EWMAACWRAssessment? = nil
+        latestACWR: EWMAACWRAssessment? = nil,
+        vitals: VitalsTrendReport? = nil
     ) {
         self.daysRequested = daysRequested
         self.points = points
@@ -666,6 +679,7 @@ public struct BallastTrendsReport: Codable, Equatable, Sendable {
         self.personalRecords = personalRecords
         self.sleepRegularityIndex = sleepRegularityIndex
         self.latestACWR = latestACWR
+        self.vitals = vitals
     }
 }
 
@@ -675,15 +689,18 @@ public struct BallastPhysiologyEngine: Sendable {
     public let sleepGoalHours: Double
     public let maxHeartRateBPM: Double
     public let timeZone: TimeZone
+    public let vitalsOutlierDiscovery: Bool
 
     public init(
         sleepGoalHours: Double = 7.5,
         maxHeartRateBPM: Double = 190.0,
-        timeZone: TimeZone = .current
+        timeZone: TimeZone = .current,
+        vitalsOutlierDiscovery: Bool = false
     ) {
         self.sleepGoalHours = max(4.0, min(12.0, sleepGoalHours))
         self.maxHeartRateBPM = max(130.0, min(225.0, maxHeartRateBPM))
         self.timeZone = timeZone
+        self.vitalsOutlierDiscovery = vitalsOutlierDiscovery
     }
 
     public func evaluateCockpit(
@@ -695,11 +712,19 @@ public struct BallastPhysiologyEngine: Sendable {
         limitedAccessWarning: String? = nil,
         generatedAt: Date = Date()
     ) -> BallastCockpitSnapshot {
-        let sortedAscending = dailySummaries.sorted { $0.day < $1.day }
-        let targetSummary = sortedAscending.last { $0.day == targetDay }
-        let trailing60 = Array(sortedAscending.filter { $0.day < targetDay }.suffix(60))
+        let summariesThroughTarget = dailySummaries.filter { $0.day <= targetDay }.sorted { $0.day < $1.day }
+        let targetSummary = summariesThroughTarget.last { $0.day == targetDay }
+        let trailing60 = Array(summariesThroughTarget.prefix { $0.day < targetDay }.suffix(60))
+        let calibration = vitalsOutlierDiscovery
+            ? BallastVitalsTrendEngine(ending: targetDay, includingEndDay: false, ascending: summariesThroughTarget)?.calibration()
+            : nil
 
-        let workoutsByDay = Dictionary(grouping: workouts) { workout in
+        var calendar = Calendar(identifier: .gregorian)
+        calendar.timeZone = timeZone
+        let nextDay = BulkheadHealthCodec.date(fromDayString: targetDay, timeZone: timeZone)
+            .flatMap { calendar.date(byAdding: .day, value: 1, to: $0) }
+        let workoutsThroughTarget = workouts.filter { $0.start < (nextDay ?? .distantFuture) }
+        let workoutsByDay = Dictionary(grouping: workoutsThroughTarget) { workout in
             BulkheadHealthCodec.dayString(from: workout.start, timeZone: timeZone)
         }
 
@@ -721,7 +746,6 @@ public struct BallastPhysiologyEngine: Sendable {
             )
         }
 
-        let summariesThroughTarget = sortedAscending.filter { $0.day <= targetDay }
         let sleepAssessment = targetSummary?.sleep.map { sleep in
             evaluateSleep(
                 sleep: sleep,
@@ -731,6 +755,7 @@ public struct BallastPhysiologyEngine: Sendable {
             )
         }
 
+        // Keep the monitor and training-load reference independent of protected calibration.
         let healthMonitor = evaluateHealthMonitor(
             recovery: targetSummary?.recovery,
             sleep: targetSummary?.sleep,
@@ -741,6 +766,7 @@ public struct BallastPhysiologyEngine: Sendable {
             summary: targetSummary,
             sleepAssessment: sleepAssessment,
             trailing60: trailing60,
+            calibration: calibration,
             healthMonitor: healthMonitor
         )
 
@@ -790,7 +816,7 @@ public struct BallastPhysiologyEngine: Sendable {
             workouts: dayWorkouts,
             journal: dayJournal
         )
-        let prs = computeCardioPersonalRecords(workouts: workouts)
+        let prs = computeCardioPersonalRecords(workouts: workoutsThroughTarget)
 
         return BallastCockpitSnapshot(
             day: targetDay,
@@ -807,7 +833,8 @@ public struct BallastPhysiologyEngine: Sendable {
             nutrition: targetSummary?.nutrition,
             timeline: timeline,
             personalRecords: prs,
-            limitedAccessWarning: limitedAccessWarning
+            limitedAccessWarning: limitedAccessWarning,
+            vitalsBaselines: calibration?.details
         )
     }
 
@@ -841,14 +868,16 @@ public struct BallastPhysiologyEngine: Sendable {
             confidence: cockpit.recovery?.confidence ?? .insufficient,
             headline: headline,
             drivers: cockpit.recovery?.drivers ?? [],
-            healthMonitor: cockpit.healthMonitor
+            healthMonitor: cockpit.healthMonitor,
+            vitalsBaselines: cockpit.vitalsBaselines
         )
     }
 
     public func evaluateTrends(
         days: Int,
         dailySummaries: [DailyHealthSummary],
-        workouts: [WorkoutDeltaRecord]
+        workouts: [WorkoutDeltaRecord],
+        includeHealthspan: Bool = true
     ) -> BallastTrendsReport {
         let sortedAscending = dailySummaries.sorted { $0.day < $1.day }
         let windowCount = max(1, days)
@@ -869,10 +898,14 @@ public struct BallastPhysiologyEngine: Sendable {
                 hrvMs: summary.recovery?.hrvRMSSDMs ?? summary.recovery?.hrvSDNNMs,
                 restingHeartRateBPM: summary.recovery?.restingHeartRateBPM,
                 weightKg: summary.bodyComposition?.weightKg,
-                energyKcal: summary.nutrition?.energyKcal
+                energyKcal: summary.nutrition?.energyKcal,
+                hrvSeries: NightlyVital.hrvSource(summary.recovery)?.rawValue
             )
         }
-        let healthspan = evaluateHealthspan(allAscendingSummaries: sortedAscending)
+        let healthspan = includeHealthspan ? evaluateHealthspan(allAscendingSummaries: sortedAscending) : nil
+        let vitals = vitalsOutlierDiscovery ? sortedAscending.last.flatMap {
+            BallastVitalsTrendEngine(ending: $0.day, includingEndDay: true, ascending: sortedAscending)?.report(days: windowCount)
+        } : nil
         let prs = computeCardioPersonalRecords(workouts: workouts)
         let sri = SleepRegularityCalculator.computePhillipsSRI(summaries: sortedAscending, windowDays: 14, timeZone: timeZone)
         let workoutsByDay = Dictionary(grouping: workouts) { BulkheadHealthCodec.dayString(from: $0.start, timeZone: timeZone) }
@@ -892,7 +925,8 @@ public struct BallastPhysiologyEngine: Sendable {
             healthspan: healthspan,
             personalRecords: prs,
             sleepRegularityIndex: sri,
-            latestACWR: latestACWR
+            latestACWR: latestACWR,
+            vitals: vitals
         )
     }
 
@@ -902,27 +936,21 @@ public struct BallastPhysiologyEngine: Sendable {
         summary: DailyHealthSummary?,
         sleepAssessment: SleepAssessment?,
         trailing60: [DailyHealthSummary],
+        calibration: BallastVitalsTrendEngine.Calibration?,
         healthMonitor: HealthMonitorReport
     ) -> RecoveryAssessment? {
         guard let summary else { return nil }
         let rec = summary.recovery
 
-        // INVARIANT: Never mix RMSSD and SDNN inside a single z-score baseline series.
-        let rmssdBaseline = RobustBaseline.compute(
-            metric: "hrv_rmssd",
-            values: trailing60.compactMap { $0.recovery?.hrvRMSSDMs },
-            minSigmaFloor: 6.0
-        )
-        let sdnnBaseline = RobustBaseline.compute(
-            metric: "hrv_sdnn",
-            values: trailing60.compactMap { $0.recovery?.hrvSDNNMs },
-            minSigmaFloor: 8.0
-        )
-        let rhrBaseline = RobustBaseline.compute(
-            metric: "resting_heart_rate",
-            values: trailing60.compactMap { $0.recovery?.restingHeartRateBPM },
-            minSigmaFloor: 2.0
-        )
+        // INVARIANT: Never mix native RMSSD, heartbeat RMSSD or SDNN in one reference.
+        // Only the historical sample set changes. Today's raw reading always drives the score.
+        func reference(_ metric: NightlyVital) -> RobustBaseline? {
+            if let calibration { return calibration.references[metric] }
+            return RobustBaseline.compute(
+                metric: metric.rawValue, values: trailing60.compactMap { metric.value($0.recovery) },
+                minSigmaFloor: metric.scale.floor
+            )
+        }
 
         var weightedSum: Double = 0
         var totalWeight: Double = 0
@@ -931,68 +959,39 @@ public struct BallastPhysiologyEngine: Sendable {
         var confidences: [BaselineConfidence] = []
 
         // 1. HRV component (weight 0.45)
-        if let rmssd = rec?.hrvRMSSDMs, let base = rmssdBaseline, base.confidence != .insufficient {
-            hrvMetricUsed = "rmssd"
-            confidences.append(base.confidence)
-            let z = base.zScore(for: rmssd)
-            let w = 0.45
-            weightedSum += z * w
-            totalWeight += w
-            let impact = round1(z * 16.0)
+        if let source = NightlyVital.hrvSource(rec), let hrv = source.value(rec) {
+            hrvMetricUsed = source == .sdnn ? "sdnn" : "rmssd"
+            let label = source == .sdnn ? "HRV SDNN" : "Nocturnal RMSSD"
+            let base = reference(source)
+            confidences.append(base?.confidence ?? .insufficient)
+            let z = base.flatMap { $0.confidence == .insufficient ? nil : $0.zScore(for: hrv) }
+            let contribution = z ?? 0
+            weightedSum += contribution * 0.45
+            totalWeight += 0.45
+            let description: String
+            if let base, let z {
+                description = String(format: "%@ %.1f ms vs %.1f ms baseline (%+.2fσ)", label, hrv, base.median, z)
+            } else {
+                description = String(format: "%@ %.1f ms (calibrating baseline)", label, hrv)
+            }
             drivers.append(ScoreDriver(
-                metric: "hrv_rmssd",
-                value: round1(rmssd),
-                unit: "ms",
-                baseline: base.median,
-                zScore: round2(z),
-                impactPoints: impact,
-                direction: z > 0.25 ? .positive : (z < -0.25 ? .negative : .neutral),
-                summary: String(format: "Nocturnal RMSSD %.1f ms vs %.1f ms baseline (%+.2fσ)", rmssd, base.median, z)
-            ))
-        } else if let sdnn = rec?.hrvSDNNMs {
-            hrvMetricUsed = "sdnn"
-            let base = sdnnBaseline
-            if let base { confidences.append(base.confidence) }
-            let z = (base != nil && base!.confidence != .insufficient) ? base!.zScore(for: sdnn) : 0.0
-            let w = 0.45
-            weightedSum += z * w
-            totalWeight += w
-            let impact = round1(z * 16.0)
-            drivers.append(ScoreDriver(
-                metric: "hrv_sdnn",
-                value: round1(sdnn),
+                metric: source == .sdnn ? "hrv_sdnn" : "hrv_rmssd",
+                value: round1(hrv),
                 unit: "ms",
                 baseline: base?.median,
-                zScore: base?.confidence == .insufficient ? nil : round2(z),
-                impactPoints: impact,
-                direction: z > 0.25 ? .positive : (z < -0.25 ? .negative : .neutral),
-                summary: base != nil
-                    ? String(format: "HRV SDNN %.1f ms vs %.1f ms baseline (%+.2fσ)", sdnn, base!.median, z)
-                    : String(format: "HRV SDNN %.1f ms (calibrating baseline)", sdnn)
-            ))
-        } else if let rmssd = rec?.hrvRMSSDMs {
-            hrvMetricUsed = "rmssd"
-            confidences.append(.insufficient)
-            let w = 0.45
-            totalWeight += w
-            drivers.append(ScoreDriver(
-                metric: "hrv_rmssd",
-                value: round1(rmssd),
-                unit: "ms",
-                baseline: rmssdBaseline?.median,
-                zScore: nil,
-                impactPoints: 0,
-                direction: .neutral,
-                summary: String(format: "Nocturnal RMSSD %.1f ms (calibrating baseline)", rmssd)
+                zScore: z.map(round2),
+                impactPoints: round1(contribution * 16.0),
+                direction: contribution > 0.25 ? .positive : (contribution < -0.25 ? .negative : .neutral),
+                summary: description
             ))
         }
 
         // 2. Resting Heart Rate component (weight 0.30; lower RHR is better -> inverted z-score)
         if let rhr = rec?.restingHeartRateBPM {
-            let base = rhrBaseline
+            let base = reference(.restingHeartRate)
             if let base { confidences.append(base.confidence) }
-            let rawZ = (base != nil && base!.confidence != .insufficient) ? base!.zScore(for: rhr) : 0.0
-            let invertedZ = -rawZ
+            let rawZ = base.flatMap { $0.confidence == .insufficient ? nil : $0.zScore(for: rhr) }
+            let invertedZ = -(rawZ ?? 0)
             let w = 0.30
             weightedSum += invertedZ * w
             totalWeight += w
@@ -1002,12 +1001,11 @@ public struct BallastPhysiologyEngine: Sendable {
                 value: round1(rhr),
                 unit: "bpm",
                 baseline: base?.median,
-                zScore: base?.confidence == .insufficient ? nil : round2(rawZ),
+                zScore: rawZ.map(round2),
                 impactPoints: impact,
                 direction: invertedZ > 0.25 ? .positive : (invertedZ < -0.25 ? .negative : .neutral),
-                summary: base != nil
-                    ? String(format: "RHR %.1f bpm vs %.1f bpm baseline (%+.2fσ)", rhr, base!.median, rawZ)
-                    : String(format: "RHR %.1f bpm (calibrating baseline)", rhr)
+                summary: rawZ.map { String(format: "RHR %.1f bpm vs %.1f bpm baseline (%+.2fσ)", rhr, base?.median ?? 0, $0) }
+                    ?? String(format: "RHR %.1f bpm (calibrating baseline)", rhr)
             ))
         }
 
@@ -1125,10 +1123,10 @@ public struct BallastPhysiologyEngine: Sendable {
         var checks: [BiomarkerCheck] = []
         let isLuteal = recovery?.cyclePhaseHint == "luteal"
 
-        if let recovery, let hrv = recovery.hrvRMSSDMs ?? recovery.hrvSDNNMs {
-            let isRMSSD = recovery.hrvRMSSDMs != nil
-            let values = trailing60.compactMap { isRMSSD ? $0.recovery?.hrvRMSSDMs : $0.recovery?.hrvSDNNMs }
-            let base = RobustBaseline.compute(metric: "hrv", values: values, minSigmaFloor: isRMSSD ? 6.0 : 8.0)
+        if let source = NightlyVital.hrvSource(recovery), let hrv = source.value(recovery) {
+            let isRMSSD = source != .sdnn
+            let values = trailing60.compactMap { source.value($0.recovery) }
+            let base = RobustBaseline.compute(metric: source.rawValue, values: values, minSigmaFloor: source.scale.floor)
             let z = (base != nil && base!.confidence != .insufficient) ? base!.zScore(for: hrv) : nil
             let status: BiomarkerRangeStatus = (z ?? 0) < -1.5 ? .depressed : .inRange
             checks.append(BiomarkerCheck(

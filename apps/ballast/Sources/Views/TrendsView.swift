@@ -15,7 +15,7 @@ struct TrendsView: View {
     var body: some View {
         NavigationStack {
             Group {
-                if let report = state.trendsReport, !report.points.isEmpty {
+                if let report = state.trendsReport, !report.points.isEmpty || report.bodyTrends?.lastDay != nil {
                     ScrollView {
                         VStack(spacing: 16) {
                             Picker("Window", selection: $selectedWindowDays) {
@@ -32,9 +32,18 @@ struct TrendsView: View {
                                 circadianAndLoadCard(report)
                             }
 
-                            recoveryAndStrainChart(report.points)
-
-                            hrvAndRHRChart(report.points)
+                            if !report.points.isEmpty {
+                                recoveryAndStrainChart(report.points)
+                            }
+                            if let body = report.bodyTrends, body.isRobustMode == state.config.bodyOutlierDiscovery {
+                                BodyTrendsCard(snapshot: body)
+                            }
+                            if !report.points.isEmpty {
+                                hrvChart(report)
+                            }
+                            if state.config.vitalsOutlierDiscovery, let vitals = report.vitals {
+                                VitalsPatternsCard(report: vitals)
+                            }
 
                             if state.config.scopes.healthspan, let healthspan = report.healthspan {
                                 healthspanCard(healthspan)
@@ -186,8 +195,12 @@ struct TrendsView: View {
         .background(.regularMaterial, in: RoundedRectangle(cornerRadius: BulkheadMetrics.cardCornerRadius, style: .continuous))
     }
 
-    private func hrvAndRHRChart(_ points: [DailyTrendPoint]) -> some View {
-        let hrvPoints = points.filter { $0.hrvMs != nil }
+    private func hrvChart(_ report: BallastTrendsReport) -> some View {
+        let hrvPoints = report.points.filter { $0.hrvMs != nil }
+        let series = state.config.vitalsOutlierDiscovery ? report.vitals?.series ?? [] : []
+        let markedDays = Set(series.filter { $0.metric.hasPrefix("hrv_") }.flatMap { signal in
+            signal.markers.map { signal.metric + $0.day }
+        })
         return VStack(alignment: .leading, spacing: 10) {
             HStack {
                 Label("Nocturnal HRV", systemImage: "waveform.path.ecg")
@@ -207,9 +220,11 @@ struct TrendsView: View {
             } else {
                 Chart(hrvPoints) { pt in
                     if let dayDate = BulkheadHealthCodec.date(fromDayString: pt.day), let hrv = pt.hrvMs {
+                        let marked = markedDays.contains((pt.hrvSeries ?? "") + pt.day)
                         LineMark(
                             x: .value("Date", dayDate, unit: .day),
-                            y: .value("HRV (ms)", hrv)
+                            y: .value("HRV (ms)", hrv),
+                            series: .value("Source", pt.hrvSeries ?? "HRV")
                         )
                         .foregroundStyle(Color.cyan)
                         .lineStyle(StrokeStyle(lineWidth: 2.2))
@@ -219,8 +234,8 @@ struct TrendsView: View {
                             x: .value("Date", dayDate, unit: .day),
                             y: .value("HRV (ms)", hrv)
                         )
-                        .foregroundStyle(Color.cyan)
-                        .symbolSize(16)
+                        .foregroundStyle(marked ? Color.orange : Color.cyan)
+                        .symbolSize(marked ? 48 : 16)
                     }
                 }
                 .chartXAxis {
@@ -230,6 +245,10 @@ struct TrendsView: View {
                     }
                 }
                 .frame(height: 150)
+                if !markedDays.isEmpty {
+                    Label("Unusual nights", systemImage: "circle.fill")
+                        .font(.caption).foregroundStyle(.orange)
+                }
             }
         }
         .padding(14)

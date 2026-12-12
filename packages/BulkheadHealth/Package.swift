@@ -11,7 +11,10 @@ let package = Package(
         .package(path: "../BulkheadCore")
     ],
     targets: [
-        .target(name: "BulkheadHealth", dependencies: ["BulkheadCore"]),
-        .testTarget(name: "BulkheadHealthTests", dependencies: ["BulkheadHealth"])
+        .target(name: "BulkheadHealth", dependencies: [
+            .product(name: "BulkheadCore", package: "BulkheadCore"),
+            .product(name: "BulkheadSignals", package: "BulkheadCore")
+        ]),
+        .testTarget(name: "BulkheadHealthTests", dependencies: ["BulkheadHealth", .product(name: "BulkheadSignals", package: "BulkheadCore")])
     ]
 )

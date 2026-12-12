@@ -324,7 +324,10 @@ public enum BallastHealthKitPermissions: Sendable {
         if let sleep = HKCategoryType.categoryType(forIdentifier: .sleepAnalysis) {
             list.append((sleep, .hourly))
         }
-        for metric: HealthMetricKind in [.hrv, .restingHeartRate, .weight, .dietaryEnergy] {
+        for metric: HealthMetricKind in [
+            .hrv, .restingHeartRate, .dietaryEnergy,
+            .weight, .bodyFatPercentage, .bmi, .leanBodyMass, .waistCircumference
+        ] {
             if let qt = metric.quantityType {
                 list.append((qt, .hourly))
             }

@@ -10,11 +10,14 @@ import BulkheadCore
 public enum BallastCommandError: Error, LocalizedError, Equatable, Sendable {
     case invalidDay(String)
     case emptyTags
+    case journalDisabled
 
     public var errorDescription: String? {
         switch self {
         case .invalidDay(let raw):
             "Invalid calendar day '\(raw)' (expected YYYY-MM-DD)"
+        case .journalDisabled:
+            "Enable Journal in Ballast Settings."
         case .emptyTags:
             "At least one non-empty journal tag is required"
         }
@@ -132,26 +135,17 @@ public struct BallastCommandRouter: Sendable {
 
     public func cockpitSnapshot(day: String? = nil, referenceDate: Date = Date()) throws -> BallastCockpitSnapshot {
         let config = try getConfig()
-        let dailies = try store.loadDailySummaries(days: 90, exactDay: nil)
-        let targetDay: String
-        if let day, !day.isEmpty {
-            guard GramMealValidator.isValidDayString(day) else {
-                throw BallastCommandError.invalidDay(day)
-            }
-            targetDay = day
-        } else {
-            targetDay = dailies.first?.day ?? BulkheadHealthCodec.dayString(from: referenceDate, timeZone: timeZone)
-        }
+        let (targetDay, dailies) = try history(through: day, referenceDate: referenceDate)
 
         let workouts = try store.loadWorkouts(since: nil, activityType: nil, limit: nil)
-        let journal = try mergedJournalEntries(days: 90)
+        let journal = config.scopes.journal ? try mergedJournalEntries(days: nil, exactDay: targetDay) : []
         let status = try? store.loadSyncStatus()
         let limitedWarning: String? = {
             guard let truncated = status?.limitedAccessTruncatedDays, truncated < 30 else { return nil }
             return "Apple Health limited access exposes only \(truncated)d of history — grant full history in Health Settings for 60d baselines."
         }()
         let engine = makeEngine(config: config, syncStatus: status)
-        return engine.evaluateCockpit(
+        var result = engine.evaluateCockpit(
             targetDay: targetDay,
             dailySummaries: dailies,
             workouts: workouts,
@@ -160,20 +154,26 @@ public struct BallastCommandRouter: Sendable {
             limitedAccessWarning: limitedWarning,
             generatedAt: referenceDate
         )
+        result.bodyTrends = try? store.loadBodyTrends()?.selecting(
+            enabled: config.bodyOutlierDiscovery, through: targetDay, latestOnly: true
+        )
+        return result
+    }
+
+    // Limit after selecting the target. A newer day must never evict an old calibration night.
+    private func history(through day: String?, referenceDate: Date) throws -> (String, [DailyHealthSummary]) {
+        if let day, !day.isEmpty {
+            guard GramMealValidator.isValidDayString(day) else { throw BallastCommandError.invalidDay(day) }
+            let history = try store.loadDailySummaries(days: nil, exactDay: nil)
+            return (day, Array(history.lazy.filter { $0.day <= day }.prefix(90)))
+        }
+        let latest = try store.loadDailySummaries(days: 90, exactDay: nil)
+        return (latest.first?.day ?? BulkheadHealthCodec.dayString(from: referenceDate, timeZone: timeZone), latest)
     }
 
     public func explainRecovery(day: String? = nil, referenceDate: Date = Date()) throws -> RecoveryExplanation {
         let config = try getConfig()
-        let dailies = try store.loadDailySummaries(days: 90, exactDay: nil)
-        let targetDay: String
-        if let day, !day.isEmpty {
-            guard GramMealValidator.isValidDayString(day) else {
-                throw BallastCommandError.invalidDay(day)
-            }
-            targetDay = day
-        } else {
-            targetDay = dailies.first?.day ?? BulkheadHealthCodec.dayString(from: referenceDate, timeZone: timeZone)
-        }
+        let (targetDay, dailies) = try history(through: day, referenceDate: referenceDate)
         let workouts = try store.loadWorkouts(since: nil, activityType: nil, limit: nil)
         let engine = makeEngine(config: config, syncStatus: try? store.loadSyncStatus())
         return engine.explainRecovery(targetDay: targetDay, dailySummaries: dailies, workouts: workouts)
@@ -181,11 +181,17 @@ public struct BallastCommandRouter: Sendable {
 
     public func trends(days: Int = 30) throws -> BallastTrendsReport {
         let config = try getConfig()
-        let fetchCount = max(90, days + 60)
+        let days = min(365, max(1, days))
+        let fetchCount = max(120, days + 81)
         let dailies = try store.loadDailySummaries(days: fetchCount, exactDay: nil)
         let workouts = try store.loadWorkouts(since: nil, activityType: nil, limit: nil)
         let engine = makeEngine(config: config, syncStatus: try? store.loadSyncStatus())
-        return engine.evaluateTrends(days: days, dailySummaries: dailies, workouts: workouts)
+        var report = engine.evaluateTrends(days: days, dailySummaries: dailies, workouts: workouts,
+                                           includeHealthspan: config.scopes.healthspan)
+        report.bodyTrends = try? store.loadBodyTrends()?.selecting(
+            enabled: config.bodyOutlierDiscovery, days: days, through: dailies.first?.day
+        )
+        return report
     }
 
     public func medications(
@@ -282,7 +288,7 @@ public struct BallastCommandRouter: Sendable {
             plannedWorkoutsOnDisk: try trainingCalendar().entries.filter { $0.status == .planned }.count,
             pendingGramMealsOnDisk: try store.loadGramMeals(status: .pending).count,
             pendingDietaryEntriesOnDisk: try store.loadDietaryEntries(status: .pending).count,
-            journalDaysOnDisk: try store.loadJournalEntries(days: nil, exactDay: nil).count,
+            journalDaysOnDisk: config.scopes.journal ? try store.loadJournalEntries(days: nil, exactDay: nil).count : 0,
             config: config,
             status: status
         )
@@ -297,6 +303,7 @@ public struct BallastCommandRouter: Sendable {
         mergeExisting: Bool = true,
         now: Date = Date()
     ) throws -> JournalEntry {
+        guard try getConfig().scopes.journal else { throw BallastCommandError.journalDisabled }
         let resolvedDay: String
         if let day, !day.isEmpty {
             guard GramMealValidator.isValidDayString(day) else {
@@ -336,7 +343,27 @@ public struct BallastCommandRouter: Sendable {
         return entry
     }
 
+    public func toggleJournalTag(_ tag: String, now: Date = Date()) throws {
+        guard try getConfig().scopes.journal else { throw BallastCommandError.journalDisabled }
+        let canonical = JournalTagEntry.canonicalTag(tag)
+        guard !canonical.isEmpty else { throw BallastCommandError.emptyTags }
+        let day = BulkheadHealthCodec.dayString(from: now, timeZone: timeZone)
+        let existing = try store.loadJournalEntries(days: nil, exactDay: day).first
+        var currentTags = existing?.tags ?? []
+        if currentTags.contains(where: { $0.tag == canonical }) {
+            currentTags.removeAll { $0.tag == canonical }
+        } else {
+            currentTags.append(JournalTagEntry(tag: canonical, source: "manual"))
+        }
+        try store.saveJournalEntry(JournalEntry(
+            day: day,
+            tags: currentTags.sorted { $0.tag < $1.tag },
+            note: existing?.note, updatedAt: now
+        ))
+    }
+
     public func journalEntries(days: Int? = 30, exactDay: String? = nil) throws -> [JournalEntry] {
+        guard try getConfig().scopes.journal else { return [] }
         if let exactDay, !exactDay.isEmpty {
             guard GramMealValidator.isValidDayString(exactDay) else {
                 throw BallastCommandError.invalidDay(exactDay)
@@ -348,16 +375,34 @@ public struct BallastCommandRouter: Sendable {
 
     public func journalImpacts(days: Int = 90, minSamplesPerGroup: Int = 3) throws -> [JournalTagImpact] {
         let config = try getConfig()
-        let dailies = try store.loadDailySummaries(days: max(14, days), exactDay: nil)
+        guard config.scopes.journal else { return [] }
+        let days = min(365, max(1, days))
+        let entries = try mergedJournalEntries(days: days + 1)
+        guard !entries.isEmpty else { return [] }
+        let dailies = try store.loadDailySummaries(days: days + 81, exactDay: nil)
         let workouts = try store.loadWorkouts(since: nil, activityType: nil, limit: nil)
-        let entries = try mergedJournalEntries(days: max(14, days))
         let engine = makeEngine(config: config)
         return JournalImpactCalculator.computeImpacts(
             entries: entries,
             dailySummaries: dailies,
             workouts: workouts,
             engine: engine,
-            minSamplesPerGroup: minSamplesPerGroup
+            minSamplesPerGroup: minSamplesPerGroup,
+            days: days
+        )
+    }
+
+    public func weightTagImpacts(days: Int = 90, minSamplesPerGroup: Int = 3) throws -> [WeightTagImpact] {
+        let config = try getConfig()
+        guard config.scopes.journal, config.bodyOutlierDiscovery,
+              let snapshot = try store.loadBodyTrends()?.selecting(enabled: true),
+              let weight = snapshot.weight, let end = weight.latest?.day,
+              let date = BulkheadHealthCodec.date(fromDayString: end, timeZone: .gmt) else { return [] }
+        let window = min(365, max(1, days))
+        let start = BulkheadHealthCodec.dayString(from: date.addingTimeInterval(-Double(window - 1) * 86400), timeZone: .gmt)
+        let entries = try mergedJournalEntries(days: nil, includeMealDays: true, timeZone: snapshot.calendar.timeZone)
+        return JournalImpactCalculator.weightImpacts(
+            entries: entries, points: weight.points.filter { $0.day >= start }, minSamplesPerGroup: minSamplesPerGroup
         )
     }
 
@@ -448,14 +493,19 @@ public struct BallastCommandRouter: Sendable {
         BallastPhysiologyEngine(
             sleepGoalHours: config.sleepGoalHours,
             maxHeartRateBPM: config.maxHeartRateBPM ?? syncStatus?.watchConfiguredMaxHeartRateBPM ?? 190.0,
-            timeZone: timeZone
+            timeZone: timeZone,
+            vitalsOutlierDiscovery: config.vitalsOutlierDiscovery
         )
     }
 
     /// Merges manual journal entries with optional read-only `GramSiblingDailyContext` auto-tags
     /// (`alcohol`, `late_meal`) so sibling nutrition context enriches Journal impacts without dual writers.
-    private func mergedJournalEntries(days: Int?, exactDay: String? = nil) throws -> [JournalEntry] {
-        let manual = try store.loadJournalEntries(days: days, exactDay: exactDay)
+    private func mergedJournalEntries(
+        days: Int?, exactDay: String? = nil, includeMealDays: Bool = false, timeZone: TimeZone? = nil
+    ) throws -> [JournalEntry] {
+        let manual = try store.loadJournalEntries(days: days, exactDay: exactDay).filter {
+            !$0.tags.isEmpty || !($0.note ?? "").trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        }
         let gramContexts = (try? store.loadGramSiblingContexts(days: days, exactDay: exactDay)) ?? []
         if gramContexts.isEmpty {
             return manual
@@ -463,7 +513,7 @@ public struct BallastCommandRouter: Sendable {
 
         var byDay: [String: JournalEntry] = Dictionary(uniqueKeysWithValues: manual.map { ($0.day, $0) })
         var calendar = Calendar(identifier: .gregorian)
-        calendar.timeZone = timeZone
+        calendar.timeZone = timeZone ?? self.timeZone
 
         for ctx in gramContexts {
             var autoTags: [JournalTagEntry] = []
@@ -479,7 +529,7 @@ public struct BallastCommandRouter: Sendable {
                     autoTags.append(JournalTagEntry(tag: "late_meal", value: Double(hour), unit: "hour", source: "gram"))
                 }
             }
-            guard !autoTags.isEmpty else { continue }
+            guard !autoTags.isEmpty || (includeMealDays && ctx.mealCount > 0) else { continue }
 
             if let existing = byDay[ctx.day] {
                 var map = Dictionary(uniqueKeysWithValues: existing.tags.map { ($0.tag, $0) })

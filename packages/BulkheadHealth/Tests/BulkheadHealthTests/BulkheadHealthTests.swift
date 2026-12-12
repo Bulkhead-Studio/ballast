@@ -68,7 +68,7 @@ private final class FakeHealthKitDataSource: HealthKitDataSource, @unchecked Sen
 
     func isHealthDataAvailable() -> Bool { available }
     func requestReadAuthorization() async throws {}
-    func enableBackgroundObservers(onChange: @escaping @Sendable () -> Void) async throws -> Bool { true }
+    func enableBackgroundObservers(onChange: @escaping @Sendable () async -> Void) async throws -> Bool { true }
 
     func fetchWorkoutDeltas(anchorData: Data?) async throws -> WorkoutDeltaBatch {
         let result: Result<WorkoutDeltaBatch, Error> = lock.withLock {
@@ -81,10 +81,10 @@ private final class FakeHealthKitDataSource: HealthKitDataSource, @unchecked Sen
         return try result.get()
     }
 
-    func fetchDailySummaries(days: Int, referenceDate: Date) async throws -> [DailyHealthSummary] {
+    func fetchDailyHistory(days: Int, referenceDate: Date, bodyOutlierDiscovery: Bool) async throws -> DailyHealthBatch {
         lock.withLock {
             observedDailyLookbackDays.append(days)
-            return dailySummaries
+            return DailyHealthBatch(summaries: dailySummaries, bodyTrends: .analyze(weights: [], generatedAt: referenceDate))
         }
     }
 }

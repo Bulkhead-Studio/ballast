@@ -10,6 +10,12 @@ Ballast brings Apple Health recovery, sleep and training together on iPhone. Tap
 - [Journal](Sources/Views/JournalView.swift) ranks frequent habits and compares the following day with days without each habit.
 - [Settings](Sources/Views/BallastSettingsView.swift) opens from the gear on Today. Agent Bridge & Diagnostics contains [Telegraph](../../tools/telegraph-mcp/README.md), private webhooks and sync status.
 
+## Body measurements and nightly patterns
+
+- The Body Mass card keeps the latest Apple Health reading separate from Trend Weight. Tap for Tare Trends or Apple Health. Expand **Body Trends** in Trends for five measurements.
+- In Settings, **Outlier Discovery** offers independent Body Measurements and Overnight Vitals switches. Both start off. Tare’s manual exclusions remain local to Tare.
+- With Journal and body discovery on, next-day weight differences appear after three usable logged days in each group and a confirmed spike. [How the comparisons work](../../DECISIONS.md#ballast-body-trends-and-overnight-vitals).
+
 ## Training
 
 - [Edit a session](Sources/Views/TrainEditor.swift) to move it, change future copies or set up intervals. Timed cardio syncs to Apple Watch for today and the next six days, within available space. Start a scheduled run in Workout on Apple Watch.

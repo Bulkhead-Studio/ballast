@@ -319,9 +319,11 @@ struct TodayCockpitView: View {
         adaptiveRow {
             if state.showsBody {
                 let body = cockpit.bodyComposition
-                sibling("Body Mass", icon: "scalemass.fill", app: state.isTareInstalled ? "Tare" : nil,
+                let trend = cockpit.bodyTrends?.trendWeightKg.map { String(format: "Trend %.2f kg", $0) }
+                sibling("Body Mass", icon: "scalemass.fill", app: state.isTareInstalled ? "Tare Trends" : "Apple Health",
                         value: body?.weightKg.map { String(format: "%.1f kg", $0) },
-                        detail: body?.bodyFatPercent.map { String(format: "%.1f%% body fat", $0) } ?? body?.sourceName)
+                        detail: trend ?? body?.bodyFatPercent.map { String(format: "%.1f%% body fat", $0) } ?? body?.sourceName,
+                        open: { Task { await state.openBodyTrends() } })
             }
             if state.showsNutrition {
                 let food = cockpit.nutrition
@@ -332,7 +334,7 @@ struct TodayCockpitView: View {
         }
     }
 
-    @ViewBuilder private func sibling(_ title: String, icon: String, app: String?, value: String?, detail: String?) -> some View {
+    @ViewBuilder private func sibling(_ title: String, icon: String, app: String?, value: String?, detail: String?, open: (() -> Void)? = nil) -> some View {
         let card = VStack(alignment: .leading, spacing: 5) {
             HStack {
                 Label(title, systemImage: icon)
@@ -347,7 +349,7 @@ struct TodayCockpitView: View {
         .padding(14)
         .background(.regularMaterial, in: .rect(cornerRadius: BulkheadMetrics.cardCornerRadius))
         if let app {
-            Button { state.openSiblingVessel(app.lowercased()) } label: { card }
+            Button(action: open ?? { state.openSiblingVessel(app.lowercased()) }) { card }
                 .buttonStyle(.plain)
                 .accessibilityHint("Opens \(app)")
         } else {

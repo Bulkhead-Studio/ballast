@@ -23,6 +23,12 @@ Give each agent its own server and fixed `--agent-id` (default `local`). Clients
 
 [Mixed programme tests](Tests/TelegraphMCPTests/TrainingToolsTests.swift) exercise the actual JSON-RPC requests, approval and readback. [Tool schemas](Sources/TelegraphMCPCore/TrainingSchemas.swift) specify fields and units. Structured results include a JSON text fallback.
 
+## Measurement trends
+
+- Read the two modes with `get_ballast_config`. Patch `body_outlier_discovery` and `vitals_outlier_discovery` independently with `set_ballast_config`. They default to false.
+- `get_cockpit_snapshot` keeps the latest measured value separate from the trend. `get_trends` returns a bounded series with coverage and generation time. `explain_recovery` includes withheld counts when enabled.
+- `get_journal_impacts` defaults to recovery. Pass `outcome: "weight"` for next-day weight differences and temporary spike rates. The minimum is three usable pairs per group. Restore disabled Journal or Healthspan access in Ballast.
+
 ## Other tools
 
 - `schedule_watch_workout` and `cancel_planned_workout` queue one standalone session change for review. Editing or cancelling requires its ID and current `base_revision`. Supply `scheduled_for` as an ISO 8601 timestamp. Without a timestamp, the server uses 08:00 tomorrow in the Mac’s time zone. `list_planned_workouts` keeps the existing text array format.

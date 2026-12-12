@@ -78,106 +78,121 @@ public struct JournalTagImpact: Codable, Equatable, Identifiable, Sendable {
     }
 }
 
+public struct WeightTagImpact: Codable, Equatable, Identifiable, Sendable {
+    public var id: String { tag }
+    public let tag: String
+    public let withTagPairs: Int
+    public let comparisonPairs: Int
+    public let residualDeltaKg: Double
+    public let transientRateWithTag: Double
+    public let transientRateWithoutTag: Double
+}
+
 public enum JournalImpactCalculator: Sendable {
-    /// Computes paired next-day physiological impact for each journal tag logged on day D
-    /// by comparing day D+1 outcomes against non-tag baseline days.
+    public static let minimumPairs = 3
+
+    private static func tagsByDay(_ entries: [JournalEntry]) -> [String: Set<String>] {
+        Dictionary(grouping: entries, by: \.day).mapValues { Set($0.flatMap { $0.tags.map(\.tag) }) }
+    }
+
+    // Journal keys already represent local civil days. Move between keys independently of DST.
+    private static func previousDay(_ day: String) -> String? {
+        guard let date = BulkheadHealthCodec.date(fromDayString: day, timeZone: .gmt) else { return nil }
+        return BulkheadHealthCodec.dayString(from: date.addingTimeInterval(-86400), timeZone: .gmt)
+    }
+
+    /// Only a logged day can be a comparison for weight. An absent journal says nothing about habits.
+    /// Classification has finished before journal tags enter this calculation.
+    public static func weightImpacts(
+        entries: [JournalEntry], points: [BodyTrendPoint], minSamplesPerGroup: Int = minimumPairs
+    ) -> [WeightTagImpact] {
+        struct Pair {
+            let tags: Set<String>
+            let residual: Double
+            let spike: Bool
+        }
+        let minimum = max(minimumPairs, minSamplesPerGroup)
+        let tags = tagsByDay(entries)
+        let pairs = points.compactMap { point -> Pair? in
+            guard let previous = previousDay(point.day), let recorded = tags[previous],
+                  let residual = point.residual, residual.isFinite,
+                  let status = point.classification,
+                  ["none", "confirmedTransient", "confirmedSustained"].contains(status) else { return nil }
+            return Pair(tags: recorded, residual: residual,
+                        spike: status == "confirmedTransient" && point.kind == "spike" && residual > 0)
+        }
+        guard pairs.contains(where: \.spike) else { return [] }
+        return ["late_meal", "alcohol", "travel", "illness", "creatine"].compactMap { tag in
+            let logged = pairs.filter { $0.tags.contains(tag) }
+            let comparison = pairs.filter { !$0.tags.contains(tag) }
+            guard logged.count >= minimum, comparison.count >= minimum,
+                  let withMean = mean(logged.map(\.residual)), let otherMean = mean(comparison.map(\.residual)) else { return nil }
+            return WeightTagImpact(
+                tag: tag, withTagPairs: logged.count, comparisonPairs: comparison.count,
+                residualDeltaKg: round2(withMean - otherMean),
+                transientRateWithTag: Double(logged.count(where: \.spike)) / Double(logged.count),
+                transientRateWithoutTag: Double(comparison.count(where: \.spike)) / Double(comparison.count)
+            )
+        }
+    }
+
     public static func computeImpacts(
         entries: [JournalEntry],
         dailySummaries: [DailyHealthSummary],
         workouts: [WorkoutDeltaRecord],
         engine: BallastPhysiologyEngine = BallastPhysiologyEngine(),
-        minSamplesPerGroup: Int = 3
+        minSamplesPerGroup: Int = minimumPairs,
+        days: Int? = nil
     ) -> [JournalTagImpact] {
-        let sortedDays = dailySummaries.sorted { $0.day < $1.day }
-        guard sortedDays.count >= 4 else { return [] }
-
-        // Precompute Recovery/Sleep/HRV outcome keyed by calendar day.
-        var outcomes: [String: (recovery: Double?, sleepHours: Double?, hrv: Double?)] = [:]
-        for summary in sortedDays {
-            let cockpit = engine.evaluateCockpit(
-                targetDay: summary.day,
-                dailySummaries: sortedDays,
-                workouts: workouts,
-                includeHealthspan: false
-            )
-            outcomes[summary.day] = (
-                recovery: cockpit.recovery.map { Double($0.score) },
-                sleepHours: summary.sleep?.totalHours,
-                hrv: summary.recovery?.hrvRMSSDMs ?? summary.recovery?.hrvSDNNMs
-            )
+        struct Outcome {
+            let tags: Set<String>
+            let recovery: Double?
+            let sleep: Double?
+            let hrv: Double?
+            let source: NightlyVital?
         }
-
-        let entriesByDay = Dictionary(uniqueKeysWithValues: entries.map { ($0.day, $0) })
-        let allTags = Set(entries.flatMap { $0.tags.map(\.tag) }).sorted()
-        let utc = TimeZone(secondsFromGMT: 0) ?? .current
-        var calendar = Calendar(identifier: .gregorian)
-        calendar.timeZone = utc
+        let minimum = max(minimumPairs, minSamplesPerGroup)
+        let tags = tagsByDay(entries)
+        let allTags = Set(tags.values.joined()).sorted()
+        guard !allTags.isEmpty else { return [] }
+        let sortedDays = dailySummaries.sorted { $0.day < $1.day }
+        let available = Set(sortedDays.map(\.day))
+        let outcomes = sortedDays.suffix(max(0, days ?? sortedDays.count)).compactMap { summary -> Outcome? in
+            guard let previous = previousDay(summary.day), available.contains(previous) else { return nil }
+            let sleep = summary.sleep?.totalHours
+            let hrv = summary.recovery?.hrvRMSSDMs ?? summary.recovery?.hrvSDNNMs
+            guard sleep != nil || summary.recovery != nil else { return nil }
+            let cockpit = engine.evaluateCockpit(
+                targetDay: summary.day, dailySummaries: sortedDays, workouts: workouts, includeHealthspan: false
+            )
+            return Outcome(tags: tags[previous] ?? [], recovery: cockpit.recovery.map { Double($0.score) },
+                           sleep: sleep, hrv: hrv, source: NightlyVital.hrvSource(summary.recovery))
+        }
 
         var impacts: [JournalTagImpact] = []
         for tag in allTags {
-            var withRec: [Double] = []
-            var withoutRec: [Double] = []
-            var withSleep: [Double] = []
-            var withoutSleep: [Double] = []
-            var withHRV: [Double] = []
-            var withoutHRV: [Double] = []
-            var withDays = 0
-            var withoutDays = 0
-
-            for summary in sortedDays {
-                guard let dayDate = BulkheadHealthCodec.date(fromDayString: summary.day, timeZone: utc),
-                      let nextDate = calendar.date(byAdding: .day, value: 1, to: dayDate) else {
-                    continue
-                }
-                let nextDay = BulkheadHealthCodec.dayString(from: nextDate, timeZone: utc)
-                guard let nextOutcome = outcomes[nextDay] else { continue }
-
-                let hasTag = entriesByDay[summary.day]?.tags.contains(where: { $0.tag == tag }) ?? false
-                if hasTag {
-                    withDays += 1
-                    if let r = nextOutcome.recovery { withRec.append(r) }
-                    if let s = nextOutcome.sleepHours { withSleep.append(s) }
-                    if let h = nextOutcome.hrv { withHRV.append(h) }
-                } else {
-                    withoutDays += 1
-                    if let r = nextOutcome.recovery { withoutRec.append(r) }
-                    if let s = nextOutcome.sleepHours { withoutSleep.append(s) }
-                    if let h = nextOutcome.hrv { withoutHRV.append(h) }
-                }
+            let logged = outcomes.filter { $0.tags.contains(tag) }
+            let comparison = outcomes.filter { !$0.tags.contains(tag) }
+            guard min(logged.count, comparison.count) >= minimum else { continue }
+            func difference(_ key: KeyPath<Outcome, Double?>, source: NightlyVital? = nil) -> Double? {
+                let a = logged.filter { source == nil || $0.source == source }.compactMap { $0[keyPath: key] }
+                let b = comparison.filter { source == nil || $0.source == source }.compactMap { $0[keyPath: key] }
+                guard min(a.count, b.count) >= minimum, let first = mean(a), let second = mean(b) else { return nil }
+                if source != nil { return second > 0 ? round1((first - second) * 100 / second) : nil }
+                return first - second
             }
-
-            guard withDays >= minSamplesPerGroup && withoutDays >= minSamplesPerGroup else {
-                continue
-            }
-
-            let recDelta: Double? = (mean(withRec) != nil && mean(withoutRec) != nil)
-                ? round1(mean(withRec)! - mean(withoutRec)!)
-                : nil
-            let sleepDelta: Double? = (mean(withSleep) != nil && mean(withoutSleep) != nil)
-                ? round2(mean(withSleep)! - mean(withoutSleep)!)
-                : nil
-            let hrvPctDelta: Double? = {
-                guard let w = mean(withHRV), let wo = mean(withoutHRV), wo > 0 else { return nil }
-                return round1(((w - wo) / wo) * 100.0)
-            }()
-
-            let minGroup = min(withDays, withoutDays)
-            let confidence: BaselineConfidence = minGroup >= 10 ? .calibrated : .calibrating
-            let recText = recDelta.map { String(format: "%+.1f%% Recovery", $0) } ?? "insufficient recovery pairs"
-            let summary = "\(tag): \(recText) across \(withDays) logged days"
-
+            let rec = difference(\.recovery).map(round1)
+            let sleep = difference(\.sleep).map(round2)
+            let hrv: Double? = [NightlyVital.nativeRMSSD, .heartbeatRMSSD, .sdnn].compactMap { difference(\.hrv, source: $0) }.first
+            guard rec != nil || sleep != nil || hrv != nil else { continue }
+            let description = rec.map { String(format: "%+.1f recovery points", $0) } ?? "insufficient recovery pairs"
             impacts.append(JournalTagImpact(
-                tag: tag,
-                withTagDays: withDays,
-                withoutTagDays: withoutDays,
-                nextDayRecoveryDelta: recDelta,
-                nextDaySleepHoursDelta: sleepDelta,
-                nextDayHRVPercentDelta: hrvPctDelta,
-                confidence: confidence,
-                summary: summary
+                tag: tag, withTagDays: logged.count, withoutTagDays: comparison.count,
+                nextDayRecoveryDelta: rec, nextDaySleepHoursDelta: sleep, nextDayHRVPercentDelta: hrv,
+                confidence: min(logged.count, comparison.count) >= 10 ? .calibrated : .calibrating,
+                summary: "\(tag) · \(description) across \(logged.count) logged days"
             ))
         }
-
         return impacts.sorted { abs($0.nextDayRecoveryDelta ?? 0) > abs($1.nextDayRecoveryDelta ?? 0) }
     }
 

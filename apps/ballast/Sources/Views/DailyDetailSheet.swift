@@ -43,6 +43,16 @@ struct DailyDetailSheet: View {
                 LabeledContent("Confidence", value: recovery.confidence.rawValue.capitalized)
             }
             LabeledContent("Baseline", value: "\(cockpit.baselineDaysUsed) days")
+            if let references = cockpit.vitalsBaselines, references.contains(where: { $0.withheldCount > 0 }) {
+                DisclosureGroup("Readings held out") {
+                    ForEach(references.filter { $0.withheldCount > 0 }) { reference in
+                        LabeledContent(metricName(reference.metric),
+                                       value: "\(reference.withheldCount) of \(reference.sampleCount + reference.withheldCount)")
+                    }
+                    Text("Pending and temporary changes stay in your history and alerts.")
+                        .font(.footnote).foregroundStyle(.secondary)
+                }
+            }
             if let explanation {
                 Text(explanation.headline).font(.subheadline)
             } else if cockpit.recovery == nil {
@@ -136,6 +146,7 @@ struct DailyDetailSheet: View {
 
     private func metricName(_ metric: String) -> String {
         switch metric {
+        case "hrv_native_rmssd": "HRV (native RMSSD)"
         case "hrv_rmssd": "HRV (RMSSD)"
         case "hrv_sdnn": "HRV (SDNN)"
         case "spo2": "Blood oxygen"

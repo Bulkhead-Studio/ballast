@@ -7,6 +7,7 @@
 
 import Foundation
 import BulkheadCore
+import BulkheadSignals
 #if canImport(HealthKit)
 import HealthKit
 import WorkoutKit
@@ -60,12 +61,65 @@ public struct HealthKitTelemetryMetadata: Equatable, Sendable {
     }
 }
 
+/// Keep the two streams separate. Only the latest measured daily values may reach webhooks.
+public struct DailyHealthBatch: Sendable {
+    public let summaries: [DailyHealthSummary]
+    public let bodyTrends: BodyTrendSnapshot
+
+    public init(summaries: [DailyHealthSummary], bodyTrends: BodyTrendSnapshot) {
+        self.summaries = summaries
+        self.bodyTrends = bodyTrends
+    }
+}
+
+/// Tare trends join readings to a weight. The daily timeline keeps each metric's own latest
+/// value, including measurements from a source that does not supply weight.
+struct BodyArchiveRead {
+    let trends: BodyTrendSnapshot
+    private let latest: [Date: [HealthMetricKind: NormalizedBodySample]]
+
+    init(weights: [NormalizedBodySample], fats: [NormalizedBodySample], bmis: [NormalizedBodySample],
+         leans: [NormalizedBodySample], waists: [NormalizedBodySample], calendar: Calendar,
+         dailyStart: Date, generatedAt: Date, enabled: Bool) {
+        trends = BodyTrendSnapshot.analyze(weights: weights, fats: fats, bmis: bmis, leans: leans,
+                                           waists: waists, calendar: calendar, generatedAt: generatedAt, enabled: enabled)
+        var latest: [Date: [HealthMetricKind: NormalizedBodySample]] = [:]
+        let streams: [(HealthMetricKind, [NormalizedBodySample])] = [
+            (.weight, weights), (.bodyFatPercentage, fats), (.bmi, bmis), (.leanBodyMass, leans),
+            (.waistCircumference, waists)
+        ]
+        for (metric, samples) in streams {
+            for sample in samples where sample.startDate >= dailyStart {
+                let day = calendar.startOfDay(for: sample.startDate)
+                if let previous = latest[day]?[metric],
+                   previous.startDate > sample.startDate ||
+                   (previous.startDate == sample.startDate && previous.uuid < sample.uuid) { continue }
+                latest[day, default: [:]][metric] = sample
+            }
+        }
+        self.latest = latest
+    }
+
+    func measured(on dayStart: Date) -> BodyCompositionSummary? {
+        guard let values = latest[dayStart] else { return nil }
+        return BodyCompositionSummary(
+            weightKg: values[.weight]?.value,
+            bodyFatPercent: values[.bodyFatPercentage]?.value,
+            bmi: values[.bmi]?.value,
+            leanBodyMassKg: values[.leanBodyMass]?.value,
+            waistCircumferenceCm: values[.waistCircumference]?.value,
+            measuredAt: values[.weight]?.startDate,
+            sourceName: values[.weight]?.sourceName
+        )
+    }
+}
+
 public protocol HealthKitDataSource: Sendable {
     func isHealthDataAvailable() -> Bool
     func requestReadAuthorization() async throws
-    func enableBackgroundObservers(onChange: @escaping @Sendable () -> Void) async throws -> Bool
+    func enableBackgroundObservers(onChange: @escaping @Sendable () async -> Void) async throws -> Bool
     func fetchWorkoutDeltas(anchorData: Data?) async throws -> WorkoutDeltaBatch
-    func fetchDailySummaries(days: Int, referenceDate: Date) async throws -> [DailyHealthSummary]
+    func fetchDailyHistory(days: Int, referenceDate: Date, bodyOutlierDiscovery: Bool) async throws -> DailyHealthBatch
     func fetchMedications(doseLookbackDays: Int, referenceDate: Date) async throws -> MedicationsSnapshot?
     func fetchTelemetryMetadata(referenceDate: Date) async -> HealthKitTelemetryMetadata
     func requestMedicationPerObjectAuthorization() async throws
@@ -114,6 +168,8 @@ public actor HealthDeltaSyncEngine {
     private var backgroundDeliveryEnabled = false
     private var cloudKitSubscriptionActive = false
     private var isSyncing = false
+    private var pendingObservers: [CheckedContinuation<Void, Never>] = []
+    private var observerDidSync: (@Sendable () async -> Void)?
     private var waitingConnections: [CheckedContinuation<Void, Never>] = []
 
     public init(
@@ -154,17 +210,56 @@ public actor HealthDeltaSyncEngine {
         try Task.checkCancellation()
         isSyncing = true
         defer { finishSync() }
-        backgroundDeliveryEnabled = try await dataSource.enableBackgroundObservers { [weak self] in
-            guard let self else { return }
-            Task {
-                _ = await self.syncNow(dailyLookbackDays: 3, preferBackgroundWebhook: true)
-            }
-        }
+        try await installObservers()
         return await performSync(dailyLookbackDays: Self.defaultInitialBackfillDays,
                                  preferBackgroundWebhook: false, now: Date())
     }
 
+    /// HealthKit observer queries live for one process. A device-local anchor lets upgrades
+    /// resume the five body streams without opening consent on launch or trusting iCloud state.
+    public func resumeObserversIfConnected(onSync: (@Sendable () async -> Void)? = nil) async {
+        observerDidSync = onSync
+        guard dataSource.isHealthDataAvailable(),
+              (try? anchorStore.loadAnchorData(forKey: Self.workoutAnchorKey)) != nil,
+              !isSyncing else { return }
+        try? await installObservers()
+    }
+
+    private func installObservers() async throws {
+        backgroundDeliveryEnabled = try await dataSource.enableBackgroundObservers { [weak self] in
+            await self?.observedChange()
+        }
+    }
+
+    // One follow-up read covers every arrival during the previous pass. The caller
+    // acknowledges only the batch whose read has finished, even on a locked phone.
+    private func observedChange() async {
+        await withCheckedContinuation { completion in
+            pendingObservers.append(completion)
+            if !isSyncing { startObserverBatch() }
+        }
+    }
+
+    private func startObserverBatch() {
+        isSyncing = true
+        Task {
+            let batch = pendingObservers
+            pendingObservers.removeAll()
+            _ = await performSync(dailyLookbackDays: Self.defaultIncrementalBackgroundDays,
+                                  preferBackgroundWebhook: true, now: Date())
+            for observer in batch { observer.resume() }
+            if pendingObservers.isEmpty, let observerDidSync {
+                Task { await observerDidSync() }
+            }
+            finishSync()
+        }
+    }
+
     private func finishSync() {
+        if !pendingObservers.isEmpty {
+            startObserverBatch()
+            return
+        }
         isSyncing = false
         let waiting = waitingConnections
         waitingConnections.removeAll()
@@ -251,13 +346,17 @@ public actor HealthDeltaSyncEngine {
                 }
             }
 
-            let dailySummaries = try await dataSource.fetchDailySummaries(
-                days: resolvedLookbackDays,
-                referenceDate: now
+            let history = try await dataSource.fetchDailyHistory(
+                days: resolvedLookbackDays, referenceDate: now,
+                bodyOutlierDiscovery: try containerStore.loadConfig()?.bodyOutlierDiscovery ?? false
             )
+            try Task.checkCancellation()
+            let dailySummaries = history.summaries
             for summary in dailySummaries {
                 try containerStore.saveDailySummary(summary)
             }
+            // An empty authorized result must also replace the previous archive after deletion.
+            try containerStore.saveBodyTrends(history.bodyTrends)
 
             if let meds = try? await dataSource.fetchMedications(doseLookbackDays: 30, referenceDate: now) {
                 try? containerStore.saveMedicationsSnapshot(meds)
@@ -401,7 +500,7 @@ public final class LiveHealthKitDataSource: HealthKitDataSource, @unchecked Send
         #endif
     }
 
-    public func enableBackgroundObservers(onChange: @escaping @Sendable () -> Void) async throws -> Bool {
+    public func enableBackgroundObservers(onChange: @escaping @Sendable () async -> Void) async throws -> Bool {
         guard HKHealthStore.isHealthDataAvailable() else {
             throw HealthSyncError.healthKitUnavailable
         }
@@ -418,9 +517,13 @@ public final class LiveHealthKitDataSource: HealthKitDataSource, @unchecked Send
         var enabledAny = false
         for (sampleType, frequency) in BallastHealthKitPermissions.observedSampleTypes() {
             let query = HKObserverQuery(sampleType: sampleType, predicate: nil) { _, completionHandler, error in
-                defer { completionHandler() }
-                if error != nil { return }
-                onChange()
+                guard error == nil else { completionHandler(); return }
+                // HealthKit supplies an escaping, unannotated block. Only this task owns it.
+                nonisolated(unsafe) let finish = completionHandler
+                Task {
+                    await onChange()
+                    finish()
+                }
             }
             store.execute(query)
             lock.withLock { observerQueries.append(query) }
@@ -578,7 +681,7 @@ public final class LiveHealthKitDataSource: HealthKitDataSource, @unchecked Send
         }
     }
 
-    public func fetchDailySummaries(days: Int, referenceDate: Date) async throws -> [DailyHealthSummary] {
+    public func fetchDailyHistory(days: Int, referenceDate: Date, bodyOutlierDiscovery: Bool) async throws -> DailyHealthBatch {
         guard HKHealthStore.isHealthDataAvailable() else {
             throw HealthSyncError.healthKitUnavailable
         }
@@ -588,11 +691,23 @@ public final class LiveHealthKitDataSource: HealthKitDataSource, @unchecked Send
         let startWindow = calendar.date(byAdding: .day, value: -(max(1, days) - 1), to: todayStart) ?? todayStart
         let endWindow = calendar.date(byAdding: .day, value: 1, to: todayStart) ?? referenceDate
 
+        // The body filter needs the entire authorized archive, even on a three-day observer wake.
+        async let weights = queryBodySamples(.weight)
+        async let fats = queryBodySamples(.bodyFatPercentage)
+        async let bmis = queryBodySamples(.bmi)
+        async let leans = queryBodySamples(.leanBodyMass)
+        async let waists = queryBodySamples(.waistCircumference)
+        let body = try await BodyArchiveRead(
+            weights: weights, fats: fats, bmis: bmis, leans: leans, waists: waists, calendar: calendar,
+            dailyStart: startWindow, generatedAt: referenceDate, enabled: bodyOutlierDiscovery
+        )
+
         let sleepByNight = (try? await querySleepByNight(from: startWindow.addingTimeInterval(-12 * 3600), to: endWindow)) ?? [:]
         let menstrualDays = (try? await queryMenstrualFlowDays(from: startWindow.addingTimeInterval(-21 * 86400), to: endWindow)) ?? []
 
         var summaries: [DailyHealthSummary] = []
         for offset in 0..<max(1, days) {
+            try Task.checkCancellation()
             guard let dayStart = calendar.date(byAdding: .day, value: -offset, to: todayStart),
                   let dayEnd = calendar.date(byAdding: .day, value: 1, to: dayStart) else {
                 continue
@@ -626,12 +741,6 @@ public final class LiveHealthKitDataSource: HealthKitDataSource, @unchecked Send
             async let basalKcal = queryCumulativeSum(.basalEnergy, start: dayStart, end: dayEnd)
             async let exerciseMin = queryCumulativeSum(.exerciseTime, start: dayStart, end: dayEnd)
             async let distanceM = queryCumulativeSum(.distance, start: dayStart, end: dayEnd)
-
-            async let weightSample = queryLatestSampleWithMetadata(.weight, start: dayStart, end: dayEnd)
-            async let fatPct = queryLatestSample(.bodyFatPercentage, start: dayStart, end: dayEnd)
-            async let bmi = queryLatestSample(.bmi, start: dayStart, end: dayEnd)
-            async let leanMass = queryLatestSample(.leanBodyMass, start: dayStart, end: dayEnd)
-            async let waistCm = queryLatestSample(.waistCircumference, start: dayStart, end: dayEnd)
 
             async let dietEnergy = queryCumulativeSum(.dietaryEnergy, start: dayStart, end: dayEnd)
             async let dietProtein = queryCumulativeSum(.dietaryProtein, start: dayStart, end: dayEnd)
@@ -671,17 +780,6 @@ public final class LiveHealthKitDataSource: HealthKitDataSource, @unchecked Send
                 standHours: nil
             )
 
-            let latestWeight = await weightSample
-            let bodyComp = BodyCompositionSummary(
-                weightKg: latestWeight?.value,
-                bodyFatPercent: (await fatPct).map { $0 * 100.0 },
-                bmi: await bmi,
-                leanBodyMassKg: await leanMass,
-                waistCircumferenceCm: await waistCm,
-                measuredAt: latestWeight?.date,
-                sourceName: latestWeight?.source
-            )
-
             let nutrition = NutritionSummary(
                 energyKcal: await dietEnergy,
                 proteinGrams: await dietProtein,
@@ -697,13 +795,13 @@ public final class LiveHealthKitDataSource: HealthKitDataSource, @unchecked Send
                 sleep: enrichedSleep,
                 recovery: recovery.isEmpty ? nil : recovery,
                 activity: activity.isEmpty ? nil : activity,
-                bodyComposition: bodyComp.isEmpty ? nil : bodyComp,
+                bodyComposition: body.measured(on: dayStart),
                 nutrition: nutrition.isEmpty ? nil : nutrition
             )
             summaries.append(summary)
         }
 
-        return summaries
+        return DailyHealthBatch(summaries: summaries, bodyTrends: body.trends)
     }
 
     // MARK: - Anchored Workout Extraction (HKWorkout.workoutActivities + Events + Running Dynamics)
@@ -924,15 +1022,27 @@ public final class LiveHealthKitDataSource: HealthKitDataSource, @unchecked Send
         return stats.averageQuantity()?.doubleValue(for: metric.unit)
     }
 
-    private func queryLatestSample(_ metric: HealthMetricKind, start: Date, end: Date) async -> Double? {
-        await queryLatestSampleWithMetadata(metric, start: start, end: end)?.value
+    private func queryBodySamples(_ metric: HealthMetricKind) async throws -> [NormalizedBodySample] {
+        guard let type = metric.quantityType else { throw HealthSyncError.healthKitUnavailable }
+        let descriptor = HKSampleQueryDescriptor(
+            predicates: [.quantitySample(type: type, predicate: nil)], sortDescriptors: [], limit: nil
+        )
+        let samples = try await descriptor.result(for: store)
+        let unit = metric.unit
+        let scale = metric == .bodyFatPercentage ? 100.0 : 1.0
+        return try samples.map { sample in
+            try Task.checkCancellation()
+            let source = sample.sourceRevision.source
+            return NormalizedBodySample(
+                uuid: sample.uuid, startDate: sample.startDate,
+                value: sample.quantity.doubleValue(for: unit) * scale,
+                sourceName: source.name, sourceBundleID: source.bundleIdentifier,
+                externalUUID: sample.metadata?[HKMetadataKeyExternalUUID] as? String
+            )
+        }
     }
 
-    private func queryLatestSampleWithMetadata(
-        _ metric: HealthMetricKind,
-        start: Date,
-        end: Date
-    ) async -> (value: Double, date: Date, source: String)? {
+    private func queryLatestSample(_ metric: HealthMetricKind, start: Date, end: Date) async -> Double? {
         guard let qt = metric.quantityType else { return nil }
         let predicate = HKQuery.predicateForSamples(withStart: start, end: end, options: .strictStartDate)
         let descriptor = HKSampleQueryDescriptor(
@@ -941,7 +1051,7 @@ public final class LiveHealthKitDataSource: HealthKitDataSource, @unchecked Send
             limit: 1
         )
         guard let sample = try? await descriptor.result(for: store).first else { return nil }
-        return (sample.quantity.doubleValue(for: metric.unit), sample.startDate, sample.sourceRevision.source.name)
+        return sample.quantity.doubleValue(for: metric.unit)
     }
 
     private func queryNocturnalHRV(

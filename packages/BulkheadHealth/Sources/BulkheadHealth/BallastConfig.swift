@@ -68,6 +68,8 @@ public struct BallastConfig: Codable, Equatable, Sendable {
     public var sleepGoalHours: Double
     public var maxHeartRateBPM: Double?
     public var preferredSleepSource: String?
+    public var bodyOutlierDiscovery: Bool
+    public var vitalsOutlierDiscovery: Bool
     public var allowRawMacroWriteAlongsideGram: Bool
     public var updatedAt: Date
 
@@ -78,6 +80,8 @@ public struct BallastConfig: Codable, Equatable, Sendable {
         sleepGoalHours: Double = 7.5,
         maxHeartRateBPM: Double? = nil,
         preferredSleepSource: String? = nil,
+        bodyOutlierDiscovery: Bool = false,
+        vitalsOutlierDiscovery: Bool = false,
         allowRawMacroWriteAlongsideGram: Bool = false,
         updatedAt: Date = Date()
     ) {
@@ -87,6 +91,8 @@ public struct BallastConfig: Codable, Equatable, Sendable {
         self.sleepGoalHours = max(4.0, min(12.0, sleepGoalHours))
         self.maxHeartRateBPM = maxHeartRateBPM.map { max(130.0, min(225.0, $0)) }
         self.preferredSleepSource = preferredSleepSource
+        self.bodyOutlierDiscovery = bodyOutlierDiscovery
+        self.vitalsOutlierDiscovery = vitalsOutlierDiscovery
         self.allowRawMacroWriteAlongsideGram = allowRawMacroWriteAlongsideGram
         self.updatedAt = updatedAt
     }
@@ -99,6 +105,8 @@ public struct BallastConfig: Codable, Equatable, Sendable {
         sleepGoalHours = max(4.0, min(12.0, try c.decodeIfPresent(Double.self, forKey: .sleepGoalHours) ?? 7.5))
         maxHeartRateBPM = (try c.decodeIfPresent(Double.self, forKey: .maxHeartRateBPM)).map { max(130.0, min(225.0, $0)) }
         preferredSleepSource = try c.decodeIfPresent(String.self, forKey: .preferredSleepSource)
+        bodyOutlierDiscovery = try c.decodeIfPresent(Bool.self, forKey: .bodyOutlierDiscovery) ?? false
+        vitalsOutlierDiscovery = try c.decodeIfPresent(Bool.self, forKey: .vitalsOutlierDiscovery) ?? false
         allowRawMacroWriteAlongsideGram = try c.decodeIfPresent(Bool.self, forKey: .allowRawMacroWriteAlongsideGram) ?? false
         updatedAt = try c.decodeIfPresent(Date.self, forKey: .updatedAt) ?? Date()
     }
@@ -118,6 +126,8 @@ public struct BallastConfig: Codable, Equatable, Sendable {
             let trimmed = v.trimmingCharacters(in: .whitespacesAndNewlines)
             next.preferredSleepSource = trimmed.isEmpty ? nil : trimmed
         }
+        if let v = patch.bodyOutlierDiscovery { next.bodyOutlierDiscovery = v }
+        if let v = patch.vitalsOutlierDiscovery { next.vitalsOutlierDiscovery = v }
         if let v = patch.allowRawMacroWriteAlongsideGram { next.allowRawMacroWriteAlongsideGram = v }
         next.updatedAt = now
         return next
@@ -135,6 +145,8 @@ public struct BallastConfigPatch: Codable, Equatable, Sendable {
     public var sleepGoalHours: Double?
     public var maxHeartRateBPM: Double?
     public var preferredSleepSource: String?
+    public var bodyOutlierDiscovery: Bool?
+    public var vitalsOutlierDiscovery: Bool?
     public var allowRawMacroWriteAlongsideGram: Bool?
 
     public init(
@@ -148,6 +160,8 @@ public struct BallastConfigPatch: Codable, Equatable, Sendable {
         sleepGoalHours: Double? = nil,
         maxHeartRateBPM: Double? = nil,
         preferredSleepSource: String? = nil,
+        bodyOutlierDiscovery: Bool? = nil,
+        vitalsOutlierDiscovery: Bool? = nil,
         allowRawMacroWriteAlongsideGram: Bool? = nil
     ) {
         self.journalScope = journalScope
@@ -160,6 +174,8 @@ public struct BallastConfigPatch: Codable, Equatable, Sendable {
         self.sleepGoalHours = sleepGoalHours
         self.maxHeartRateBPM = maxHeartRateBPM
         self.preferredSleepSource = preferredSleepSource
+        self.bodyOutlierDiscovery = bodyOutlierDiscovery
+        self.vitalsOutlierDiscovery = vitalsOutlierDiscovery
         self.allowRawMacroWriteAlongsideGram = allowRawMacroWriteAlongsideGram
     }
 }
