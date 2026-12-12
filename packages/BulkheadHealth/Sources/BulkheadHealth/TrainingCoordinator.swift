@@ -17,6 +17,7 @@ public actor WorkoutInboxProcessor {
         case review(UUID, String, Bool)
         case undo(Int)
         case grant(TrainingGrant?)
+        case statusAccess(String, Bool)
         case claim
     }
 
@@ -41,6 +42,11 @@ public actor WorkoutInboxProcessor {
 
     public func setGrant(_ grant: TrainingGrant?) async throws {
         _ = try await perform(.grant(grant), now: Date())
+    }
+
+    /// Allow one agent to check its own change status for 24 hours, or revoke access.
+    public func setStatusAccess(agentID: String, allowed: Bool, now: Date = Date()) async throws {
+        _ = try await perform(.statusAccess(agentID, allowed), now: now)
     }
 
     public func revert(baseRevision: Int) async throws {
@@ -68,9 +74,35 @@ public actor WorkoutInboxProcessor {
         if case .claim = command {
             calendar.ownerID = deviceID
             calendar.grant = nil
+            calendar.statusAccessGrantedAt = nil
             calendar.revision += 1
         } else if let owner = calendar.ownerID, owner != deviceID {
             throw TrainingError.conflict("owner", "Another iPhone manages this schedule. Change the device in Training Options.")
+        }
+        // INVARIANT: Changing read permission never processes a proposal or schedules a workout.
+        if case .statusAccess(let agentID, let allowed) = command {
+            guard let deviceID, TrainingCalendar.validAgentID(agentID) else {
+                throw TrainingError.invalid("agentID", "Choose a valid Telegraph agent on the managing iPhone.")
+            }
+            let active = calendar.statusExpirations(now: now)
+            var grants = (calendar.statusAccessGrantedAt ?? [:]).filter { active[$0.key] != nil }
+            if allowed {
+                if let config = try router.store.loadConfig() {
+                    guard config.scopes.telegraphMCP else {
+                        throw TrainingError.invalid("access", "Enable Telegraph in Ballast Settings.")
+                    }
+                } else {
+                    // Persist the phone's initial switch value. A Mac without a synced config must deny access.
+                    try router.store.saveConfig(BallastConfig())
+                }
+                grants[agentID] = now
+            } else {
+                grants.removeValue(forKey: agentID)
+            }
+            calendar.statusAccessGrantedAt = grants.isEmpty ? nil : grants
+            calendar.ownerID = deviceID
+            try router.persist(calendar)
+            return InboxSyncReport()
         }
         let old = try router.store.loadPlannedWorkouts(status: nil)
         for plan in old where !calendar.entries.contains(where: { $0.id == plan.id }) {
@@ -112,7 +144,7 @@ public actor WorkoutInboxProcessor {
                 }
             }
             calendar.grant = grant
-        case .sync, .claim: break
+        case .sync, .claim, .statusAccess: break
         }
 
         var resolved: [UUID] = []

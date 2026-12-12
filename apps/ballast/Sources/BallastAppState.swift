@@ -348,6 +348,11 @@ final class BallastAppState {
         await readTraining()
     }
 
+    func changeStatusAccess(for agent: String, allowed: Bool) async throws {
+        try await inboxProcessor.setStatusAccess(agentID: agent, allowed: allowed)
+        await readTraining()
+    }
+
     func changeDelegation(_ grant: TrainingGrant?) async throws {
         try await inboxProcessor.setGrant(grant)
         await readTraining()

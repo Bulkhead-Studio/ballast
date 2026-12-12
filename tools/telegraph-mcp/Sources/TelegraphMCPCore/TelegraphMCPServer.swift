@@ -46,8 +46,10 @@ public struct MCPResponse: Codable, Equatable, Sendable {
 
 public actor TelegraphMCPServer {
     public static let serverName = "telegraph-mcp"
-    public static let serverVersion = "0.4.0"
+    public static let serverVersion = "0.5.1"
     public static let protocolVersion = "2025-11-25"
+
+    static let versions = ["2025-03-26", "2025-06-18", protocolVersion]
 
     let router: BallastCommandRouter
     let agentID: String
@@ -83,16 +85,26 @@ public actor TelegraphMCPServer {
     }
 
     public func handle(_ request: MCPRequest) async -> MCPResponse? {
+        await dispatch(request, privateHTTP: false)
+    }
+
+    func handlePrivate(_ request: MCPRequest) async -> MCPResponse? {
+        await dispatch(request, privateHTTP: true)
+    }
+
+    private func dispatch(_ request: MCPRequest, privateHTTP: Bool) async -> MCPResponse? {
         guard let requestID = request.id else {
             return nil
         }
 
+        if privateHTTP && request.method != "initialize" && request.method != "ping" {
+            return statusResponse(request, id: requestID)
+        }
         switch request.method {
         case "initialize":
             let requested = request.params?.objectValue?["protocolVersion"]?.stringValue ?? ""
-            let supported = ["2025-03-26", "2025-06-18", Self.protocolVersion]
             return MCPResponse(id: requestID, result: .object([
-                "protocolVersion": .string(supported.contains(requested) ? requested : Self.protocolVersion),
+                "protocolVersion": .string(Self.versions.contains(requested) ? requested : Self.protocolVersion),
                 "capabilities": .object([
                     "tools": .object(["listChanged": .bool(false)])
                 ]),

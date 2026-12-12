@@ -85,6 +85,14 @@ extension BallastCommandRouter {
         return try trainingRequests().filter { $0.agentID == agentID }.map(\.batch)
     }
 
+    /// Re-read both synced decisions for every HTTP lookup, including discovery.
+    public func canReadChangeStatus(agentID: String, now: Date = Date()) -> Bool {
+        guard TrainingCalendar.validAgentID(agentID),
+              (try? store.loadConfig()?.scopes.telegraphMCP) == true,
+              let calendar = try? trainingCalendar(), calendar.ownerID != nil else { return false }
+        return calendar.statusExpirations(now: now)[agentID] != nil
+    }
+
     public func trainingReceipt(id: UUID, agentID: String) throws -> TrainingReceipt? {
         try checkAccess(agentID)
         if let receipt = try trainingCalendar().receipts.first(where: { $0.id == id }) {

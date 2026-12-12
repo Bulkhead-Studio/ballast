@@ -218,3 +218,68 @@ private struct OfflineWatch: WatchWorkoutScheduling {
         return try WorkoutPlanBuilder.buildWorkoutPlan(from: planned)
     }
 }
+
+@Test func privateHTTPOnlyReturnsTheCallersDecision() async throws {
+    let dir = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+    defer { try? FileManager.default.removeItem(at: dir) }
+    let store = CoordinatedContainerFileStore(rootURL: dir)
+    let router = BallastCommandRouter(store: store)
+    let phone = WorkoutInboxProcessor(store: store, scheduler: OfflineWatch(), deviceID: UUID())
+    let a = TelegraphMCPServer(store: store, agentID: "first")
+    let b = TelegraphMCPServer(store: store, agentID: "second")
+    let tool = "get_training_change_status"
+    func proposed(_ agent: String) async throws -> TrainingReceipt {
+        let program = TrainingProgram(name: "Private title", startDay: "2027-03-08", timeZone: "UTC", weeks: 1)
+        let batch = TrainingBatch(id: UUID(), baseRevision: 0, actions: [.program(program)])
+        let preview = try router.trainingPreview(batch, agentID: agent)
+        return try await router.submitTraining(batch, digest: preview.digest, agentID: agent)
+    }
+    let first = try await proposed("first")
+    let second = try await proposed("second")
+    func send(_ server: TelegraphMCPServer, _ params: String? = nil) async throws -> MCPResponse {
+        let method = params == nil ? "tools/list" : "tools/call"
+        let body = #"{"jsonrpc":"2.0","id":3,"method":"\#(method)","params":\#(params ?? "{}")}"#
+        let request = try JSONDecoder().decode(MCPRequest.self, from: Data(body.utf8))
+        return try #require(await server.handlePrivate(request))
+    }
+    func lookup(_ id: UUID) -> String {
+        #"{"name":"get_training_change_status","arguments":{"change_id":"\#(id)"}}"#
+    }
+    func names(_ server: TelegraphMCPServer) async throws -> [String] {
+        let tools = try #require(try await send(server).result?.objectValue?["tools"]?.arrayValue)
+        return try tools.map { try #require($0.objectValue?["name"]?.stringValue) }
+    }
+    func status(_ server: TelegraphMCPServer, _ id: UUID, _ value: String) async throws {
+        let result = try #require(try await send(server, lookup(id)).result?.objectValue)
+        let object = JSONValue.object(["status": .string(value)])
+        #expect(result["structuredContent"] == object)
+        let text = try #require(result["content"]?.arrayValue?.first?.objectValue?["text"]?.stringValue)
+        #expect(try JSONDecoder().decode(JSONValue.self, from: Data(text.utf8)) == object)
+    }
+    #expect(try await names(a).isEmpty)
+    try await phone.setStatusAccess(agentID: "first", allowed: true)
+    #expect(try await names(a) == [tool])
+    #expect(try await names(b).isEmpty)
+    #expect(try await send(b, lookup(second.id)).error != nil)
+    try await status(a, first.id, "queued")
+    try await phone.setStatusAccess(agentID: "second", allowed: true)
+    let unknown = try await send(a, lookup(UUID()))
+    #expect(unknown.result?.objectValue?["isError"] == .bool(true))
+    #expect(try await send(a, lookup(second.id)) == unknown)
+    #expect(try await send(a, #"{"name":"get_training_change_status","arguments":{"agent_id":"second","change_id":"\#(second.id)"}}"#).error != nil)
+    for name in ["get_training_program", "get_daily_summary", "apply_training_change", "set_ballast_config"] {
+        #expect(try await send(a, #"{"name":"\#(name)","arguments":{}}"#).error != nil)
+    }
+    try await phone.review(second.id, digest: second.digest, approve: false)
+    try await phone.review(first.id, digest: first.digest, approve: true)
+    try await status(a, first.id, "accepted")
+    try await status(b, second.id, "rejected")
+    #expect(try await send(a, lookup(second.id)) == unknown)
+    try await phone.setStatusAccess(agentID: "first", allowed: false)
+    #expect(try await names(a).isEmpty)
+    #expect(try await send(a, lookup(first.id)).error != nil)
+    try await status(b, second.id, "rejected")
+    _ = try router.updateConfig(.init(telegraphMCPScope: false))
+    #expect(try await names(b).isEmpty)
+    #expect(try await send(b, lookup(second.id)).error != nil)
+}

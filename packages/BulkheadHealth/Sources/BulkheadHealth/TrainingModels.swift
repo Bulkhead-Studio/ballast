@@ -323,6 +323,20 @@ public struct TrainingCalendar: Codable, Equatable, Sendable {
     public internal(set) var authorization: String?
     public internal(set) var receipts: [TrainingReceipt] = []
     public internal(set) var grant: TrainingGrant?
+    // An absent field in older calendars grants no HTTP access.
+    var statusAccessGrantedAt: [String: Date]?
+
+    public static func validAgentID(_ id: String) -> Bool {
+        id.wholeMatch(of: /[a-zA-Z0-9._-]{1,64}/) != nil
+    }
+
+    public func statusExpirations(now: Date = Date()) -> [String: Date] {
+        (statusAccessGrantedAt ?? [:]).compactMapValues { start in
+            let end = start.addingTimeInterval(24 * 3600)
+            return start <= now && now < end ? end : nil
+        }
+    }
+
     public var canUndo: Bool { undo?.revision == revision }
     public internal(set) var ownerID: UUID?
     var undo: TrainingUndo?

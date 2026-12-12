@@ -79,3 +79,9 @@ Append-only ledger of *why* and *what was rejected* across **Bulkhead Studio** (
 **Journal associations follow classification.** Compare prior-day check-ins and Gram meal days only after the weight series is classified. Exclude unresolved changes and require three usable pairs per group. A missing check-in cannot serve as a negative weight example. Using tags to remove readings would bake the association into the result. [MCP tests](tools/telegraph-mcp/Tests/TelegraphMCPTests/SignalsTests.swift) exercise scope changes and both discovery modes.
 
 **Finish each observer delivery after its read.** [HealthKit observers](https://developer.apple.com/documentation/healthkit/executing-observer-queries) can wake Ballast for multiple samples from one weigh-in. The [sync engine](packages/BulkheadHealth/Sources/BulkheadHealth/HealthDeltaSyncEngine.swift) groups arrivals during a read into a follow-up pass. Acknowledging them immediately risks losing the last measurement.
+
+## Private Telegraph change status
+
+**2026-12-12.** Keep the Swift server independent of any notes vault. [Private HTTP](tools/telegraph-mcp/Sources/TelegraphMCPCore/PrivateEndpoint.swift) uses Tailscale Serve, one loopback process per agent and a revocable local credential. An authenticated call can reach only [change status](tools/telegraph-mcp/Sources/TelegraphMCPCore/StatusTool.swift). Sharing the full stdio dispatcher or a notes OAuth grant would conflate independent permissions.
+
+The [calendar owner](packages/BulkheadHealth/Sources/BulkheadHealth/TrainingCoordinator.swift) grants up to 24 hours per agent. Changing read access leaves pending decisions, edit delegation, calendar revision and Watch scheduling alone. Changing the managing phone clears grants. The [two-agent test](tools/telegraph-mcp/Tests/TelegraphMCPTests/TrainingToolsTests.swift) covers both discovery and invocation. Public hosting and health disclosure require separate decisions.
