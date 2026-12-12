@@ -11,6 +11,37 @@ enum TareTab: String, Hashable {
     case history
 }
 
+struct OutlierPillSnapshot {
+    let date: Date
+    let info: PointOutlierInfo
+    let version: Int
+    let expires: Date
+    let midnight: Date
+
+    init?(analysis: MetricTrendAnalysis, version: Int, calendar: Calendar = .current) {
+        guard let date = analysis.latestRawDate, let info = analysis.latestOutlier,
+              let midnight = calendar.dateInterval(of: .day, for: date)?.end else { return nil }
+        self.date = date
+        self.info = info
+        self.version = version
+        self.expires = date.addingTimeInterval(30 * 60)
+        self.midnight = midnight
+    }
+
+    func isCurrent(version: Int, latestSyncedAt: Date?) -> Bool {
+        self.version == version && date >= (latestSyncedAt ?? .distantPast)
+    }
+}
+
+extension PointOutlierInfo {
+    var pillStatus: String {
+        if confirmation == .manualOutlier { return "Marked outlier · Damped" }
+        let delta = ChartMetric.weight.formattedSignedDelta(residual)
+        let suffix = dampingWeight < 0.99 ? "· Damped" : "vs trend"
+        return "\(delta) \(kind == .dip ? "dip" : "spike") \(suffix)"
+    }
+}
+
 struct ContentView: View {
     @Environment(ScaleEngine.self) private var engine
     @Environment(\.colorScheme) private var colorScheme
@@ -26,14 +57,17 @@ struct ContentView: View {
     @State private var showWelcomeSheet = false
 
     @State private var cachedWeightAnalysis: MetricTrendAnalysis = MetricTrendEngine.analyze([], metric: .weight)
+    @State private var cachedPill: OutlierPillSnapshot?
     @State private var cachedGoalProgress: GoalProgressSummary?
     @State private var cachedSparklineValues: [Double] = []
 
     private func refreshWeightSummary() {
         let analysis = engine.trendAnalysis(for: .weight)
         cachedWeightAnalysis = analysis
+        cachedPill = OutlierPillSnapshot(analysis: analysis, version: engine.archiveVersion)
         cachedGoalProgress = WeightGoalEngine.evaluate(goal: engine.weightGoal, analysis: analysis)
-        cachedSparklineValues = analysis.window(for: .thirtyDays).points.map(\.rollingAverage)
+        cachedSparklineValues = analysis.eligibleDayCount >= 2
+            ? analysis.window(for: .thirtyDays).points.map(\.rollingAverage) : []
     }
 
     private var displayedWeight: Double? {
@@ -225,6 +259,14 @@ struct ContentView: View {
                     heldReviewPill(newest: newestHeld, count: engine.heldWeighIns.count)
                         .padding(.top, 10)
                         .transition(.move(edge: .top).combined(with: .opacity))
+                } else if engine.phase != .measuring, let pill = cachedPill,
+                          pill.isCurrent(version: engine.archiveVersion, latestSyncedAt: engine.latestSyncedAt) {
+                    TimelineView(.explicit([pill.date, pill.expires, pill.midnight].sorted())) { context in
+                        if context.date >= pill.date && context.date < pill.midnight {
+                            outlierPill(date: pill.date, info: pill.info, recent: engine.phase == .synced || context.date < pill.expires)
+                                .padding(.top, 10)
+                        }
+                    }
                 }
 
                 Spacer(minLength: 16)
@@ -338,7 +380,7 @@ struct ContentView: View {
     // MARK: - Iconic Hero Liquid Glass Weight Dial
 
     private var heroDial: some View {
-        let trendKg = cachedWeightAnalysis.dailyPoints.count >= 2 ? cachedWeightAnalysis.latestPoint?.rollingAverage : nil
+        let trendKg = cachedWeightAnalysis.eligibleDayCount >= 2 ? cachedWeightAnalysis.latestEligiblePoint?.rollingAverage : nil
         let direction = cachedWeightAnalysis.overallDirection
 
         return ZStack {
@@ -617,7 +659,45 @@ struct ContentView: View {
         .accessibilityLabel("\(label) \(value), open trends")
     }
 
-    // MARK: - Held Weigh-In Review Pill
+    // MARK: - Weigh-In Actions
+
+    @ViewBuilder
+    private func outlierPill(date: Date, info: PointOutlierInfo, recent: Bool) -> some View {
+        if info.confirmation == .manualOutlier {
+            trendAction(info.pillStatus, action: "Undo", tint: BulkheadPalette.marineBrass, date: date, value: nil)
+        } else if info.isFlagged {
+            let dip = info.kind == .dip
+            trendAction(info.pillStatus, action: "Normal",
+                        tint: dip ? .cyan : BulkheadPalette.marineBrass, date: date, value: .normal)
+        } else if recent {
+            if info.confirmation == .manualNormal {
+                trendAction("Counted normal", action: "Auto", tint: .secondary, date: date, value: nil)
+            } else {
+                trendAction(nil, action: "Flag as outlier", tint: .secondary, date: date, value: .outlier)
+            }
+        }
+    }
+
+    private func trendAction(_ status: String?, action: String, tint: Color, date: Date,
+                             value: OutlierOverride?) -> some View {
+        Button {
+            engine.setOutlierOverride(value, for: date)
+        } label: {
+            HStack(spacing: 9) {
+                if let status {
+                    Text(status).monospacedDigit()
+                    Divider().frame(height: 13)
+                }
+                Text(action).foregroundStyle(tint).bold()
+            }
+            .font(.system(size: 13, weight: .medium, design: .rounded))
+            .padding(.horizontal, 14)
+            .padding(.vertical, 8)
+        }
+        .buttonStyle(.plain)
+        .glassEffect(.regular.tint(tint.opacity(0.12)).interactive(), in: .capsule)
+        .accessibilityHint("Applies to all measurements today")
+    }
 
     private func heldReviewPill(newest: HeldWeighIn, count: Int) -> some View {
         Button {

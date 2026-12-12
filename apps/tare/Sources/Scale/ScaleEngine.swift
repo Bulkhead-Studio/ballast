@@ -55,6 +55,11 @@ final class ScaleEngine: NSObject {
     private(set) var heldWeighIns: [HeldWeighIn]
     private(set) var baselineHistory: [BaselineWeightPoint]
     private(set) var weightGoal: WeightGoal
+    private(set) var outlierSettings: TrendOutlierSettings
+    private(set) var latestSyncedAt: Date?
+    @ObservationIgnored private var requestedOutlierSettings: TrendOutlierSettings
+    @ObservationIgnored private var recomputeGeneration: UInt64 = 0
+    @ObservationIgnored private(set) var trendRefresh: Task<Void, Never>?
     var pendingOpenHeldSheet: Bool = false
     var profile: UserProfile
 
@@ -112,12 +117,41 @@ final class ScaleEngine: NSObject {
 
     /// O(1) access to the pre-warmed MetricTrendAnalysis for any metric (populated off-main during archive reloads).
     func trendAnalysis(for metric: ChartMetric) -> MetricTrendAnalysis {
-        if let cached = cachedAnalyses[metric] {
-            return cached
+        // Before the first archive arrives only an empty placeholder is needed.
+        cachedAnalyses[metric] ?? MetricTrendEngine.analyze([], metric: metric, outlierSettings: outlierSettings)
+    }
+
+    func setRobustTrendsEnabled(_ enabled: Bool) {
+        updateOutlierSettings { $0.isEnabled = enabled }
+    }
+
+    func setOutlierOverride(_ override: OutlierOverride?, for date: Date) {
+        updateOutlierSettings { $0.manualOverrides[MetricTrendEngine.dayKey(for: date)] = override }
+    }
+
+    func clearAllOutlierOverrides() {
+        updateOutlierSettings { $0.manualOverrides.removeAll() }
+    }
+
+    private func updateOutlierSettings(_ edit: (inout TrendOutlierSettings) -> Void) {
+        // Rapid edits compose against the latest request while readers keep the last complete snapshot.
+        var settings = requestedOutlierSettings
+        edit(&settings)
+        guard settings != requestedOutlierSettings else { return }
+        requestedOutlierSettings = settings
+        health.saveOutlierSettings(settings)
+        recomputeGeneration &+= 1
+        trendRefresh?.cancel()
+        trendRefresh = Task { [weak self, entries = weighIns, settings, generation = recomputeGeneration] in
+            guard !Task.isCancelled else { return }
+            let analyses = await Task.detached(priority: .userInitiated) {
+                MetricTrendEngine.analyzeAll(entries, outlierSettings: settings)
+            }.value
+            guard let self, !Task.isCancelled, generation == self.recomputeGeneration else { return }
+            self.cachedAnalyses = analyses
+            self.outlierSettings = settings
+            self.archiveVersion &+= 1
         }
-        let computed = MetricTrendEngine.analyze(weighIns, metric: metric)
-        cachedAnalyses[metric] = computed
-        return computed
     }
 
     private nonisolated static func computeMonthIndex(for entries: [HealthWeighIn]) -> (keys: [Int], labels: [Int: String]) {
@@ -141,10 +175,19 @@ final class ScaleEngine: NSObject {
     private func applyArchiveSnapshot(
         entries: [HealthWeighIn],
         summary: HealthArchiveAudit,
-        analyses: [ChartMetric: MetricTrendAnalysis],
         monthKeys: [Int],
         monthLabels: [Int: String]
-    ) {
+    ) async {
+        // Settings may change during the Health query or calculation. Reuse the fetched rows.
+        var analyses: [ChartMetric: MetricTrendAnalysis]
+        var generation: UInt64
+        repeat {
+            generation = recomputeGeneration
+            analyses = await Task.detached(priority: .userInitiated) { [settings = requestedOutlierSettings] in
+                MetricTrendEngine.analyzeAll(entries, outlierSettings: settings)
+            }.value
+        } while generation != recomputeGeneration
+
         var foundWaist: (waistCm: Double, date: Date)?
         var foundFat: Double?
         for item in entries {
@@ -156,7 +199,13 @@ final class ScaleEngine: NSObject {
             }
             if foundWaist != nil && foundFat != nil { break }
         }
+        recomputeGeneration &+= 1
+        trendRefresh?.cancel()
         cachedAnalyses = analyses
+        outlierSettings = requestedOutlierSettings
+        if let latestSyncedAt, let newest = entries.first, newest.date >= latestSyncedAt {
+            self.latestSyncedAt = nil
+        }
         weighInMonthKeys = monthKeys
         monthLabelsByKey = monthLabels
         latestWaistEntry = foundWaist
@@ -216,6 +265,9 @@ final class ScaleEngine: NSObject {
         self.heldWeighIns = health.loadHeldWeighIns()
         self.baselineHistory = health.loadBaselineHistory()
         self.weightGoal = health.loadWeightGoal()
+        let settings = health.loadOutlierSettings()
+        self.outlierSettings = settings
+        self.requestedOutlierSettings = settings
         super.init()
 
         pruneExpiredHeldWeighIns()
@@ -258,11 +310,11 @@ final class ScaleEngine: NSObject {
         #if DEBUG
         let args = ProcessInfo.processInfo.arguments
         if args.contains("--ui-preview-850") {
-            loadDebugPreviewFixture(count: 850)
+            await loadDebugPreviewFixture(count: 850)
             return
         }
         if args.contains("--ui-preview-fixture") {
-            loadDebugPreviewFixture(count: 95)
+            await loadDebugPreviewFixture(count: 95)
             return
         }
         #endif
@@ -319,17 +371,13 @@ final class ScaleEngine: NSObject {
             needsFollowUpReload = false
             let currentProfile = profile
             let repo = health
-            let (entries, summary, analyses, monthIdx) = await Task.detached(priority: .userInitiated) {
+            let (entries, summary, monthIdx) = await Task.detached(priority: .userInitiated) {
                 let (entries, summary) = await repo.fetchArchive(profile: currentProfile)
-                let analyses = MetricTrendEngine.analyzeAll(entries)
-                let monthIdx = Self.computeMonthIndex(for: entries)
-                return (entries, summary, analyses, monthIdx)
+                return (entries, summary, Self.computeMonthIndex(for: entries))
             }.value
-
-            applyArchiveSnapshot(
+            await applyArchiveSnapshot(
                 entries: entries,
                 summary: summary,
-                analyses: analyses,
                 monthKeys: monthIdx.keys,
                 monthLabels: monthIdx.labels
             )
@@ -557,6 +605,7 @@ final class ScaleEngine: NSObject {
         heldWeighIns.removeAll { $0.id == current.id }
         health.saveHeldWeighIns(heldWeighIns)
         health.clearHeldNotifications(ids: [current.id])
+        latestSyncedAt = max(latestSyncedAt ?? current.date, current.date)
         syncCount += 1
 
         if UIApplication.shared.applicationState == .active {
@@ -1016,6 +1065,10 @@ final class ScaleEngine: NSObject {
                 receipts.insert(receipt, at: 0)
                 self.health.saveAutoSyncedReceipts(receipts)
             }
+            // A background save or coalesced reload may finish before its archive is visible.
+            if result.saved {
+                self.latestSyncedAt = max(self.latestSyncedAt ?? now, now)
+            }
             self.phase = result.saved ? .synced : .syncFailed
             self.health.notifySynced(pending, healthOK: result.saved)
 
@@ -1211,7 +1264,7 @@ extension ScaleEngine: CBPeripheralDelegate {
 extension ScaleEngine {
     /// Strictly in-memory synthetic dataset used only when launched with `--ui-preview-fixture` or `--ui-preview-850` for Simulator QA.
     /// Never writes to HealthKit or UserDefaults, and never runs on normal app launches.
-    func loadDebugPreviewFixture(count: Int = 95) {
+    func loadDebugPreviewFixture(count: Int = 95) async {
         let cal = Calendar.current
         let now = Date()
         let offsets: [Double] = [
@@ -1226,7 +1279,10 @@ extension ScaleEngine {
             guard let date = cal.date(byAdding: .day, value: -day, to: now) else { continue }
             let drift = min(Double(day) * 0.024, 11.5)
             let wave = day < offsets.count ? offsets[day] : (sin(Double(day) * 0.55) * 0.45 + 0.55)
-            let weight = 77.9 + drift * 0.6 + (day == 0 ? 0.0 : wave * 0.55)
+            let weekday = cal.component(.weekday, from: date)
+            let rhythm = [0.42, 0.60, 0.12, -0.08, -0.23, -0.38, 0.08][weekday - 1]
+            let spike = day == 4 || day == 18 ? 1.8 : 0.0
+            let weight = 77.9 + drift * 0.6 + wave * 0.25 + rhythm + spike
             let fat = 15.2 + min(Double(day) * 0.012, 6.5) + (day % 3 == 0 ? 0.15 : -0.1)
             let lean = weight * (1.0 - fat / 100.0)
             let bmi = weight / (1.78 * 1.78)
@@ -1262,12 +1318,10 @@ extension ScaleEngine {
             latestExternalFat: nil,
             fittedBaseline: nil
         )
-        let analyses = MetricTrendEngine.analyzeAll(synthetic)
         let monthIdx = Self.computeMonthIndex(for: synthetic)
-        applyArchiveSnapshot(
+        await applyArchiveSnapshot(
             entries: synthetic,
             summary: summary,
-            analyses: analyses,
             monthKeys: monthIdx.keys,
             monthLabels: monthIdx.labels
         )

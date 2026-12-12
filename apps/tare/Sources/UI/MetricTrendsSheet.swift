@@ -112,7 +112,7 @@ struct MetricTrendsSheet: View {
     }
 
     private var activeLatestPoint: MetricTrendPoint? {
-        if pageOffset > 0 {
+        if pageOffset > 0 || analysis.isRobustMode {
             return currentWindow.points.last
         }
         return analysis.latestPoint
@@ -316,6 +316,11 @@ struct MetricTrendsSheet: View {
                                 .padding(.horizontal, 18)
                         }
 
+                        if let rhythm = analysis.weeklyRhythm {
+                            weeklyRhythmCard(rhythm)
+                                .padding(.horizontal, 18)
+                        }
+
                         trendsAnalysisSection
                             .padding(.horizontal, 18)
                             .padding(.top, 2)
@@ -335,18 +340,23 @@ struct MetricTrendsSheet: View {
         .sensoryFeedback(.selection, trigger: pageOffset)
         .onChange(of: rawSelectionDate) { _, newDate in
             guard let target = newDate, !currentWindow.points.isEmpty else {
-                scrubbedPoint = nil
+                // Keep the selected day actionable when the finger lifts from the chart.
+                if !analysis.isRobustMode { scrubbedPoint = nil }
                 return
             }
-            scrubbedPoint = currentWindow.points.min {
-                abs($0.date.timeIntervalSince(target)) < abs($1.date.timeIntervalSince(target))
-            }
+            scrubbedPoint = currentWindow.nearestPoint(to: target)
         }
         .onAppear {
             rebuildForMetricOrArchive()
         }
         .onChange(of: engine.archiveVersion) { _, _ in
             rebuildForMetricOrArchive()
+            if !analysis.isRobustMode && rawSelectionDate == nil {
+                scrubbedPoint = nil
+            } else if let date = scrubbedPoint?.date {
+                let nearest = currentWindow.nearestPoint(to: date)
+                scrubbedPoint = nearest?.date == date ? nearest : nil
+            }
         }
         .onChange(of: engine.weightGoal) { _, newGoal in
             if !newGoal.isEnabled && selectedRange == .goal {
@@ -579,10 +589,8 @@ struct MetricTrendsSheet: View {
                                 Text(Self.formatWindowSpan(start: currentWindow.startDate, end: currentWindow.endDate))
                                     .font(.system(size: 13, weight: .medium, design: .rounded))
                                     .foregroundStyle(.tertiary)
-                            } else {
-                                let displayTrend = scrubbedPoint?.rollingAverage
-                                    ?? analysis.latestPoint?.rollingAverage
-                                    ?? point.rollingAverage
+                            } else if analysis.eligibleDayCount > 0 {
+                                let displayTrend = point.rollingAverage
                                 Text("·")
                                     .foregroundStyle(.tertiary)
                                 Text("Trend \(selectedMetric.formattedValue(displayTrend))")
@@ -629,10 +637,56 @@ struct MetricTrendsSheet: View {
                 }
             }
 
+            if analysis.isRobustMode, let point = scrubbedPoint ?? activeLatestPoint,
+               let info = point.outlier, info.isFlagged || scrubbedPoint != nil || info.isManual {
+                outlierControls(point, info: info)
+            }
+
             if selectedMetric == .bodyFat && engine.profile.smartBodyFatEnabled {
                 smartBodyFatBadge
             }
         }
+    }
+
+    private func outlierControls(_ point: MetricTrendPoint, info: PointOutlierInfo) -> some View {
+        let dip = info.kind == .dip
+        let tint: Color = info.isFlagged ? (dip ? .cyan : BulkheadPalette.marineBrass) : .secondary
+        let pull = Int((info.dampingWeight * 100).rounded())
+        let status: String = switch info.confirmation {
+        case .pending: dip ? "Below trend · watching" : "Elevated · watching"
+        case .confirmedTransient: "Transient \(dip ? "dip" : "spike") · \(pull)% pull"
+        case .confirmedSustained: "Sustained shift"
+        case .manualOutlier: "Manual outlier"
+        case .manualNormal: "Counted normal"
+        case .none: "Normal · \(pull)% pull"
+        }
+        return HStack(spacing: 8) {
+            Text(status)
+                .foregroundStyle(tint)
+                .padding(.horizontal, 8)
+                .padding(.vertical, 4)
+                .background(tint.opacity(0.12), in: Capsule())
+            Spacer(minLength: 0)
+            Button(info.isManual ? "Reset Auto" : info.isFlagged ? "Keep Normal" : "Mark Outlier") {
+                engine.setOutlierOverride(info.nextOverride, for: point.date)
+            }
+            .foregroundStyle(trendTint)
+            .accessibilityHint("Applies to all measurements on this day")
+            if scrubbedPoint != nil {
+                Button {
+                    rawSelectionDate = nil
+                    scrubbedPoint = nil
+                } label: {
+                    Image(systemName: "xmark.circle.fill").font(.body)
+                }
+                .foregroundStyle(.secondary)
+                .accessibilityLabel("Clear selection")
+            }
+        }
+        .font(.system(size: 12, weight: .semibold, design: .rounded))
+        .buttonStyle(.plain)
+        .lineLimit(1)
+        .minimumScaleFactor(0.8)
     }
 
     @ViewBuilder
@@ -748,14 +802,16 @@ struct MetricTrendsSheet: View {
                 .lineStyle(StrokeStyle(lineWidth: 2.0, lineCap: .round, lineJoin: .round))
                 .foregroundStyle(measuredColor)
 
-                LineMark(
-                    x: .value("Date", point.date),
-                    y: .value("Trend", point.rollingAverage),
-                    series: .value("Series", "Trend")
-                )
-                .interpolationMethod(.monotone)
-                .lineStyle(StrokeStyle(lineWidth: 2.3, lineCap: .round, dash: [3, 4.5]))
-                .foregroundStyle(trendTint)
+                if analysis.eligibleDayCount > 0 {
+                    LineMark(
+                        x: .value("Date", point.date),
+                        y: .value("Trend", point.rollingAverage),
+                        series: .value("Series", "Trend")
+                    )
+                    .interpolationMethod(.monotone)
+                    .lineStyle(StrokeStyle(lineWidth: 2.3, lineCap: .round, dash: [3, 4.5]))
+                    .foregroundStyle(trendTint)
+                }
             }
 
             if showPointMarkers {
@@ -788,24 +844,36 @@ struct MetricTrendsSheet: View {
                 }
             }
 
+            if analysis.isRobustMode {
+                ForEach(points) { point in
+                    if let info = point.outlier, info.isFlagged {
+                        outlierMark(point, dip: info.kind == .dip)
+                    }
+                }
+            }
+
             if let sel = scrubbedPoint {
                 RuleMark(x: .value("Selected", sel.date))
                     .lineStyle(StrokeStyle(lineWidth: 1.2, dash: [3, 3]))
                     .foregroundStyle(Color.primary.opacity(0.35))
 
-                PointMark(
-                    x: .value("Date", sel.date),
-                    y: .value("Trend", sel.rollingAverage)
-                )
-                .symbolSize(44)
-                .foregroundStyle(trendTint)
+                if analysis.eligibleDayCount > 0 {
+                    PointMark(
+                        x: .value("Date", sel.date),
+                        y: .value("Trend", sel.rollingAverage)
+                    )
+                    .symbolSize(44)
+                    .foregroundStyle(trendTint)
+                }
 
-                PointMark(
-                    x: .value("Date", sel.date),
-                    y: .value(selectedMetric.fullTitle, sel.rawValue)
-                )
-                .symbol {
-                    hollowMarker(isHighlighted: true)
+                if sel.outlier?.isFlagged != true {
+                    PointMark(
+                        x: .value("Date", sel.date),
+                        y: .value(selectedMetric.fullTitle, sel.rawValue)
+                    )
+                    .symbol {
+                        hollowMarker(isHighlighted: true)
+                    }
                 }
             }
         }
@@ -837,6 +905,29 @@ struct MetricTrendsSheet: View {
         }
         .chartXSelection(value: $rawSelectionDate)
         .frame(height: 224)
+    }
+
+    @ChartContentBuilder
+    private func outlierMark(_ point: MetricTrendPoint, dip: Bool) -> some ChartContent {
+        let tint = dip ? Color.cyan : BulkheadPalette.marineBrass
+        if analysis.eligibleDayCount > 0 {
+            RuleMark(x: .value("Date", point.date),
+                     yStart: .value("Trend", point.rollingAverage),
+                     yEnd: .value("Measured", point.rawValue))
+                .lineStyle(StrokeStyle(lineWidth: 1, dash: [3, 3]))
+                .foregroundStyle(tint.opacity(0.55))
+        }
+        PointMark(x: .value("Date", point.date), y: .value(dip ? "Dip" : "Spike", point.rawValue))
+            .symbol {
+                if dip {
+                    Circle().fill(canvasBackground).stroke(tint, lineWidth: 2.2)
+                        .frame(width: 10, height: 10)
+                } else {
+                    Rectangle().fill(canvasBackground).stroke(tint, lineWidth: 2.2)
+                        .frame(width: 9, height: 9)
+                        .rotationEffect(.degrees(45))
+                }
+            }
     }
 
     @ViewBuilder
@@ -914,26 +1005,45 @@ struct MetricTrendsSheet: View {
                     .foregroundStyle(.secondary)
             }
 
-            HStack(spacing: 6) {
-                HStack(spacing: 2) {
-                    Capsule().fill(trendTint).frame(width: 4, height: 2)
-                    Capsule().fill(trendTint).frame(width: 4, height: 2)
-                    Capsule().fill(trendTint).frame(width: 4, height: 2)
-                }
+            if analysis.eligibleDayCount > 0 {
+                HStack(spacing: 6) {
+                    HStack(spacing: 2) {
+                        Capsule().fill(trendTint).frame(width: 4, height: 2)
+                        Capsule().fill(trendTint).frame(width: 4, height: 2)
+                        Capsule().fill(trendTint).frame(width: 4, height: 2)
+                    }
 
-                Text("\(currentWindow.smoothingDays)D trend")
-                    .font(.system(size: 12, weight: .medium, design: .rounded))
-                    .foregroundStyle(.secondary)
+                    Text("\(currentWindow.smoothingDays)D \(analysis.isRobustMode ? "robust" : "trend")")
+                        .font(.system(size: 12, weight: .medium, design: .rounded))
+                        .foregroundStyle(.secondary)
+                }
             }
 
             Spacer()
 
             if currentWindow.isDownsampled {
-                Text("Averaged")
+                Text(analysis.isRobustMode ? "Sampled" : "Averaged")
                     .font(.system(size: 11.5, weight: .medium, design: .rounded))
                     .foregroundStyle(.tertiary)
             }
+
+            let enabled = engine.outlierSettings.isEnabled
+            Button {
+                engine.setRobustTrendsEnabled(!enabled)
+            } label: {
+                Text("Robust")
+                    .font(.system(size: 12, weight: .semibold, design: .rounded))
+                    .foregroundStyle(enabled ? trendTint : Color.secondary)
+                    .padding(.horizontal, 10)
+                    .padding(.vertical, 6)
+                    .background((enabled ? trendTint : Color.secondary).opacity(enabled ? 0.16 : 0.08), in: Capsule())
+            }
+            .buttonStyle(.plain)
+            .accessibilityValue(enabled ? "On" : "Off")
+            .accessibilityAddTraits(.isToggle)
         }
+        .lineLimit(1)
+        .minimumScaleFactor(0.8)
     }
 
     // MARK: - Range & Paging Bar
@@ -1192,7 +1302,7 @@ struct MetricTrendsSheet: View {
                                 .gridColumnAlignment(.leading)
                             Text("Days")
                                 .gridColumnAlignment(.trailing)
-                            Text("Avg")
+                            Text(analysis.isRobustMode ? "Typical" : "Avg")
                                 .gridColumnAlignment(.trailing)
                             Text("WoW")
                                 .gridColumnAlignment(.trailing)
@@ -1209,11 +1319,20 @@ struct MetricTrendsSheet: View {
                             }
 
                             GridRow(alignment: .center) {
-                                Text(wk.isCurrentWeek ? "This week" : Self.formatWeekSpan(start: wk.weekStart, end: wk.weekEnd))
-                                    .font(.system(size: 13.5, weight: wk.isCurrentWeek ? .semibold : .medium, design: .rounded))
-                                    .foregroundStyle(wk.isCurrentWeek ? .primary : .secondary)
-                                    .lineLimit(1)
-                                    .frame(maxWidth: .infinity, alignment: .leading)
+                                VStack(alignment: .leading, spacing: 1) {
+                                    Text(wk.isCurrentWeek ? "This week" : Self.formatWeekSpan(start: wk.weekStart, end: wk.weekEnd))
+                                        .font(.system(size: 13.5, weight: wk.isCurrentWeek ? .semibold : .medium, design: .rounded))
+                                        .foregroundStyle(wk.isCurrentWeek ? .primary : .secondary)
+                                        .lineLimit(1)
+                                        .frame(maxWidth: .infinity, alignment: .leading)
+                                    if wk.outlierCount > 0 {
+                                        let dips = wk.dipCount == wk.outlierCount
+                                        let label = dips ? "dip" : wk.spikeCount == wk.outlierCount ? "spike" : "outlier"
+                                        Text("\(wk.outlierCount) \(label)\(wk.outlierCount == 1 ? "" : "s")")
+                                            .font(.caption2)
+                                            .foregroundStyle(dips ? Color.cyan : BulkheadPalette.marineBrass)
+                                    }
+                                }
 
                                 Text("\(wk.dayCount)/7")
                                     .font(.system(size: 10.5, weight: .semibold, design: .monospaced))
@@ -1226,14 +1345,22 @@ struct MetricTrendsSheet: View {
                                         in: Capsule()
                                     )
 
-                                Text(
-                                    selectedMetric == .weight
-                                        ? String(format: "%.2f", wk.meanValue)
-                                        : selectedMetric.formattedValue(wk.meanValue)
-                                )
-                                .font(.system(size: 14, weight: .semibold, design: .rounded))
-                                .monospacedDigit()
-                                .foregroundStyle(.primary)
+                                VStack(alignment: .trailing, spacing: 1) {
+                                    Text(
+                                        !wk.hasEligibleData ? "—" : selectedMetric == .weight
+                                            ? selectedMetric.weeklyNumber(wk.meanValue)
+                                            : selectedMetric.formattedValue(wk.meanValue)
+                                    )
+                                    .font(.system(size: 14, weight: .semibold, design: .rounded))
+                                    .monospacedDigit()
+                                    .foregroundStyle(.primary)
+                                    if !wk.hasEligibleData || wk.hasRobustDivergence(for: selectedMetric) {
+                                        Text("raw \(selectedMetric.weeklyNumber(wk.rawMeanValue))")
+                                            .font(.system(size: 10, design: .rounded))
+                                            .monospacedDigit()
+                                            .foregroundStyle(.secondary)
+                                    }
+                                }
 
                                 if let delta = wk.deltaFromPreviousWeek {
                                     VStack(alignment: .trailing, spacing: 1) {
@@ -1274,6 +1401,50 @@ struct MetricTrendsSheet: View {
                     }
                 }
             }
+            .padding(16)
+            .glassEffect(.regular, in: RoundedRectangle(cornerRadius: 22, style: .continuous))
+        }
+    }
+
+    private func weeklyRhythmCard(_ rhythm: PersonalWeeklyRhythm) -> some View {
+        let peak = rhythm.peakDay
+        let trough = rhythm.troughDay
+        let limit = max(peak.medianOffset, -trough.medianOffset)
+        let offset = selectedMetric.formattedSignedDelta(peak.medianOffset)
+        let spread = selectedMetric.formattedSignedDelta(rhythm.amplitude)
+        return VStack(alignment: .leading, spacing: 10) {
+            Text("Personal Weekly Rhythm")
+                .font(.system(size: 19, weight: .bold, design: .rounded))
+            VStack(spacing: 12) {
+                HStack(spacing: 2) {
+                    ForEach(rhythm.days) { day in
+                        let height = 30 * day.medianOffset / limit
+                        VStack(spacing: 5) {
+                            Text(String(format: "%+.2f", day.medianOffset))
+                                .monospacedDigit()
+                                .foregroundStyle(.secondary)
+                            ZStack {
+                                Divider()
+                                RoundedRectangle(cornerRadius: 3)
+                                    .fill(height < 0 ? Color.cyan : trendTint)
+                                    .frame(width: 14, height: abs(height))
+                                    .offset(y: -height / 2)
+                            }
+                            .frame(height: 60)
+                            Text(day.shortLabel)
+                        }
+                        .frame(maxWidth: .infinity)
+                        .accessibilityElement(children: .combine)
+                        .accessibilityValue("\(day.sampleCount) days")
+                    }
+                }
+                .font(.system(size: 11, weight: .medium, design: .rounded))
+                Text("\(peak.shortLabel) \(offset) vs trend (\(spread) vs \(trough.shortLabel))")
+                    .font(.subheadline)
+                    .foregroundStyle(.secondary)
+            }
+            .lineLimit(1)
+            .minimumScaleFactor(0.75)
             .padding(16)
             .glassEffect(.regular, in: RoundedRectangle(cornerRadius: 22, style: .continuous))
         }
@@ -1343,7 +1514,7 @@ struct MetricTrendsSheet: View {
                             .foregroundStyle(.secondary)
 
                         Text(
-                            analysis.latestPoint.map { selectedMetric.formattedValue($0.rollingAverage) } ?? "—"
+                            analysis.latestEligiblePoint.map { selectedMetric.formattedValue($0.rollingAverage) } ?? "—"
                         )
                         .font(.system(size: 22, weight: .bold, design: .rounded))
                         .monospacedDigit()

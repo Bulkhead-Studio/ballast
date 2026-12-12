@@ -176,7 +176,7 @@ enum WeightGoalEngine {
         analysis: MetricTrendAnalysis,
         calendar: Calendar = .current
     ) -> GoalProgressSummary? {
-        guard goal.isEnabled, analysis.metric == .weight, let latest = analysis.latestPoint else {
+        guard goal.isEnabled, analysis.metric == .weight, let latest = analysis.latestEligiblePoint else {
             return nil
         }
 

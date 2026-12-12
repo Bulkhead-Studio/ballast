@@ -115,6 +115,7 @@ final class HealthRepository: @unchecked Sendable {
         static let baselineHistory = "tare.baselineHistory.v1"
         static let autoSyncedReceipts = "tare.autoSyncedReceipts.v1"
         static let pendingHealthDeletes = "tare.pendingHealthDeletes.v1"
+        static let outlierSettings = "tare.trendOutlierSettings.v1"
         static let weightGoal = "tare.weightGoal.v1"
     }
 
@@ -304,6 +305,18 @@ final class HealthRepository: @unchecked Sendable {
         var combined = Set(loadPendingHealthDeleteUUIDs())
         combined.formUnion(uuids)
         savePendingHealthDeleteUUIDs(Array(combined))
+    }
+
+    func loadOutlierSettings() -> TrendOutlierSettings {
+        guard let data = UserDefaults.standard.data(forKey: Keys.outlierSettings),
+              let settings = try? JSONDecoder().decode(TrendOutlierSettings.self, from: data) else { return .default }
+        return settings
+    }
+
+    func saveOutlierSettings(_ settings: TrendOutlierSettings) {
+        if let data = try? JSONEncoder().encode(settings) {
+            UserDefaults.standard.set(data, forKey: Keys.outlierSettings)
+        }
     }
 
     func loadWeightGoal() -> WeightGoal {

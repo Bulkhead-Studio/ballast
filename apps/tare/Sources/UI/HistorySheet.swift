@@ -20,7 +20,7 @@ struct HistorySheet: View {
     var onOpenSettings: (() -> Void)?
 
     @State private var selectedFilter: Filter = .all
-    @State private var cachedFilteredWeighIns: [HealthWeighIn] = []
+    @State private var cachedFilteredWeighIns: [Row] = []
     @State private var readOnlyNotice: String?
     @State private var attachTarget: HealthWeighIn?
     @State private var showLogSheet = false
@@ -32,15 +32,30 @@ struct HistorySheet: View {
         self.onOpenSettings = onOpenSettings
     }
 
-    private func refreshFilteredWeighIns() {
-        switch selectedFilter {
-        case .all:
-            cachedFilteredWeighIns = engine.weighIns
-        case .tare:
-            cachedFilteredWeighIns = engine.weighIns.filter(\.isOwnedByTare)
-        case .waist:
-            cachedFilteredWeighIns = engine.weighIns.filter { $0.waistCm != nil }
+    struct Row: Identifiable {
+        let item: HealthWeighIn
+        let info: PointOutlierInfo?
+        var id: UUID { item.id }
+    }
+
+    static func rows(for entries: [HealthWeighIn], points: [MetricTrendPoint], calendar: Calendar = .current) -> [Row] {
+        let statuses = Dictionary(points.compactMap { point in
+            point.outlier.map { (point.dayKey, $0) }
+        }, uniquingKeysWith: { _, latest in latest })
+        return entries.map { item in
+            let info = statuses.isEmpty ? nil : statuses[MetricTrendEngine.dayKey(for: item.date, calendar: calendar)]
+            return Row(item: item, info: info)
         }
+    }
+
+    private func refreshFilteredWeighIns() {
+        let entries = switch selectedFilter {
+        case .all: engine.weighIns
+        case .tare: engine.weighIns.filter(\.isOwnedByTare)
+        case .waist: engine.weighIns.filter { $0.waistCm != nil }
+        }
+        let points = engine.outlierSettings.isEnabled ? engine.trendAnalysis(for: .weight).dailyPoints : []
+        cachedFilteredWeighIns = Self.rows(for: entries, points: points)
     }
 
     var body: some View {
@@ -174,7 +189,9 @@ struct HistorySheet: View {
                         )
                         .listRowBackground(Color.clear)
                     } else {
-                        ForEach(cachedFilteredWeighIns) { item in
+                        ForEach(cachedFilteredWeighIns) { row in
+                            let item = row.item
+                            let info = row.info
                             Button {
                                 attachTarget = item
                             } label: {
@@ -209,6 +226,18 @@ struct HistorySheet: View {
                                                 .font(.system(size: 12, design: .rounded))
                                                 .foregroundStyle(.secondary)
 
+                                            if let info, info.isFlagged {
+                                                let manual = info.confirmation == .manualOutlier
+                                                let dip = info.kind == .dip
+                                                let tint = dip && !manual ? Color.cyan : BulkheadPalette.marineBrass
+                                                Text(manual ? "Outlier" : dip ? "Dip" : "Spike")
+                                                    .font(.caption2.weight(.semibold))
+                                                    .foregroundStyle(tint)
+                                                    .padding(.horizontal, 6)
+                                                    .padding(.vertical, 2)
+                                                    .background(tint.opacity(0.12), in: Capsule())
+                                            }
+
                                             if item.capturedInBackground {
                                                 Image(systemName: "lock.fill")
                                                     .font(.system(size: 10))
@@ -230,6 +259,19 @@ struct HistorySheet: View {
                                 }
                             }
                             .buttonStyle(.plain)
+                            .swipeActions(edge: .leading) {
+                                if let info {
+                                    let manual = info.isManual
+                                    let flagged = info.isFlagged
+                                    Button {
+                                        engine.setOutlierOverride(info.nextOverride, for: item.date)
+                                    } label: {
+                                        Label(manual ? "Reset Auto" : flagged ? "Normal" : "Mark Outlier",
+                                              systemImage: manual ? "arrow.uturn.backward" : flagged ? "checkmark" : "flag")
+                                    }
+                                    .tint(manual ? .secondary : flagged ? BulkheadPalette.gaugeEmerald : BulkheadPalette.marineBrass)
+                                }
+                            }
                             .swipeActions(edge: .trailing, allowsFullSwipe: item.isOwnedByTare) {
                                 if item.isOwnedByTare {
                                     Button(role: .destructive) {

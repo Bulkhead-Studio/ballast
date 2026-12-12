@@ -35,8 +35,7 @@ struct GoalEditorSheet: View {
     private func refreshReferenceStartWeight() {
         let analysis = engine.trendAnalysis(for: .weight)
         referenceStartWeightKg = analysis.anchorPoint(near: startDate, maxLookbackDays: 14)?.rollingAverage
-            ?? analysis.latestPoint?.rollingAverage
-            ?? engine.latestWeighIn?.weightKg
+            ?? analysis.latestEligiblePoint?.rollingAverage
             ?? targetWeightKg
     }
 
