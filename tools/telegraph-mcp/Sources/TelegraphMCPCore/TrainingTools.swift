@@ -28,7 +28,7 @@ struct ToolIssue: Error {
         case let problem as TelegraphError:
             self.init("arguments", problem.localizedDescription)
         default:
-            self.init("arguments", error.localizedDescription, code: "tool_error")
+            self.init("arguments", "Could not complete this operation.", code: "tool_error")
         }
     }
 
@@ -83,17 +83,26 @@ extension TelegraphMCPServer {
         return try decoder.decode(T.self, from: JSONEncoder().encode(input))
     }
 
-    func trainingTool(_ name: String, _ args: ToolFields) async throws -> JSONValue {
-        try TrainingSchemas.validate(name, args)
+    func trainingTool(_ name: String, _ args: ToolFields, grant: TelegraphGrant) async throws -> JSONValue {
         switch name {
         case "get_strength_context":
             return try strength(args)
         case "get_training_context":
             var context = try wire(router.trainingContext(agentID: agentID)).objectValue ?? [:]
             context["agent_id"] = .string(agentID)
+            context["actions"] = grant.allows(.trainingWrite) ? context["actions"] : .array([])
+            context["automatic"] = .bool(grant.allows(.trainingWrite))
+            if !grant.allows(.settingsRead) { context["last_health_sync"] = nil }
+            if !grant.allows(.workoutsRead) {
+                for key in ["recent", "upcoming"] {
+                    context[key] = .array((context[key]?.arrayValue ?? []).map { row in
+                        .object(row.objectValue?.filter { $0.key != "workout_id" } ?? [:])
+                    })
+                }
+            }
             return .object(context)
         case "get_training_program":
-            return try program(args)
+            return try program(args, grant: grant)
         case "preview_training_change", "apply_training_change":
             guard let raw = args["change_id"]?.stringValue, let change = UUID(uuidString: raw),
                   let revision = args["base_revision"]?.intValue, let input = args["actions"] else {
@@ -102,14 +111,14 @@ extension TelegraphMCPServer {
             let batch = TrainingBatch(id: change, baseRevision: revision, actions: try decode(input),
                                       customExercises: try args["custom_exercises"].map { try decode($0) })
             if name == "preview_training_change" {
-                return try wire(router.trainingPreview(batch, agentID: agentID))
+                return try wire(router.trainingPreview(batch, agentID: agentID, grantID: grant.id))
             }
             guard let digest = args["digest"]?.stringValue else { throw ToolIssue("digest", "Preview the batch first") }
-            return try await wire(router.submitTraining(batch, digest: digest, agentID: agentID))
+            return try await wire(router.submitTraining(batch, digest: digest, agentID: agentID, grantID: grant.id))
         case "schedule_watch_workout":
-            return try await oneOff(plan: decodeWatchWorkout(args), args: args)
+            return try await oneOff(plan: decodeWatchWorkout(args), args: args, grant: grant)
         case "cancel_planned_workout":
-            return try await oneOff(plan: nil, args: args)
+            return try await oneOff(plan: nil, args: args, grant: grant)
         case "list_planned_workouts":
             return try plannedWorkouts(args)
         default:
@@ -165,7 +174,7 @@ extension TelegraphMCPServer {
         return .object(output)
     }
 
-    private func program(_ args: ToolFields) throws -> JSONValue {
+    private func program(_ args: ToolFields, grant: TelegraphGrant) throws -> JSONValue {
         let calendar = try router.trainingCalendar()
         var output: ToolFields = ["revision": .int(calendar.revision)]
         if let raw = args["change_id"]?.stringValue, let id = UUID(uuidString: raw) {
@@ -198,7 +207,7 @@ extension TelegraphMCPServer {
             ($0.slot.day, $0.slot.time ?? "", $0.slot.order, $0.id.uuidString) <
             ($1.slot.day, $1.slot.time ?? "", $1.slot.order, $1.id.uuidString)
         }
-        let shareStrength = try router.getConfig().scopes.strength
+        let shareStrength = try router.getConfig().scopes.strength && grant.allows(.strengthRead)
         let page = try entries.dropFirst(offset).prefix(limit).map { entry -> JSONValue in
             let slot = entry.slot
             var row: ToolFields = [
@@ -210,7 +219,7 @@ extension TelegraphMCPServer {
             if let time = slot.time { row["time"] = .string(time) }
             if let id = slot.programID { row["program_id"] = .string(id.uuidString) }
             if let id = slot.seriesID { row["series_id"] = .string(id.uuidString) }
-            if let id = entry.workoutID { row["workout_id"] = .string(id.uuidString) }
+            if grant.allows(.workoutsRead), let id = entry.workoutID { row["workout_id"] = .string(id.uuidString) }
             if detail {
                 var plan = slot
                 if !shareStrength {
@@ -264,7 +273,7 @@ extension TelegraphMCPServer {
     }
 
     // The compatibility surface accepts a single standalone session. Edits need an observed revision.
-    private func oneOff(plan: PlannedWatchWorkout?, args: ToolFields) async throws -> JSONValue {
+    private func oneOff(plan: PlannedWatchWorkout?, args: ToolFields, grant: TelegraphGrant) async throws -> JSONValue {
         let explicitID = args["id"]?.stringValue.flatMap(UUID.init(uuidString:))
         let sessionID = try explicitID ?? stableID("session", args.filter { $0.key != "base_revision" })
         let changeID = try stableID(plan == nil ? "cancel" : "schedule", args)
@@ -282,7 +291,7 @@ extension TelegraphMCPServer {
             }
             guard revision != nil else { throw ToolIssue("base_revision", "Read the calendar revision before changing a workout") }
         } else if plan == nil {
-            throw ToolIssue("id", "Only accepted workouts can be cancelled. Decline queued changes in Train.")
+            throw ToolIssue("id", "Wait until the phone has processed the queued request.")
         } else if try router.pendingTraining(agentID: agentID).contains(where: { request in
             request.actions.contains { $0.slot?.id == sessionID }
         }) {
@@ -297,8 +306,8 @@ extension TelegraphMCPServer {
             action = .cancel(sessionID)
         }
         let batch = TrainingBatch(id: changeID, baseRevision: revision ?? calendar.revision, actions: [action])
-        let preview = try router.trainingPreview(batch, agentID: agentID)
-        return try await result(router.submitTraining(batch, digest: preview.digest, agentID: agentID))
+        let preview = try router.trainingPreview(batch, agentID: agentID, grantID: grant.id)
+        return try await result(router.submitTraining(batch, digest: preview.digest, agentID: agentID, grantID: grant.id))
     }
 
     /// UUIDv8 content key for pre-batch callers. Missing dates use a local day, never a subsecond clock.

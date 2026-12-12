@@ -16,6 +16,7 @@ import json
 import os
 import plistlib
 import re
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -253,7 +254,7 @@ SIGNALS_API = re.compile(
 )
 
 
-def swift_code(source: str) -> str:
+def swift_code(source: str, *, strip_strings: bool = True) -> str:
     """Retain Swift code, including interpolations, with whitespace between separated tokens."""
     code: list[str] = []
 
@@ -275,15 +276,30 @@ def swift_code(source: str) -> str:
     def string(i: int, hashes: str) -> int:
         quotes = '"""' if source.startswith('"""', i) else '"'
         end, escape = quotes + hashes, "\\" + hashes
+        start_literal = i - len(hashes)
         i += len(quotes)
         while i < len(source):
             if source.startswith(end, i):
-                return i + len(end)
+                after = i + len(end)
+                if not strip_strings:
+                    code.append(source[start_literal:after])
+                return after
             if source.startswith(escape, i):
                 i += len(escape)
                 if source.startswith("(", i):
-                    code.append("(")
-                    i = scan(i + 1, interpolation=True)
+                    if strip_strings:
+                        code.append("(")
+                        i = scan(i + 1, interpolation=True)
+                    else:
+                        # Advance past nested interpolation while preserving full literal slice.
+                        depth = 1
+                        i += 1
+                        while i < len(source) and depth:
+                            if source[i] == "(":
+                                depth += 1
+                            elif source[i] == ")":
+                                depth -= 1
+                            i += 1
                 else:
                     i += 1  # Escaped quote, backslash or other escape.
             else:
@@ -305,9 +321,11 @@ def swift_code(source: str) -> str:
                 while source.startswith("#", i):
                     i += 1
                 if source.startswith('"', i):
-                    code.append(" ")
+                    if strip_strings:
+                        code.append(" ")
                     i = string(i, source[start:i])
-                    code.append(" ")
+                    if strip_strings:
+                        code.append(" ")
                 else:
                     code.append(source[start:i])  # e.g. #if, #available
             else:
@@ -360,7 +378,85 @@ def resolved_json(command: list[str], directory: Path) -> Any:
     return json.loads(result.stdout)
 
 
+def load_tare_project(app: Path) -> Any:
+    if shutil.which("xcodegen"):
+        return resolved_json(["xcodegen", "dump", "-t", "json", "-s", "project.yml"], app)
+    project = resolved_json(
+        ["ruby", "-ryaml", "-rjson", "-e", "puts JSON.generate(YAML.safe_load(ARGF.read))", "project.yml"],
+        app,
+    )
+    if not isinstance(project, dict):
+        raise ValueError("Tare project.yml must decode to a mapping")
+    if {"include", "targetTemplates"} & project.keys():
+        raise ValueError("Tare project.yml cannot use indirect include/targetTemplates")
+    for target in (project.get("targets") or {}).values():
+        if isinstance(target, dict) and "templates" in target:
+            raise ValueError("Tare target cannot use indirect templates")
+    return project
+
+
+def verify_tare_package_static(root: Path, name: str, graph: dict[str, list[str]]) -> None:
+    pkg_dir = root / "packages" / name
+    manifest = pkg_dir / "Package.swift"
+    if pkg_dir.resolve() != pkg_dir or manifest.is_symlink() or not manifest.is_file():
+        raise ValueError(f"{name} Package.swift missing or symlinked")
+    if list(pkg_dir.glob("Package@*.swift")):
+        raise ValueError(f"{name} cannot use versioned Package@*.swift override")
+    code = swift_code(manifest.read_text(encoding="utf-8"), strip_strings=False)
+    # Validate each production target individually so diagnostics name the offending target.
+    for target, expected_deps in graph.items():
+        if expected_deps:
+            dep_list = ", ".join(f'"{d}"' for d in expected_deps)
+            expected_call = f'.target(name: "{target}", dependencies: [{dep_list}])'
+        else:
+            expected_call = f'.target(name: "{target}")'
+        target_calls = re.findall(rf'\.target\s*\(\s*name\s*:\s*"{re.escape(target)}"[^)]*\)', code)
+        if len(target_calls) != 1 or re.sub(r"\s+", " ", target_calls[0]).strip() != expected_call:
+            raise ValueError(f"{target} target dependencies, source layout or build settings changed")
+    # Strict full-manifest token equality prevents extra targets, products, dependencies, or top-level code.
+    tokens = lambda s: re.findall(r'"[^"\n]*"|\w+|[^\s]', s)
+    if name == "BulkheadCore":
+        expected = """import PackageDescription
+let package = Package(
+    name: "BulkheadCore",
+    platforms: [.iOS(.v18), .macOS(.v15), .watchOS(.v11)],
+    products: [
+        .library(name: "BulkheadCore", targets: ["BulkheadCore"]),
+        .library(name: "BulkheadSignals", targets: ["BulkheadSignals"])
+    ],
+    targets: [
+        .target(name: "BulkheadCore"),
+        .target(name: "BulkheadSignals"),
+        .testTarget(name: "BulkheadSignalsTests", dependencies: ["BulkheadSignals"]),
+        .testTarget(name: "BulkheadCoreTests", dependencies: ["BulkheadCore"])
+    ]
+)"""
+    elif name == "BulkheadUI":
+        expected = """import PackageDescription
+let package = Package(
+    name: "BulkheadUI",
+    platforms: [.iOS(.v18), .macOS(.v15), .watchOS(.v11)],
+    products: [
+        .library(name: "BulkheadUI", targets: ["BulkheadUI"])
+    ],
+    dependencies: [
+        .package(path: "../BulkheadCore")
+    ],
+    targets: [
+        .target(name: "BulkheadUI", dependencies: ["BulkheadCore"]),
+        .testTarget(name: "BulkheadUITests", dependencies: ["BulkheadUI"])
+    ]
+)"""
+    else:
+        raise ValueError(f"unexpected package {name}")
+    if tokens(code) != tokens(expected):
+        raise ValueError(f"{name} manifest differs from allowed static closure")
+
+
 def verify_tare_package(root: Path, name: str, graph: dict[str, list[str]]) -> None:
+    if not shutil.which("swift"):
+        verify_tare_package_static(root, name, graph)
+        return
     package = resolved_json(["swift", "package", "dump-package"], root / "packages" / name)
     deps = package["dependencies"]
     if name == "BulkheadUI":
@@ -383,10 +479,10 @@ def verify_tare_package(root: Path, name: str, graph: dict[str, list[str]]) -> N
 
 
 def check_tare_closure(root: Path) -> tuple[str, str]:
-    """Use XcodeGen and SwiftPM themselves to resolve YAML and executable manifests."""
+    """Use XcodeGen and SwiftPM when available, or fail-closed static YAML/manifest verification on non-macOS hosts."""
     try:
         app = root / "apps/tare"
-        project = resolved_json(["xcodegen", "dump", "-t", "json", "-s", "project.yml"], app)
+        project = load_tare_project(app)
         packages = {"BulkheadCore": ["BulkheadCore", "BulkheadSignals"], "BulkheadUI": ["BulkheadUI"]}
         if project["packages"] != {p: {"path": f"../../packages/{p}"} for p in packages}:
             raise ValueError("Tare must use only local BulkheadCore and BulkheadUI")

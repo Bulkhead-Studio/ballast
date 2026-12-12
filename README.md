@@ -21,7 +21,7 @@
 | [`apps/ballast/`](apps/ballast/README.md) | **Ballast** | Hardware-agnostic Recovery, Strain, Sleep, Energy Bank, Journal, Watch `WorkoutKit` & agentic sync | User-configured webhooks & iCloud only |
 | [`apps/gram/`](apps/gram/README.md) | **Gram** | Low-friction macro/point nutrition tracker → Apple Health `Dietary*` | Zero network |
 | [`apps/messanen/`](apps/messanen/README.md) | **Messanen** | Native SMS/RCS spam gate (`ILMessageFilterExtension` + Control Center) | Zero network in filter extension |
-| [`tools/telegraph-mcp/`](tools/telegraph-mcp/README.md) | **Telegraph** | Local Mac MCP server (Bridge ↔ Engine Room) over iCloud / Private CloudKit | Localhost / private overlay only |
+| [`tools/telegraph-mcp/`](tools/telegraph-mcp/README.md) | **Telegraph** | Mac MCP server with phone-managed permissions for training, health reports, journal and Gram | Localhost / private overlay only |
 | [`packages/`](packages/) | **Bulkhead Kits** | Shared Swift 6 packages: `BulkheadCore`, `BulkheadUI`, `BulkheadHealth` | Local SPM path deps |
 | [`infra/drydock/`](infra/drydock/README.md) | **Drydock** | Shared XcodeGen, Wi-Fi `devicectl` deploy, and TestFlight release tooling | Local CLI |
 

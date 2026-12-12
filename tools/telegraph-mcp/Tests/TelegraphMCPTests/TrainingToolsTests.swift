@@ -17,6 +17,7 @@ private func invoke(
     let request = #"{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"\#(tool)","arguments":\#(arguments)}}"#
     let data = try #require(await server.handleJSONData(Data(request.utf8)))
     let response = try JSONDecoder().decode(MCPResponse.self, from: data)
+    if fails, response.error == MCPErrorObject(code: -32602, message: "Tool unavailable") { return [:] }
     let result = try #require(response.result?.objectValue, "\(String(describing: response.error))")
     let output = try #require(result["structuredContent"]?.objectValue)
     #expect(result["isError"] == .bool(fails), "\(output)")
@@ -48,6 +49,7 @@ private func invoke(
     let dir = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
     defer { try? FileManager.default.removeItem(at: dir) }
     let store = CoordinatedContainerFileStore(rootURL: dir)
+    let phone = try await grantAccess(store)
     let server = TelegraphMCPServer(store: store)
     let changeID = UUID().uuidString
     let programID = UUID().uuidString
@@ -65,7 +67,7 @@ private func invoke(
     let digest = try #require(preview["digest"]?.stringValue)
     #expect(preview["created"] == .int(16))
     #expect(preview["affected_ids"]?.arrayValue?.count == 16)
-    #expect(preview["requires_approval"] == .bool(true))
+    #expect(preview["requires_approval"] == .bool(false))
     let before = try await invoke(server, "get_training_program")
     #expect(before["sessions"] == .array([]))
     let wrong = "{\(body),\"digest\":\"\(String(repeating: "0", count: 64))\"}"
@@ -73,6 +75,7 @@ private func invoke(
     let submit = "{\(body),\"digest\":\"\(digest)\"}"
     let receipt = try await invoke(server, "apply_training_change", submit)
     #expect(receipt["status"] == .string("queued"))
+    #expect(try BallastCommandRouter(store: store).trainingReviewMailbox().requests.isEmpty)
     let restarted = TelegraphMCPServer(store: store)
     let replay = try await invoke(restarted, "apply_training_change", submit)
     #expect(receipt == replay)
@@ -80,9 +83,7 @@ private func invoke(
     #expect(lookup["receipt"] == .object(receipt))
     #expect(lookup["sessions"] == .array([]))
     #expect(try store.loadPlannedWorkouts().isEmpty)
-    let phone = WorkoutInboxProcessor(store: store, scheduler: OfflineWatch())
-    let id = try #require(UUID(uuidString: changeID))
-    try await phone.review(id, digest: digest, approve: true, now: Date())
+    _ = try await phone.processInbox()
     let query = #"{"program_id":"\#(programID)","from_day":"\#(start)","through_day":"\#(start)","detail":true,"limit":1}"#
     let page = try await invoke(server, "get_training_program", query)
     #expect(page["total"] == .int(2))
@@ -112,6 +113,7 @@ private func invoke(
     let interval = try #require(first["slot"]?.objectValue?["blocks"]?.arrayValue?.first?.objectValue)
     #expect(interval["work"]?.objectValue?["goal_kind"] == .string("distanceMeters"))
     #expect(interval["recovery"]?.objectValue?["goal_value"] == .int(90))
+    try await grantAccess(store, agentID: "other")
     let other = TelegraphMCPServer(store: store, agentID: "other")
     _ = try await invoke(other, "get_training_program", #"{"change_id":"\#(changeID)"}"#, fails: true)
 }
@@ -119,7 +121,9 @@ private func invoke(
 @Test func unsupportedOrAmbiguousRequestsFailBeforeQueueing() async throws {
     let dir = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
     defer { try? FileManager.default.removeItem(at: dir) }
-    let server = TelegraphMCPServer(store: CoordinatedContainerFileStore(rootURL: dir))
+    let store = CoordinatedContainerFileStore(rootURL: dir)
+    try await grantAccess(store)
+    let server = TelegraphMCPServer(store: store)
     let prefix = #""change_id":"\#(UUID().uuidString)","base_revision":0"#
     for action in [
         #"{"kind":"unlock","id":"\#(UUID().uuidString)"}"#,
@@ -139,6 +143,7 @@ private func invoke(
     defer { try? FileManager.default.removeItem(at: dir) }
     let store = CoordinatedContainerFileStore(rootURL: dir)
     let args = #"{"kind":"singleGoal","display_name":"Easy","activity_type":"running","single_goal":{"goal_kind":"timeSeconds","goal_value":1200}}"#
+    try await grantAccess(store)
     let first = try await invoke(TelegraphMCPServer(store: store), "schedule_watch_workout", args)
     let replay = try await invoke(TelegraphMCPServer(store: store), "schedule_watch_workout", args)
     #expect(first == replay)
@@ -150,8 +155,8 @@ private func invoke(
     let dir = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
     defer { try? FileManager.default.removeItem(at: dir) }
     let store = CoordinatedContainerFileStore(rootURL: dir)
+    let phone = try await grantAccess(store)
     let server = TelegraphMCPServer(store: store)
-    let phone = WorkoutInboxProcessor(store: store, scheduler: OfflineWatch())
     let id = UUID().uuidString
     let original = #"{"id":"\#(id)","kind":"singleGoal","activity_type":"running","display_name":"Steady"}"#
     let proposed = try await invoke(server, "schedule_watch_workout", original)
@@ -179,6 +184,7 @@ private func invoke(
     let dir = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
     defer { try? FileManager.default.removeItem(at: dir) }
     let store = CoordinatedContainerFileStore(rootURL: dir)
+    try await grantAccess(store, agentID: "planner")
     let server = TelegraphMCPServer(store: store, agentID: "planner")
     let context = try await invoke(server, "get_training_context")
     #expect(context["agent_id"] == .string("planner"))
@@ -193,7 +199,9 @@ private func invoke(
 @Test func programMetadataCanBePreviewedWithoutCreatingSessions() async throws {
     let dir = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
     defer { try? FileManager.default.removeItem(at: dir) }
-    let server = TelegraphMCPServer(store: CoordinatedContainerFileStore(rootURL: dir))
+    let store = CoordinatedContainerFileStore(rootURL: dir)
+    try await grantAccess(store)
+    let server = TelegraphMCPServer(store: store)
     let body = """
     {"change_id":"\(UUID().uuidString)","base_revision":0,"actions":[
         {"kind":"program","program":{"id":"\(UUID().uuidString)","name":"Base","start_day":"\(BulkheadHealthCodec.dayString(from: Date()))","time_zone":"UTC","weeks":4}}
@@ -204,6 +212,15 @@ private func invoke(
     #expect(preview["digest"]?.stringValue?.isEmpty == false)
     let calendar = try await invoke(server, "get_training_program")
     #expect(calendar["programs"] == .array([]))
+}
+
+@discardableResult
+func grantAccess(_ store: any HealthContainerStore, agentID: String = "local",
+                 capabilities: Set<TelegraphCapability> = Set(TelegraphCapability.allCases)) async throws -> WorkoutInboxProcessor {
+    let device = try BallastCommandRouter(store: store).trainingCalendar().ownerID ?? UUID()
+    let phone = WorkoutInboxProcessor(store: store, scheduler: OfflineWatch(), deviceID: device)
+    try await phone.setAgentGrant(agentID: agentID, grant: TelegraphGrant(agentID: agentID, capabilities: capabilities))
+    return phone
 }
 
 private struct OfflineWatch: WatchWorkoutScheduling {
@@ -219,15 +236,81 @@ private struct OfflineWatch: WatchWorkoutScheduling {
     }
 }
 
+@Test func privateHTTPOnlyReturnsTheCallersDecision() async throws {
+    let dir = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+    defer { try? FileManager.default.removeItem(at: dir) }
+    let store = CoordinatedContainerFileStore(rootURL: dir)
+    let router = BallastCommandRouter(store: store)
+    let phone = WorkoutInboxProcessor(store: store, scheduler: OfflineWatch(), deviceID: UUID())
+    let a = TelegraphMCPServer(store: store, agentID: "first")
+    let b = TelegraphMCPServer(store: store, agentID: "second")
+    let tool = "get_training_change_status"
+    func proposed(_ agent: String) async throws -> TrainingReceipt {
+        let program = TrainingProgram(name: "Private title", startDay: "2027-03-08", timeZone: "UTC", weeks: 1)
+        let batch = TrainingBatch(id: UUID(), baseRevision: 0, actions: [.program(program)])
+        let preview = try router.trainingPreview(batch, agentID: agent)
+        return try await router.submitTraining(batch, digest: preview.digest, agentID: agent)
+    }
+    let first = try await proposed("first")
+    let second = try await proposed("second")
+    func send(_ server: TelegraphMCPServer, _ params: String? = nil) async throws -> MCPResponse {
+        let method = params == nil ? "tools/list" : "tools/call"
+        let body = #"{"jsonrpc":"2.0","id":3,"method":"\#(method)","params":\#(params ?? "{}")}"#
+        let request = try JSONDecoder().decode(MCPRequest.self, from: Data(body.utf8))
+        return try #require(await server.handlePrivate(request))
+    }
+    func lookup(_ id: UUID) -> String {
+        #"{"name":"get_training_change_status","arguments":{"change_id":"\#(id)"}}"#
+    }
+    func names(_ server: TelegraphMCPServer) async throws -> [String] {
+        let tools = try #require(try await send(server).result?.objectValue?["tools"]?.arrayValue)
+        return try tools.map { try #require($0.objectValue?["name"]?.stringValue) }
+    }
+    func status(_ server: TelegraphMCPServer, _ id: UUID, _ value: String) async throws {
+        let result = try #require(try await send(server, lookup(id)).result?.objectValue)
+        let object = JSONValue.object(["status": .string(value)])
+        #expect(result["structuredContent"] == object)
+        let text = try #require(result["content"]?.arrayValue?.first?.objectValue?["text"]?.stringValue)
+        #expect(try JSONDecoder().decode(JSONValue.self, from: Data(text.utf8)) == object)
+    }
+    #expect(try await names(a).isEmpty)
+    try await phone.setStatusAccess(agentID: "first", allowed: true)
+    #expect(try await names(a) == [tool])
+    #expect(try await names(b).isEmpty)
+    #expect(try await send(b, lookup(second.id)).error != nil)
+    try await status(a, first.id, "queued")
+    try await phone.setStatusAccess(agentID: "second", allowed: true)
+    let unknown = try await send(a, lookup(UUID()))
+    #expect(unknown.result?.objectValue?["isError"] == .bool(true))
+    #expect(try await send(a, lookup(second.id)) == unknown)
+    #expect(try await send(a, #"{"name":"get_training_change_status","arguments":{"agent_id":"second","change_id":"\#(second.id)"}}"#).error != nil)
+    for name in ["get_training_program", "get_daily_summary", "apply_training_change", "set_ballast_config"] {
+        #expect(try await send(a, #"{"name":"\#(name)","arguments":{}}"#).error != nil)
+    }
+    try await phone.review(second.id, digest: second.digest, approve: false)
+    try await phone.review(first.id, digest: first.digest, approve: true)
+    try await status(a, first.id, "accepted")
+    try await status(b, second.id, "rejected")
+    #expect(try await send(a, lookup(second.id)) == unknown)
+    try await phone.setStatusAccess(agentID: "first", allowed: false)
+    #expect(try await names(a).isEmpty)
+    #expect(try await send(a, lookup(first.id)).error != nil)
+    try await status(b, second.id, "rejected")
+    _ = try router.updateConfig(.init(telegraphMCPScope: false))
+    #expect(try await names(b).isEmpty)
+    #expect(try await send(b, lookup(second.id)).error != nil)
+}
+
 @Test func strengthIsScopedAndPlanningCannotSupplyResults() async throws {
     let dir = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
     defer { try? FileManager.default.removeItem(at: dir) }
     let store = CoordinatedContainerFileStore(rootURL: dir)
+    let phone = try await grantAccess(store)
     let server = TelegraphMCPServer(store: store)
     let router = BallastCommandRouter(store: store)
     let query = #"{"query":"OHP"}"#
     let denied = try await invoke(server, "get_strength_context", query, fails: true)
-    #expect(denied["error"]?.objectValue?["code"] == .string("disabled"))
+    #expect(denied.isEmpty)
     _ = try router.updateConfig(.init(strengthScope: true))
     let result = try await invoke(server, "get_strength_context", query)
     #expect(result["variants"]?.arrayValue?.first?.objectValue?["id"] == .string("press.bar"))
@@ -244,7 +327,6 @@ private struct OfflineWatch: WatchWorkoutScheduling {
     let apply = "{\(body),\"digest\":\"\(digest)\"}"
     _ = try await invoke(server, "apply_training_change", apply)
     #expect(try router.trainingCalendar().entries.isEmpty)
-    let phone = WorkoutInboxProcessor(store: store, scheduler: OfflineWatch())
     try await phone.review(change, digest: digest, approve: true)
     let lookup = #"{"session_id":"\#(id)"}"#
     let empty = try await invoke(server, "get_strength_context", lookup)
@@ -269,9 +351,9 @@ private struct OfflineWatch: WatchWorkoutScheduling {
     let dir = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
     defer { try? FileManager.default.removeItem(at: dir) }
     let store = CoordinatedContainerFileStore(rootURL: dir)
+    let phone = try await grantAccess(store)
     let server = TelegraphMCPServer(store: store)
     let router = BallastCommandRouter(store: store)
-    let phone = WorkoutInboxProcessor(store: store, scheduler: OfflineWatch())
     var library = StrengthLibrary()
     let rack = GymStation(gym: "East", name: "TemporaryRackName", kind: .dumbbell, weights: [20, 25])
     library.stations = [rack]
@@ -290,6 +372,16 @@ private struct OfflineWatch: WatchWorkoutScheduling {
     let denied = try await invoke(server, "preview_training_change", "{\(probe)}", fails: true)
     #expect(denied["error"]?.objectValue?["code"] == .string("disabled"))
     _ = try router.updateConfig(.init(strengthScope: true))
+    try await grantAccess(store, agentID: "planner", capabilities: [.trainingRead, .trainingWrite])
+    let planner = TelegraphMCPServer(store: store, agentID: "planner")
+    let blocked = try await invoke(planner, "get_strength_context", fails: true)
+    #expect(blocked.isEmpty)
+    let redacted = try await invoke(planner, "get_training_program", #"{"detail":true}"#)
+    #expect(redacted["sessions"] == page["sessions"])
+    let rejected = try await invoke(planner, "preview_training_change", "{\(body)}", fails: true)
+    #expect(rejected["error"]?.objectValue?["code"] == .string("disabled"))
+    let visible = try await invoke(server, "get_training_program", #"{"detail":true}"#)
+    #expect(visible["sessions"] != page["sessions"])
     let preview = try await invoke(server, "preview_training_change", "{\(body)}")
     let digest = try #require(preview["digest"]?.stringValue)
     _ = try await invoke(server, "apply_training_change", "{\(body),\"digest\":\"\(digest)\"}")
@@ -303,6 +395,7 @@ private struct OfflineWatch: WatchWorkoutScheduling {
     defer { try? FileManager.default.removeItem(at: dir) }
     let store = CoordinatedContainerFileStore(rootURL: dir)
     let router = BallastCommandRouter(store: store)
+    let phone = try await grantAccess(store)
     let server = TelegraphMCPServer(store: store)
     let change = UUID(), slotID = UUID()
     let body = """
@@ -318,12 +411,14 @@ private struct OfflineWatch: WatchWorkoutScheduling {
     var run = try #require(draft.proposed[slotID])
     run.goal = .init(goalKind: .timeSeconds, goalValue: 1500)
     try draft.replaceTarget(run, in: calendar)
-    try await WorkoutInboxProcessor(store: store, scheduler: OfflineWatch()).approve(draft)
+    try await phone.approve(draft)
     let receipt = try await invoke(server, "apply_training_change", args)
     #expect(receipt["status"] == .string("revised"))
+    let status = try await invoke(server, "get_training_change_status", #"{"change_id":"\#(change)"}"#)
+    #expect(status == ["status": .string("revised")])
     #expect(receipt["digest"] == .string(digest))
     #expect(receipt["applied_digest"]?.stringValue != nil && receipt["applied_digest"] != receipt["digest"])
-    let tool = try #require(TrainingSchemas.definitions.first { $0.objectValue?["name"] == .string("apply_training_change") })
+    let tool = try #require(ToolSchemas.training.first { $0.objectValue?["name"] == .string("apply_training_change") })
     let fields = try #require(tool.objectValue?["outputSchema"]?.objectValue?["properties"]?.objectValue)
     let statuses = try #require(fields["status"]?.objectValue?["enum"]?.arrayValue)
     #expect(statuses.contains(.string("revised")))
@@ -340,11 +435,10 @@ private struct OfflineWatch: WatchWorkoutScheduling {
     let store = CoordinatedContainerFileStore(rootURL: dir)
     let router = BallastCommandRouter(store: store)
     let server = TelegraphMCPServer(store: store, agentID: "coach")
-    let processor = WorkoutInboxProcessor(store: store, scheduler: OfflineWatch())
+    let processor = try await grantAccess(store, agentID: "coach")
     let day = BulkheadHealthCodec.dayString(from: Date().addingTimeInterval(86400))
     let program = TrainingProgram(name: "Winter", startDay: day, timeZone: "UTC", weeks: 4)
     try await processor.save([.program(program)], baseRevision: 0)
-    try await processor.setGrant(.init(agentID: "coach", programID: program.id, throughDay: day, actions: ["put"]))
     let id = UUID().uuidString, change = UUID(), session = UUID()
     let body = """
     "change_id":"\(change)","base_revision":1,"custom_exercises":[
@@ -363,7 +457,9 @@ private struct OfflineWatch: WatchWorkoutScheduling {
     _ = try await processor.processInbox()
     let before = try router.trainingCalendar()
     #expect(before.entries.isEmpty && before.strengthLibrary.custom.isEmpty)
-    var draft = try TrainingProposal(try #require(router.trainingRequests().first), in: before)
+    let pending = try router.trainingReviewMailbox().requests
+    #expect(pending.map(\.id) == [change])
+    var draft = try TrainingProposal(try #require(pending.first), in: before)
     var edited = try #require(draft.proposed[session])
     edited.exercises[0].sets = 3
     try draft.replaceTarget(edited, in: before)

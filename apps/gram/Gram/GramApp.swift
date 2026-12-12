@@ -17,8 +17,7 @@ struct GramApp: App {
             UserGoals.self,
             WeeklySummary.self
         ])
-        // WHY: Gram uses the shared iCloud Ubiquity Container strictly for inbox/gram-meals/ CloudDocuments,
-        // NOT SwiftData CloudKit sync; explicitly disable automatic CloudKit mirroring on the local store.
+        // WHY: Meals and delegated point targets use coordinated documents. Keep the full SwiftData store local.
         let config = ModelConfiguration(
             schema: schema,
             isStoredInMemoryOnly: false,

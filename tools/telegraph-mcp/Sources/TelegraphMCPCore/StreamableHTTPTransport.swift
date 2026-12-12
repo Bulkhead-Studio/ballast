@@ -1,142 +1,81 @@
-// StreamableHTTPTransport — Optional zero-dependency localhost Streamable HTTP MCP transport via Network.
-// INVARIANT: Binds loopback (127.0.0.1) by default; caps request bodies at 1 MiB; zero third-party deps.
-// WHY: Allows local/Tailscale HTTP MCP clients to talk to Telegraph without adding SwiftNIO or Vapor.
+// StreamableHTTPTransport — private, single-request HTTP over Network.framework.
+// INVARIANT: Bind IPv4 loopback only. Every request passes through the private endpoint.
+// WHY: Tailscale Serve handles private HTTPS. Each process owns one independent identity.
 
+import BulkheadHealth
 import Foundation
 import Network
 
-public final class StreamableHTTPTransport: @unchecked Sendable {
-    private static let maxRequestBytes = 1_048_576
-
-    private let server: TelegraphMCPServer
-    private let host: String
-    private let port: UInt16
+public final class StreamableHTTPTransport: Sendable {
+    private let endpoint: PrivateEndpoint
+    private let listener: NWListener
     private let queue = DispatchQueue(label: "studio.bulkhead.telegraph.http")
-    private var listener: NWListener?
+    private let slots = DispatchSemaphore(value: 32)
 
-    public init(server: TelegraphMCPServer, host: String = "127.0.0.1", port: UInt16 = 8787) {
-        self.server = server
-        self.host = host
-        self.port = port
-    }
-
-    public func start() throws {
-        guard let nwPort = NWEndpoint.Port(rawValue: port) else {
-            throw TelegraphError.invalidArguments("Invalid TCP port: \(port)")
+    public init(store: any HealthContainerStore, agentID: String, port: UInt16,
+                tokenFile: URL?, origin: String?, oauthFile: URL? = nil,
+                nudge: (any CloudKitPushCoordinating)? = nil) throws {
+        endpoint = try PrivateEndpoint(store: store, agentID: agentID, tokenFile: tokenFile, origin: origin,
+                                       oauthFile: oauthFile, nudge: nudge)
+        guard let boundPort = NWEndpoint.Port(rawValue: port) else {
+            throw TelegraphError.invalidArguments("Expected a TCP port.")
         }
         let params = NWParameters.tcp
-        params.requiredLocalEndpoint = NWEndpoint.hostPort(host: NWEndpoint.Host(host), port: nwPort)
-
-        let listener = try NWListener(using: params)
-        listener.newConnectionHandler = { [weak self] connection in
-            self?.handleConnection(connection)
-        }
-        listener.start(queue: queue)
-        self.listener = listener
+        params.requiredLocalEndpoint = .hostPort(host: "127.0.0.1", port: boundPort)
+        listener = try NWListener(using: params)
     }
 
-    public func stop() {
-        listener?.cancel()
-        listener = nil
-    }
-
-    private func handleConnection(_ connection: NWConnection) {
-        connection.start(queue: queue)
-        receiveHTTP(on: connection, buffer: Data())
-    }
-
-    private func receiveHTTP(on connection: NWConnection, buffer: Data) {
-        connection.receive(minimumIncompleteLength: 1, maximumLength: 65_536) { [weak self] data, _, isComplete, error in
-            guard let self else {
-                connection.cancel()
-                return
-            }
-            if error != nil {
-                connection.cancel()
-                return
-            }
-            var accumulated = buffer
-            if let data {
-                accumulated.append(data)
-            }
-            if accumulated.count > Self.maxRequestBytes {
-                self.sendResponse(connection, status: "413 Payload Too Large", body: Data("{\"error\":\"payload too large\"}".utf8))
-                return
-            }
-
-            if let parsed = Self.parseHTTPRequest(accumulated) {
-                Task {
-                    await self.route(parsed, on: connection)
+    /// Report readiness only after the socket binds. A failed bind must terminate the CLI.
+    public func listen() -> AsyncThrowingStream<UInt16, Error> {
+        AsyncThrowingStream { events in
+            events.onTermination = { [weak self] _ in self?.stop() }
+            listener.stateUpdateHandler = { [weak self] state in
+                switch state {
+                case .ready:
+                    if let port = self?.listener.port { events.yield(port.rawValue) }
+                case .waiting(let error), .failed(let error):
+                    events.finish(throwing: error)
+                case .cancelled: events.finish()
+                default: break
                 }
-                return
             }
-
-            if isComplete {
-                connection.cancel()
-                return
+            listener.newConnectionHandler = { [weak self] connection in
+                guard let self, let port = listener.port, slots.wait(timeout: .now()) == .success else {
+                    connection.cancel()
+                    return
+                }
+                let timeout = Task { [weak connection] in
+                    try await Task.sleep(for: .seconds(15))
+                    connection?.cancel()
+                }
+                connection.stateUpdateHandler = { [slots] state in
+                    if case .cancelled = state {
+                        timeout.cancel()
+                        slots.signal()
+                    }
+                }
+                connection.start(queue: queue)
+                receive(connection, port: port.rawValue, buffer: Data())
             }
-            self.receiveHTTP(on: connection, buffer: accumulated)
+            listener.start(queue: queue)
         }
     }
 
-    private func route(_ req: ParsedHTTPRequest, on connection: NWConnection) async {
-        if req.method == "GET" && req.path == "/health" {
-            let body = Data("{\"ok\":true,\"server\":\"telegraph-mcp\",\"version\":\"\(TelegraphMCPServer.serverVersion)\"}".utf8)
-            sendResponse(connection, status: "200 OK", body: body)
-            return
-        }
+    public func stop() { listener.cancel() }
 
-        if req.method == "POST" && (req.path == "/mcp" || req.path == "/") {
-            if let responseData = await server.handleJSONData(req.body) {
-                sendResponse(connection, status: "200 OK", body: responseData)
-            } else {
-                sendResponse(connection, status: "202 Accepted", body: Data())
-            }
-            return
-        }
-
-        sendResponse(connection, status: "404 Not Found", body: Data("{\"error\":\"not found\"}".utf8))
-    }
-
-    private func sendResponse(_ connection: NWConnection, status: String, body: Data) {
-        let header = "HTTP/1.1 \(status)\r\nContent-Type: application/json\r\nContent-Length: \(body.count)\r\nConnection: close\r\n\r\n"
-        var wire = Data(header.utf8)
-        wire.append(body)
-        connection.send(content: wire, completion: .contentProcessed { _ in
-            connection.cancel()
-        })
-    }
-
-    private struct ParsedHTTPRequest {
-        let method: String
-        let path: String
-        let body: Data
-    }
-
-    private static func parseHTTPRequest(_ data: Data) -> ParsedHTTPRequest? {
-        let separator = Data("\r\n\r\n".utf8)
-        guard let range = data.range(of: separator) else { return nil }
-        guard let headerText = String(data: data[..<range.lowerBound], encoding: .utf8) else { return nil }
-        let lines = headerText.components(separatedBy: "\r\n")
-        guard let requestLine = lines.first else { return nil }
-        let parts = requestLine.split(separator: " ")
-        guard parts.count >= 2 else { return nil }
-
-        var contentLength = 0
-        for line in lines.dropFirst() {
-            if let colon = line.firstIndex(of: ":") {
-                let key = line[..<colon].trimmingCharacters(in: .whitespaces).lowercased()
-                if key == "content-length" {
-                    let val = line[line.index(after: colon)...].trimmingCharacters(in: .whitespaces)
-                    contentLength = Int(val) ?? 0
+    private func receive(_ connection: NWConnection, port: UInt16, buffer: Data) {
+        connection.receive(minimumIncompleteLength: 1, maximumLength: 65_536) { [self] data, _, complete, error in
+            guard error == nil, let data, !data.isEmpty else { connection.cancel(); return }
+            let bytes = buffer + data
+            Task {
+                if let reply = await endpoint.respond(to: bytes, port: port) {
+                    connection.send(content: reply.wire, completion: .contentProcessed { _ in connection.cancel() })
+                } else if complete {
+                    connection.cancel()
+                } else {
+                    receive(connection, port: port, buffer: bytes)
                 }
             }
         }
-
-        let bodyStart = range.upperBound
-        let available = data.count - bodyStart
-        guard available >= contentLength else { return nil }
-        let body = data[bodyStart..<(bodyStart + contentLength)]
-        return ParsedHTTPRequest(method: String(parts[0]), path: String(parts[1]), body: Data(body))
     }
 }

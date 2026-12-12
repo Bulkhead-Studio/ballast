@@ -1,4 +1,4 @@
-// GramInboxIngestor — Reconciles iCloud inbox/gram-meals/ (Telegraph MCP) & App Group external meals into SwiftData.
+// GramInboxIngestor — Reconciles delegated targets, Telegraph meals and App Group external meals into SwiftData.
 // INVARIANT: Idempotent by mealGroupId == meal.id; coach upserts replace prior entries/extras without duplication,
 // and cancelled meals remove ingested rows and return every touched DailyLog for Apple Health Dietary* resync.
 // WHY: Bridges Mac AI coaches and silent Siri/Shortcuts intents into Gram's zero-network Apple Health kernel.
@@ -42,6 +42,49 @@ final class GramInboxIngestor {
         )
         let store = CoordinatedContainerFileStore(rootURL: resolved.url)
         return GramInboxIngestor(store: store, defaults: GramConfig.sharedDefaults)
+    }
+
+    @discardableResult
+    func reconcileTargets(in context: ModelContext) throws -> Bool {
+        guard let goals = try context.fetch(FetchDescriptor<UserGoals>()).first else { return false }
+        let current = GramTargets(
+            revision: goals.targetsRevision ?? UUID(), base: goals.baseTargets,
+            weekly: goals.useWeeklyDistribution, assignments: goals.dayTypeAssignments, profiles: goals.dayTypeTargets
+        )
+        return try GramTargetsInbox(store: store).reconcile(current) { next in
+            let oldRevision = goals.targetsRevision
+            let oldDate = goals.updatedAt
+            let oldAssignments = goals.dayTypeAssignmentsData
+            let oldProfiles = goals.dayTypeTargetsData
+            goals.targetsRevision = next.revision
+            if next.base != current.base {
+                goals.proteinTarget = next.base.protein
+                goals.carbTarget = next.base.carb
+                goals.fatTarget = next.base.fat
+            }
+            goals.useWeeklyDistribution = next.weekly
+            if next.assignments != current.assignments { goals.dayTypeAssignments = next.assignments }
+            if next.profiles != current.profiles {
+                goals.dayTypeTargets = Dictionary(uniqueKeysWithValues: next.profiles.compactMap { key, points in
+                    DayType(rawValue: key).map { ($0, points) }
+                })
+            }
+            if next != current { goals.updatedAt = .now }
+            do {
+                try context.save()
+            } catch {
+                // Leave unrelated pending entries in this context intact.
+                goals.targetsRevision = oldRevision
+                goals.proteinTarget = current.base.protein
+                goals.carbTarget = current.base.carb
+                goals.fatTarget = current.base.fat
+                goals.useWeeklyDistribution = current.weekly
+                goals.dayTypeAssignmentsData = oldAssignments
+                goals.dayTypeTargetsData = oldProfiles
+                goals.updatedAt = oldDate
+                throw error
+            }
+        }
     }
 
     /// Reconciles `.pending` and `.cancelled` files in `inbox/gram-meals/` into SwiftData.
@@ -95,6 +138,9 @@ final class GramInboxIngestor {
         }
 
         for meal in actionable {
+            if let delegation = meal.delegation, !delegation.isCurrent(in: store, for: .nutritionWrite) {
+                continue
+            }
             switch meal.status {
             case .pending:
                 guard (try? GramMealValidator.validate(meal)) != nil else {
@@ -151,10 +197,14 @@ final class GramInboxIngestor {
 
             case .cancelled:
                 revertPreviouslyAppliedMeal(id: meal.id)
-                try store.deleteGramMeal(id: meal.id)
+                if meal.delegation != nil {
+                    try store.saveGramMeal(meal.removalReceipt)
+                } else {
+                    try store.deleteGramMeal(id: meal.id)
+                }
                 cancelledIDs.append(meal.id)
 
-            case .ingested:
+            case .ingested, .removed:
                 break
             }
         }

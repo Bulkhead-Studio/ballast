@@ -10,6 +10,8 @@ Ballast brings Apple Health recovery, sleep and training together on iPhone. For
 - [Journal](Sources/Views/JournalView.swift) ranks frequent habits and compares the following day with days without each habit.
 - [Settings](Sources/Views/BallastSettingsView.swift) opens from the gear on Today. Agent Bridge & Diagnostics contains [Telegraph](../../tools/telegraph-mcp/README.md), private webhooks and sync status.
 
+Open **Settings → Agent Bridge & Diagnostics → Agents** on the managing iPhone. Choose a unique client ID, permissions, and optionally an expiration. Authorized actions run automatically except for new exercise definitions, which require review. To share actual sets, enable **Share Strength Log & Gyms** and grant **Strength log and gyms** to the specific agent. Check recent actions or revoke access there. **Change Status Access** is limited to looking up existing proposals for 24 hours.
+
 ## Body measurements and nightly patterns
 
 - The Body Mass card keeps the latest Apple Health reading separate from Trend Weight. Tap for Tare Trends or Apple Health. Expand **Body Trends** in Trends for five measurements.

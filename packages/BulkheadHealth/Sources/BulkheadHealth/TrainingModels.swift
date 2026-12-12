@@ -338,6 +338,8 @@ public struct TrainingRequest: Codable, Equatable, Identifiable, Sendable {
     public let agentID: String
     public let digest: String
     public let submittedAt: Date
+    // Older requests remain proposals. A new grant can never promote one to an autonomous edit.
+    public let grantID: UUID?
 }
 
 struct TrainingUndo: Codable, Equatable, Sendable {
@@ -358,6 +360,28 @@ public struct TrainingCalendar: Codable, Equatable, Sendable {
     public internal(set) var authorization: String?
     public internal(set) var receipts: [TrainingReceipt] = []
     public internal(set) var grant: TrainingGrant?
+    public internal(set) var agentGrants: [String: TelegraphGrant]?
+    // An absent field in older calendars grants no HTTP access.
+    var statusAccessGrantedAt: [String: Date]?
+
+    public static func validAgentID(_ id: String) -> Bool {
+        id.wholeMatch(of: /[a-zA-Z0-9._-]{1,64}/) != nil
+    }
+
+    func activeAgentGrant(_ agentID: String, now: Date) -> TelegraphGrant? {
+        guard ownerID != nil, Self.validAgentID(agentID),
+              let grant = agentGrants?[agentID], grant.agentID == agentID,
+              grant.expiresAt.map({ now < $0 }) ?? true else { return nil }
+        return grant
+    }
+
+    public func statusExpirations(now: Date = Date()) -> [String: Date] {
+        (statusAccessGrantedAt ?? [:]).compactMapValues { start in
+            let end = start.addingTimeInterval(24 * 3600)
+            return start <= now && now < end ? end : nil
+        }
+    }
+
     public var canUndo: Bool { undo?.revision == revision }
     public internal(set) var ownerID: UUID?
     var library: StrengthLibrary?

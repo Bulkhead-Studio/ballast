@@ -12,7 +12,7 @@ public struct TrainingProposal: Sendable {
     public private(set) var edits: [UUID: TrainingSlot] = [:]
 
     public init(_ request: TrainingRequest, in calendar: TrainingCalendar) throws {
-        let original = try calendar.applying(request.batch, agentID: request.agentID, now: Date())
+        let original = try calendar.applying(request.batch, agentID: request.agentID, now: Date(), grantID: request.grantID)
         guard original.preview.digest == request.digest else {
             throw TrainingError.conflict("digest", "The preview has changed.")
         }

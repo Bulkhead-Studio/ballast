@@ -13,7 +13,10 @@ private func callMCP(_ server: TelegraphMCPServer, _ payload: String) async thro
         .appendingPathComponent("telegraph-mcp-list-\(UUID().uuidString)", isDirectory: true)
     defer { try? FileManager.default.removeItem(at: tempDir) }
 
-    let server = TelegraphMCPServer(store: CoordinatedContainerFileStore(rootURL: tempDir))
+    let store = CoordinatedContainerFileStore(rootURL: tempDir)
+    _ = try BallastCommandRouter(store: store).updateConfig(.init(strengthScope: true, rawMacroMCPWriteScope: true))
+    try await grantAccess(store)
+    let server = TelegraphMCPServer(store: store)
 
     let initResp = try #require(await callMCP(server, #"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{}}"#))
     #expect(initResp.error == nil)
@@ -27,12 +30,19 @@ private func callMCP(_ server: TelegraphMCPServer, _ payload: String) async thro
     let tools = try #require(listResp.result?.objectValue?["tools"]?.arrayValue)
     let names = Set(tools.compactMap { $0.objectValue?["name"]?.stringValue })
     #expect(names == [
+        "get_training_change_status",
+        "get_gram_targets",
+        "set_gram_targets",
+        "get_body_trends",
+        "get_journal_entries",
+        "remove_journal_tags",
         "get_cockpit_snapshot",
         "explain_recovery",
         "get_trends",
         "get_workouts",
         "get_daily_summary",
         "get_medications",
+        "request_ballast_sync",
         "get_sync_status",
         "get_ballast_config",
         "set_ballast_config",
@@ -99,6 +109,7 @@ private func callMCP(_ server: TelegraphMCPServer, _ payload: String) async thro
         backgroundDeliveryEnabled: true
     ))
 
+    try await grantAccess(store)
     let server = TelegraphMCPServer(store: store)
 
     // 1. get_workouts with segments
@@ -137,6 +148,7 @@ private func callMCP(_ server: TelegraphMCPServer, _ payload: String) async thro
     defer { try? FileManager.default.removeItem(at: tempDir) }
 
     let store = CoordinatedContainerFileStore(rootURL: tempDir)
+    try await grantAccess(store)
     let server = TelegraphMCPServer(store: store)
     let planID = UUID()
 
@@ -230,6 +242,7 @@ private func callMCP(_ server: TelegraphMCPServer, _ payload: String) async thro
     defer { try? FileManager.default.removeItem(at: tempDir) }
 
     let store = CoordinatedContainerFileStore(rootURL: tempDir)
+    try await grantAccess(store)
     let server = TelegraphMCPServer(store: store)
     let mealID = UUID()
 
@@ -296,19 +309,19 @@ private func callMCP(_ server: TelegraphMCPServer, _ payload: String) async thro
     // 3. Validation failures return isError=true and do not write invalid meals.
     let negativeResp = try #require(await callMCP(
         server,
-        #"{"jsonrpc":"2.0","id":32,"method":"tools/call","params":{"name":"log_gram_meal","arguments":{"label":"Bad","protein_points":-1}}}"#
+        #"{"jsonrpc":"2.0","id":32,"method":"tools/call","params":{"name":"log_gram_meal","arguments":{"id":"\#(UUID().uuidString)","label":"Bad","protein_points":-1}}}"#
     ))
     #expect(negativeResp.result?.objectValue?["isError"]?.boolValue == true)
 
     let zeroResp = try #require(await callMCP(
         server,
-        #"{"jsonrpc":"2.0","id":33,"method":"tools/call","params":{"name":"log_gram_meal","arguments":{"label":"Empty"}}}"#
+        #"{"jsonrpc":"2.0","id":33,"method":"tools/call","params":{"name":"log_gram_meal","arguments":{"id":"\#(UUID().uuidString)","label":"Empty"}}}"#
     ))
     #expect(zeroResp.result?.objectValue?["isError"]?.boolValue == true)
 
     let badDateResp = try #require(await callMCP(
         server,
-        #"{"jsonrpc":"2.0","id":34,"method":"tools/call","params":{"name":"log_gram_meal","arguments":{"date":"2026-02-30","label":"Bad Date","protein_points":1}}}"#
+        #"{"jsonrpc":"2.0","id":34,"method":"tools/call","params":{"name":"log_gram_meal","arguments":{"id":"\#(UUID().uuidString)","date":"2026-02-30","label":"Bad Date","protein_points":1}}}"#
     ))
     #expect(badDateResp.result?.objectValue?["isError"]?.boolValue == true)
 
@@ -339,15 +352,15 @@ private func callMCP(_ server: TelegraphMCPServer, _ payload: String) async thro
     #expect(softCancelResp.result?.objectValue?["isError"]?.boolValue == false)
     #expect(try store.loadGramMeal(id: mealID)?.status == .cancelled)
 
-    // 6. Hard delete removes the inbox file.
+    // The agent cannot delete the inbox record before Gram reconciles a cancellation.
     let hardDeleteResp = try #require(await callMCP(
         server,
         """
         {"jsonrpc":"2.0","id":38,"method":"tools/call","params":{"name":"cancel_gram_meal","arguments":{"id":"\(mealID.uuidString)","hard_delete":true}}}
         """
     ))
-    #expect(hardDeleteResp.result?.objectValue?["isError"]?.boolValue == false)
-    #expect(try store.loadGramMeal(id: mealID) == nil)
+    #expect(hardDeleteResp.result?.objectValue?["isError"]?.boolValue == true)
+    #expect(try store.loadGramMeal(id: mealID)?.status == .cancelled)
 }
 
 @Test func mcpBallastCockpitConfigJournalAndOptionBDietaryMacrosRoundTrip() async throws {
@@ -365,18 +378,23 @@ private func callMCP(_ server: TelegraphMCPServer, _ payload: String) async thro
         activity: DailyActivitySummary(steps: 10_200, activeEnergyKcal: 650, exerciseMinutes: 50)
     ))
 
+    try await grantAccess(store)
     let server = TelegraphMCPServer(store: store)
 
     // 1. set_ballast_config + get_ballast_config
+    let denied = try #require(await callMCP(server,
+        #"{"jsonrpc":"2.0","id":39,"method":"tools/call","params":{"name":"set_ballast_config","arguments":{"raw_macro_mcp_write_scope":true,"ai_mode":"applePrivateCloudCompute"}}}"#))
+    #expect(denied.result?.objectValue?["isError"] == .bool(true))
+    _ = try BallastCommandRouter(store: store).updateConfig(.init(rawMacroMCPWriteScope: true))
     let cfgResp = try #require(await callMCP(
         server,
-        #"{"jsonrpc":"2.0","id":40,"method":"tools/call","params":{"name":"set_ballast_config","arguments":{"raw_macro_mcp_write_scope":true,"ai_mode":"applePrivateCloudCompute","sleep_goal_hours":8.0}}}"#
+        #"{"jsonrpc":"2.0","id":40,"method":"tools/call","params":{"name":"set_ballast_config","arguments":{"sleep_goal_hours":8.0}}}"#
     ))
     #expect(cfgResp.result?.objectValue?["isError"]?.boolValue == false)
     let cfgText = try #require(cfgResp.result?.objectValue?["content"]?.arrayValue?.first?.objectValue?["text"]?.stringValue)
     let decodedCfg = try BulkheadHealthCodec.makeDecoder().decode(BallastConfig.self, from: Data(cfgText.utf8))
     #expect(decodedCfg.scopes.rawMacroMCPWrite == true)
-    #expect(decodedCfg.aiMode == .applePrivateCloudCompute)
+    #expect(decodedCfg.aiMode == .off)
     #expect(decodedCfg.sleepGoalHours == 8.0)
 
     // 2. log_journal_entry
@@ -427,11 +445,11 @@ private func callMCP(_ server: TelegraphMCPServer, _ payload: String) async thro
     let cancelMacroResp = try #require(await callMCP(
         server,
         """
-        {"jsonrpc":"2.0","id":46,"method":"tools/call","params":{"name":"cancel_dietary_macros","arguments":{"id":"\(entryID.uuidString)","hard_delete":true}}}
+        {"jsonrpc":"2.0","id":46,"method":"tools/call","params":{"name":"cancel_dietary_macros","arguments":{"id":"\(entryID.uuidString)"}}}
         """
     ))
     #expect(cancelMacroResp.result?.objectValue?["isError"]?.boolValue == false)
-    #expect(try store.loadDietaryEntry(id: entryID) == nil)
+    #expect(try store.loadDietaryEntry(id: entryID)?.status == .cancelled)
 
     // 5. get_medications (Slice 3 iOS 26 read-only clinical confounder context)
     try store.saveMedicationsSnapshot(MedicationsSnapshot(

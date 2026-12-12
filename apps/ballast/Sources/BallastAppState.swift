@@ -225,6 +225,7 @@ final class BallastAppState {
         if healthSetup == .locked { await restoreHealth(); return }
         refreshSiblingDetection()
         aiAvailability = BallastAIService.availabilityReport()
+        if await consumeAgentSync() { return }
         if let outcome = await syncEngine.retryIfNeededOnUnlock() {
             recordHealthResult(outcome)
         } else {
@@ -251,8 +252,23 @@ final class BallastAppState {
         guard cloudKitCoordinator.isBallastPlanNotification(userInfo: userInfo) else {
             return false
         }
-        await refreshTraining()
+        if !(await consumeAgentSync()) { await refreshTraining() }
         return true
+    }
+
+    private func consumeAgentSync() async -> Bool {
+        let router = commandRouter, device = trainingDeviceID
+        let requested = await Task.detached {
+            (try? router.needsAgentSync(deviceID: device)) == true
+        }.value
+        guard requested, !isSyncing else { return false }
+        await syncNow()
+        return true
+    }
+
+    func agentActivity(_ grant: TelegraphGrant) async -> [TelegraphActivity] {
+        let router = commandRouter
+        return await Task.detached { (try? router.recentActivity(for: grant)) ?? [] }.value
     }
 
     func handleDeepLink(_ url: URL) async {
@@ -460,6 +476,16 @@ final class BallastAppState {
         await readTraining()
     }
 
+    func changeStatusAccess(for agent: String, allowed: Bool) async throws {
+        try await inboxProcessor.setStatusAccess(agentID: agent, allowed: allowed)
+        await readTraining()
+    }
+
+    func changeAgentAccess(for agent: String, grant: TelegraphGrant?) async throws {
+        try await inboxProcessor.setAgentGrant(agentID: agent, grant: grant)
+        await readTraining()
+    }
+
     func changeDelegation(_ grant: TrainingGrant?) async throws {
         try await inboxProcessor.setGrant(grant)
         await readTraining()
@@ -481,7 +507,7 @@ final class BallastAppState {
         let router = commandRouter
         do {
             let snapshot = try await Task.detached(priority: .userInitiated) {
-                (try router.trainingCalendar(), try router.trainingMailbox())
+                (try router.trainingCalendar(), try router.trainingReviewMailbox())
             }.value
             let auth = await watchScheduler.authorizationState()
             let rows = auth == .authorized ? await watchScheduler.scheduledPlans() : []

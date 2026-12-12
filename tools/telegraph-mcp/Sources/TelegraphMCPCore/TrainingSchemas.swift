@@ -5,33 +5,33 @@
 import Foundation
 import BulkheadHealth
 
-enum TrainingSchemas {
-    private static let string = JSONValue.object(["type": .string("string")])
-    private static let number = JSONValue.object(["type": .string("number")])
-    private static let bool = JSONValue.object(["type": .string("boolean")])
-    private static let uuid = JSONValue.object(["type": .string("string"), "format": .string("uuid")])
-    private static let day = JSONValue.object(["type": .string("string"), "format": .string("date")])
+enum ToolSchemas {
+    static let string = JSONValue.object(["type": .string("string")])
+    static let number = JSONValue.object(["type": .string("number")])
+    static let bool = JSONValue.object(["type": .string("boolean")])
+    static let uuid = JSONValue.object(["type": .string("string"), "format": .string("uuid")])
+    static let day = JSONValue.object(["type": .string("string"), "format": .string("date")])
     private static let time = JSONValue.object(["type": .string("string"), "pattern": .string("^([01][0-9]|2[0-3]):[0-5][0-9]$")])
     private static let zone = JSONValue.object(["type": .string("string"), "description": .string("IANA time zone for local day and time")])
 
-    private static func object(_ fields: ToolFields, _ required: [String] = [], open: Bool = false) -> JSONValue {
+    static func object(_ fields: ToolFields, _ required: [String] = [], open: Bool = false) -> JSONValue {
         .object(["type": .string("object"), "properties": .object(fields),
                  "additionalProperties": .bool(open), "required": .array(required.map(JSONValue.string))])
     }
 
-    private static func array(_ item: JSONValue, min: Int = 0, max: Int? = nil) -> JSONValue {
+    static func array(_ item: JSONValue, min: Int = 0, max: Int? = nil) -> JSONValue {
         var fields: ToolFields = ["type": .string("array"), "items": item, "minItems": .int(min)]
         if let max { fields["maxItems"] = .int(max) }
         return .object(fields)
     }
 
-    private static func integer(_ min: Int = 0, _ max: Int? = nil) -> JSONValue {
+    static func integer(_ min: Int = 0, _ max: Int? = nil) -> JSONValue {
         var fields: ToolFields = ["type": .string("integer"), "minimum": .int(min)]
         if let max { fields["maximum"] = .int(max) }
         return .object(fields)
     }
 
-    private static func choice(_ values: String...) -> JSONValue {
+    static func choice(_ values: String...) -> JSONValue {
         .object(["type": .string("string"), "enum": .array(values.map(JSONValue.string))])
     }
 
@@ -123,7 +123,7 @@ enum TrainingSchemas {
         ], ["id", "day", "title", "activity", "pinned", "status", "delivery", "watch_completed"]))
     ], ["revision", "programs", "sessions", "total", "offset"])
 
-    private static func tool(_ name: String, _ description: String, _ input: JSONValue, _ output: JSONValue,
+    static func tool(_ name: String, _ description: String, _ input: JSONValue, _ output: JSONValue,
                              write: Bool = false, destructive: Bool = false) -> JSONValue {
         .object([
             "name": .string(name), "description": .string(description), "inputSchema": input,
@@ -135,7 +135,7 @@ enum TrainingSchemas {
 
     private static let watchReceipt = object(["session_id": uuid, "receipt": receipt], ["session_id", "receipt"])
 
-    static let definitions: [JSONValue] = [
+    static let training: [JSONValue] = [
         tool("get_strength_context",
              "Read-only. Search variants by query and gym. Supply session_id or variant_id for actual sets, skips and substitutions, newest first. Each history page has up to 40 rows. Station weights are individual dumbbells or one plate per available pair. Bar or stack starts at base. Use the returned IDs in a preview, seconds for timed work and pair_total only for two dumbbells.",
              object(["query": string, "gym": string, "variant_id": string, "session_id": uuid, "offset": integer(0, 1_000_000)]),
@@ -154,7 +154,7 @@ enum TrainingSchemas {
              "Validate one batch without writing. Supply stable UUIDs. Define a programme before its sessions. Each put sets a whole slot. repeat_weeks includes the first week. Use custom for alerts, singleGoal for one goal, pacer for distance with time, or activity strength_training with exercises. Use custom_exercises only with strength sharing, a fresh UUID and a matching variant_id in the same batch. New definitions always require review. Strength sets exclude warmups. A warmup count uses the movement’s reps or seconds. transition_seconds is the rest between paired exercises. Only timed cardio syncs to Watch. Pinned and completed sessions are protected.",
              object(batch, ["change_id", "base_revision", "actions"]), preview),
         tool("apply_training_change",
-             "Queue the exact previewed batch plus digest for Ballast approval. Reuse change_id for retries. Read the receipt and scheduler state separately. Queued never means scheduled. A revised receipt keeps your digest and reports applied_digest for the user edit. Read the current plan again.",
+             "Queue the exact previewed batch plus digest. Ballast checks the grant again before automatic application. New custom exercises always need approval. A revised receipt carries applied_digest. Reuse change_id for retries. Read the receipt and scheduler state separately. Queued never means scheduled.",
              object(batch.merging(["digest": string]) { _, new in new }, ["change_id", "base_revision", "actions", "digest"]),
              receipt, write: true, destructive: true),
         tool("schedule_watch_workout",
@@ -169,25 +169,23 @@ enum TrainingSchemas {
              object(["status": choice("pending", "scheduled", "completed", "cancelled")]),
              object(["workouts": array(object([:], open: true))], ["workouts"])),
         tool("cancel_planned_workout",
-             "Queue cancellation of one accepted standalone workout using the current calendar revision. For queued changes, decline in Train.",
+             "Queue cancellation of one accepted standalone workout using the current calendar revision. For pending changes, wait for the phone to process them.",
              object(["id": uuid, "base_revision": integer()], ["id", "base_revision"]),
              watchReceipt, write: true, destructive: true)
     ]
 
-    static let inputs: [String: JSONValue] = Dictionary(uniqueKeysWithValues: definitions.compactMap {
-        guard let obj = $0.objectValue, let name = obj["name"]?.stringValue, let schema = obj["inputSchema"] else { return nil }
-        return (name, schema)
-    })
-
-    static func validate(_ name: String, _ fields: ToolFields) throws {
-        guard let input = inputs[name] else { throw ToolIssue("name", "Unknown training tool") }
-        try check(.object(fields), against: input, field: "arguments")
-    }
+    static let trainingNames = Set(training.compactMap { $0.objectValue?["name"]?.stringValue })
 
     // Only the schema vocabulary generated above is accepted. Further domain rules live in BulkheadHealth.
-    private static func check(_ value: JSONValue, against shape: JSONValue, field: String) throws {
+    static func check(_ value: JSONValue, against shape: JSONValue, field: String) throws {
         guard let schema = shape.objectValue else { throw ToolIssue(field, "Invalid input schema") }
         if let variants = schema["oneOf"]?.arrayValue {
+            if variants.contains(where: { $0.objectValue?["type"] == .string("string") }) {
+                guard let match = variants.first(where: {
+                    $0.objectValue?["type"] == .string(value.stringValue == nil ? "object" : "string")
+                }) else { throw ToolIssue(field, "Expected a string or object") }
+                return try check(value, against: match, field: field)
+            }
             guard let kind = value.objectValue?["kind"], let variant = variants.first(where: {
                 $0.objectValue?["properties"]?.objectValue?["kind"]?.objectValue?["enum"]?.arrayValue?.contains(kind) == true
             }) else { throw ToolIssue(field + ".kind", "Use program, put, move, skip or cancel") }
@@ -217,7 +215,14 @@ enum TrainingSchemas {
             guard let n = value.intValue, n >= (schema["minimum"]?.intValue ?? .min),
                   n <= (schema["maximum"]?.intValue ?? .max) else { throw ToolIssue(field, "Integer outside range") }
         case "number":
-            guard value.doubleValue?.isFinite == true else { throw ToolIssue(field, "Expected a number") }
+            guard let n = value.doubleValue, n.isFinite,
+                  n >= (schema["minimum"]?.doubleValue ?? -.infinity),
+                  n <= (schema["maximum"]?.doubleValue ?? .infinity) else {
+                throw ToolIssue(field, "Expected a number within the declared range")
+            }
+            if let step = schema["multipleOf"]?.doubleValue, n.truncatingRemainder(dividingBy: step) != 0 {
+                throw ToolIssue(field, "Value must use the declared step")
+            }
         case "boolean":
             guard value.boolValue != nil else { throw ToolIssue(field, "Expected true or false") }
         case "string":

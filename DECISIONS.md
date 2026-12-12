@@ -80,17 +80,41 @@ Append-only ledger of *why* and *what was rejected* across **Bulkhead Studio** (
 
 **Finish each observer delivery after its read.** [HealthKit observers](https://developer.apple.com/documentation/healthkit/executing-observer-queries) can wake Ballast for multiple samples from one weigh-in. The [sync engine](packages/BulkheadHealth/Sources/BulkheadHealth/HealthDeltaSyncEngine.swift) groups arrivals during a read into a follow-up pass. Acknowledging them immediately risks losing the last measurement.
 
-### Programming in Train
+## Private Telegraph change status
+
+**2026-12-12.** Keep the Swift server independent of any notes vault. [Private HTTP](tools/telegraph-mcp/Sources/TelegraphMCPCore/PrivateEndpoint.swift) uses Tailscale Serve, one loopback process per agent and a revocable local credential. An authenticated call can reach only [change status](tools/telegraph-mcp/Sources/TelegraphMCPCore/StatusTool.swift). Sharing the full stdio dispatcher or a notes OAuth grant would conflate independent permissions.
+
+The [calendar owner](packages/BulkheadHealth/Sources/BulkheadHealth/TrainingCoordinator.swift) grants up to 24 hours per agent. Changing read access leaves pending decisions, edit delegation, calendar revision and Watch scheduling alone. Changing the managing phone clears grants. The [two-agent test](tools/telegraph-mcp/Tests/TelegraphMCPTests/TrainingToolsTests.swift) covers both discovery and invocation. Public hosting and health disclosure require separate decisions.
+
+## Delegated Telegraph commands
+
+**2026-12-12 · One [phone grant](packages/BulkheadHealth/Sources/BulkheadHealth/TelegraphGrant.swift) per agent.** This supersedes the status-only HTTP limit for clients explicitly paired in [Agents](apps/ballast/Sources/Views/AgentAccessView.swift). Existing 24-hour permissions retain their original scope. New grants work over stdio and optionally private HTTP. Default to no access and require a separate choice for medications. Reject automatic elevation of old clients and a single global owner token. Mixed [reports](packages/BulkheadHealth/Sources/BulkheadHealth/AgentReports.swift) restrict nested fields as well as tools.
+
+**Automatic execution within the grant.** Bind a preview to the grant ID and recheck it on iPhone. Keep revisions, manual pins, Watch reconciliation and undo in the [existing coordinator](packages/BulkheadHealth/Sources/BulkheadHealth/TrainingCoordinator.swift). Replacing a grant invalidates outstanding edits. [Gram](packages/BulkheadHealth/Sources/BulkheadHealth/GramTargetsInbox.swift) owns target commits and meal ingestion. Acknowledging a write at the Mac would hide conflicts and offline delivery. Tare retains exclusive ownership of scale settings, held readings and body sample writes.
+
+**Keep the Mac server independent.** Reuse Forepeak’s approach to discovery, per-call checks and [official SDK tests](tools/telegraph-mcp/Tests/Interop/telegraph_test.go). The [OAuth resource](tools/telegraph-mcp/Sources/TelegraphMCPCore/OAuthResource.swift) delegates consent and token management to an existing authorization server. Embedding a second identity service or loading a notes vault would add state and conflate unrelated grants. OAuth support changes client compatibility. Hosted health disclosure and App Store eligibility remain separate [privacy decisions](SECURITY.md).
+
+## Compact Telegraph interface
+
+**2026-12-12 · Planned for evaluation.** Broad grants repeat the [training action schema](tools/telegraph-mcp/Sources/TelegraphMCPCore/TrainingSchemas.swift) and some questions need only a few fields from a long report. Evaluate four private MCP tools (`guide`, `query`, `preview`, `change`) over the existing Swift operations. Fetch schemas and bundled workflow skills on demand. Keep a tool-based fallback for clients without native skills. Combining preview and writes into a single executor would hide their different effects from clients.
+
+Apply the [phone grant](tools/telegraph-mcp/Sources/TelegraphMCPCore/ToolAccess.swift) before selecting or aggregating data and recheck delegated changes at commit. Skills convey no authority. Keep the current interface until [interoperability tests](tools/telegraph-mcp/Tests/Interop/telegraph_test.go) and synthetic tasks show equivalent capabilities, denials and receipts. Measure whole-task cost including skill loads, retries and results for narrow and broad grants. A smaller catalogue alone can increase cost for a limited client.
+
+## Programming in Train
 
 **2026-12-12 · The accepted calendar feeds both views.** [Programme](apps/ballast/Sources/Views/TrainProgramme.swift) groups civil days from the block start. Count prescribed work sets and runs with a fully timed prescription separately. Guessing durations from distance or mixing actuals into the plan would obscure what the agent changed. By lift keeps variant, station and load basis distinct. Each unidentified occurrence stands alone.
 
 **Review an amended copy once.** [TrainingProposal](packages/BulkheadHealth/Sources/BulkheadHealth/TrainingProposal.swift) expands repeats before a target can change. The coordinator checks the original request and the edited version, pins just the edited occurrences and commits one undo plus a revised receipt. Editing the mailbox item in place would break digest retries. Approval for an existing programme only covers future additions, edits and moves. A grant cannot survive the programme's removal.
 
+**2026-12-12 · Strength access belongs to a specific agent.** Calendar access alone must never reveal loads actually lifted, skips or gym inventory. The [tool policy](tools/telegraph-mcp/Sources/TelegraphMCPCore/ToolAccess.swift) requires both the phone’s sharing switch and an explicit strength grant. A global switch alone would silently expand every existing planner’s access. The [phone](packages/BulkheadHealth/Sources/BulkheadHealth/TrainingCoordinator.swift) checks the grant again before applying a change. [Tests](tools/telegraph-mcp/Tests/TelegraphMCPTests/TrainingToolsTests.swift) cover two agents, revocation and status-only readback after revision.
+
 **Custom movements share one private library.** Telegraph can [propose](tools/telegraph-mcp/README.md#strength) new UUIDs alongside the sessions using them. Always review new definitions, including under delegation. Keep optional future media separate by UUID. The intended import path is a user-reviewed local copy with format and size validation, offline fallback and explicit removal. Remote links, arbitrary file paths and embedded agent content are excluded from the current schema.
 
 **Skipping resolves one planned position.** [LiftRecord](packages/BulkheadHealth/Sources/BulkheadHealth/LiftRecord.swift) distinguishes warm-ups and work by occurrence, exercise and ordinal. A skip has no performance. Counting zero as a skip would discard failed attempts. Deleting the prescription would change later weeks. Superset transitions and warm-up rests may override the working rest.
 
-### Ballast strength in Train
+## Ballast strength in Train
+
+**2026-12-12 · Live logging is the primary gym workflow.** Ballast must help the athlete record actual work during the session, including changes made between sets. The agent can supply a plan in advance. Requiring a return to the calendar editor for a gym-floor change interrupts the workout. Linking a completed Health workout cannot reconstruct those decisions. The [current start rule](packages/BulkheadHealth/Sources/BulkheadHealth/LiftRecord.swift) requires a populated plan. [Planned-lift tests](apps/ballast/Tests/BallastUITests/LiftTests.swift) prove only that path. A separate acceptance case remains open for starting without a plan, adding work in progress, resuming after interruption and finishing once without rewriting a template.
 
 **2026-12-12 · Pick an identity, then choose the equipment.** The [offline index](packages/BulkheadHealth/Sources/BulkheadHealth/StrengthLibrary.swift) gives each variant a stable ID and tracking rule. A station identifies a particular implement at one gym. The [picker](apps/ballast/Sources/Views/ExercisePicker.swift) ranks favorites and recent work without a media dependency. An old “Row” can still be logged. Matching it by spelling would mix different stations or sides. New variants and station edits commit with the session so cancelling the editor leaves the library alone.
 
@@ -106,6 +130,6 @@ Append-only ledger of *why* and *what was rejected* across **Bulkhead Studio** (
 
 **Keep missed days explicit.** [Move Session](apps/ballast/Sources/Views/TrainReschedule.swift) previews one occurrence or also shifts later unpinned, unstarted lifts in that programme by civil days. A blanket date offset could move fixed runs or completed work. Manual sessions are pinned. [Telegraph](tools/telegraph-mcp/README.md) gets a separate, initially disabled read permission for gym data and actuals. Its write surface remains the existing preview, review and receipt path. The system share sheet lets the user choose where to send a revision request.
 
-### Ballast Health setup after an upgrade
+## Ballast Health setup after an upgrade
 
 **2026-12-12 · Separate setup from daily readings.** [Today](apps/ballast/Sources/Views/HealthPlaceholder.swift) waits for [HealthKit’s request status](https://developer.apple.com/documentation/healthkit/hkhealthstore/getrequeststatusforauthorization(toshare:read:completion:)). A completed review can include denied reads. Neither an empty day nor a shared iCloud status establishes local consent. A returning phone with no dashboard gets a [local daily refresh](packages/BulkheadHealth/Sources/BulkheadHealth/HealthDeltaSyncEngine.swift) without a new authorization request. Reusing full sync on every empty launch could advance workout anchors or send extra webhook events.

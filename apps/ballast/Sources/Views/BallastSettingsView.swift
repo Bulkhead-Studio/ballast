@@ -146,6 +146,16 @@ private struct BridgeSettingsView: View {
                     set: { v in Task { await state.updateConfig(BallastConfigPatch(strengthScope: v)) } }
                 ))
                 .disabled(!state.config.scopes.telegraphMCP)
+                NavigationLink {
+                    AgentAccessView(state: state)
+                } label: {
+                    Label("Agents", systemImage: "person.2.fill")
+                }
+                NavigationLink {
+                    ChangeStatusAccessView(state: state)
+                } label: {
+                    Label("Change Status Access", systemImage: "person.badge.clock")
+                }
                 Toggle("Private Delta Webhooks", isOn: Binding(
                     get: { state.config.scopes.privateWebhooks },
                     set: { v in Task { await state.updateConfig(BallastConfigPatch(privateWebhooksScope: v)) } }
@@ -266,5 +276,89 @@ private struct BridgeSettingsView: View {
         }
         .navigationTitle("Agent Bridge & Diagnostics")
         .navigationBarTitleDisplayMode(.inline)
+    }
+}
+
+private struct ChangeStatusAccessView: View {
+    let state: BallastAppState
+    @State private var agent = ""
+    @State private var confirming = false
+    @State private var saving = false
+    @State private var failure: String?
+
+    var body: some View {
+        let active = state.training.statusExpirations()
+        Form {
+            Section {
+                TextField("Agent ID", text: $agent)
+                    .textInputAutocapitalization(.never)
+                    .autocorrectionDisabled()
+                Button("Allow for 24 Hours") { confirming = true }
+                    .disabled(!TrainingCalendar.validAgentID(agent) || active[agent] != nil ||
+                              state.training.agentGrants?[agent] != nil || !state.ownsCalendar || !state.config.scopes.telegraphMCP)
+                    .confirmationDialog("Allow \(agent) to check its own changes?", isPresented: $confirming,
+                                        titleVisibility: .visible) {
+                        Button("Allow Status Checks") { change(agent, allowed: true) }
+                    } message: {
+                        Text("For 24 hours, this agent can check whether its existing changes are queued, accepted, revised or rejected. This gives it no editing rights.")
+                    }
+            } header: {
+                Text("Private Telegraph")
+            } footer: {
+                if !state.ownsCalendar {
+                    Text("Manage access on the iPhone that owns your training calendar.")
+                } else if !state.config.scopes.telegraphMCP {
+                    Text("Telegraph is off. Turning it back on restores unexpired access.")
+                } else if !state.isICloudContainer {
+                    Text("Saved only on this device. Connect private iCloud to sync with your Mac.")
+                } else if state.training.agentGrants?[agent] != nil {
+                    Text("Manage this agent’s permissions in Agents.")
+                } else {
+                    Text("Enter the exact agent ID configured on your Mac. Use 1–64 letters, digits, dots, underscores or hyphens.")
+                }
+            }
+            if !active.isEmpty {
+                Section {
+                    ForEach(active.keys.sorted(), id: \.self) { id in
+                        if let end = active[id] {
+                            HStack {
+                                VStack(alignment: .leading) {
+                                    Text(id)
+                                    Text("Until \(end.formatted(date: .abbreviated, time: .shortened))")
+                                        .font(.caption).foregroundStyle(.secondary)
+                                }
+                                Spacer()
+                                Button("Revoke", role: .destructive) { change(id, allowed: false) }
+                                    .buttonStyle(.borderless)
+                                    .accessibilityLabel("Revoke \(id)")
+                                    .disabled(!state.ownsCalendar)
+                            }
+                        }
+                    }
+                } header: {
+                    Text("Allowed agents")
+                } footer: {
+                    Text("Revocation takes effect when your Mac syncs. For immediate removal, delete the agent’s credential file on your Mac.")
+                }
+            }
+            if let failure { Text(failure).foregroundStyle(.red) }
+        }
+        .disabled(saving)
+        .navigationTitle("Change Status Access")
+        .navigationBarTitleDisplayMode(.inline)
+    }
+
+    private func change(_ id: String, allowed: Bool) {
+        saving = true
+        failure = nil
+        Task {
+            defer { saving = false }
+            do {
+                try await state.changeStatusAccess(for: id, allowed: allowed)
+                if allowed { agent = "" }
+            } catch {
+                failure = "Could not update access. Check the managing iPhone and try again."
+            }
+        }
     }
 }

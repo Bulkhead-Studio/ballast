@@ -660,3 +660,51 @@ private struct Fixture {
     #expect(saved.suggestion(for: press)?.load != 25)
     #expect(await watch.submitted == [fixed.id])
 }
+
+@Test func statusGrantsBelongToOnePhoneAndExpireIndependentlyOfEdits() async throws {
+    let f = Fixture()
+    defer { f.cleanup() }
+    let owner = WorkoutInboxProcessor(store: f.store, scheduler: Watch(), deviceID: UUID())
+    let other = WorkoutInboxProcessor(store: f.store, scheduler: Watch(), deviceID: UUID())
+    let now = f.now
+    #expect(!f.router.canReadChangeStatus(agentID: "coach", now: now))
+    try await owner.setStatusAccess(agentID: "coach", allowed: true, now: now)
+    #expect(f.router.canReadChangeStatus(agentID: "coach", now: now))
+    #expect(!f.router.canReadChangeStatus(agentID: "coach", now: now.addingTimeInterval(-1)))
+    #expect(!f.router.canReadChangeStatus(agentID: "coach", now: now.addingTimeInterval(86400)))
+    #expect(!f.router.canReadChangeStatus(agentID: "other", now: now))
+    #expect(try f.router.trainingCalendar().revision == 0)
+    #expect(try f.router.trainingCalendar().grant == nil)
+    await #expect(throws: TrainingError.self) { try await other.setStatusAccess(agentID: "other", allowed: true) }
+    await #expect(throws: TrainingError.self) { try await owner.setStatusAccess(agentID: "bad id", allowed: true) }
+
+    try await owner.setStatusAccess(agentID: "other", allowed: true, now: now)
+    try await owner.setStatusAccess(agentID: "coach", allowed: false, now: now)
+    #expect(!f.router.canReadChangeStatus(agentID: "coach", now: now))
+    #expect(f.router.canReadChangeStatus(agentID: "other", now: now))
+    _ = try f.router.updateConfig(.init(telegraphMCPScope: false))
+    #expect(!f.router.canReadChangeStatus(agentID: "other", now: now))
+    await #expect(throws: TrainingError.self) { try await owner.setStatusAccess(agentID: "coach", allowed: true) }
+    _ = try f.router.updateConfig(.init(telegraphMCPScope: true))
+    try await other.claimCalendar()
+    #expect(!f.router.canReadChangeStatus(agentID: "other", now: now))
+}
+
+@Test func remoteStatusRequiresReadableSyncedState() async throws {
+    let f = Fixture()
+    defer { f.cleanup() }
+    let owner = WorkoutInboxProcessor(store: f.store, scheduler: Watch(), deviceID: UUID())
+    try await owner.setStatusAccess(agentID: "reader", allowed: true)
+    #expect(f.router.canReadChangeStatus(agentID: "reader"))
+    #expect(!f.router.canReadChangeStatus(agentID: "Reader"))
+    for path in ["config/ballast-config.json", "training/calendar.json"] {
+        let file = f.dir.appendingPathComponent(path)
+        let data = try Data(contentsOf: file)
+        try FileManager.default.removeItem(at: file)
+        #expect(!f.router.canReadChangeStatus(agentID: "reader"))
+        try Data("{".utf8).write(to: file)
+        #expect(!f.router.canReadChangeStatus(agentID: "reader"))
+        try data.write(to: file)
+        #expect(f.router.canReadChangeStatus(agentID: "reader"))
+    }
+}

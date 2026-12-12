@@ -437,7 +437,20 @@ public final class CoordinatedContainerFileStore: HealthContainerStore, @uncheck
         return items.filter { $0.pathExtension.lowercased() == "json" }.sorted { $0.lastPathComponent < $1.lastPathComponent }
     }
 
-    func writeJSON<T: Encodable>(_ value: T, to fileURL: URL, immutable: Bool = false) throws {
+    /// Compare inside the same coordination block as the write. Separate agents run in separate processes.
+    func replaceJSON<T: Codable & Equatable>(_ value: T, at url: URL, replacing previous: T?) throws {
+        try writeJSON(value, to: url, immutable: previous == nil) { path in
+            if let previous {
+                let current = try BulkheadHealthCodec.makeDecoder().decode(T.self, from: Data(contentsOf: path))
+                guard current == previous else {
+                    throw TrainingError.conflict("id", "This item changed. Refresh before editing.")
+                }
+            }
+        }
+    }
+
+    func writeJSON<T: Encodable>(_ value: T, to fileURL: URL, immutable: Bool = false,
+                                 validate: ((URL) throws -> Void)? = nil) throws {
         let data = try BulkheadHealthCodec.makeEncoder().encode(value)
         let parent = fileURL.deletingLastPathComponent()
         try fileManager.createDirectory(at: parent, withIntermediateDirectories: true)
@@ -450,6 +463,7 @@ public final class CoordinatedContainerFileStore: HealthContainerStore, @uncheck
                 if immutable, fileManager.fileExists(atPath: coordinatedURL.path) {
                     throw TrainingError.conflict("id", "This change ID is already in use.")
                 }
+                try validate?(coordinatedURL)
                 try data.write(to: coordinatedURL, options: [.atomic])
             } catch {
                 writeError = error

@@ -467,6 +467,7 @@ struct GoalWizardView: View {
             targets[.social] = DayTargets(protein: proteinPoints, carb: carbPoints + 0.5, fat: fatPoints + 0.5)
             goals.dayTypeTargets = targets
         }
+        goals.targetsRevision = UUID()
         goals.updatedAt = Date()
         dismiss()
     }
