@@ -97,3 +97,68 @@ private actor FeatureSchedule: WatchWorkoutScheduling {
     try watch.accept(try #require(WatchOffer(next, library: .init())))
     #expect(watch.offer?.execution != offer.execution)
 }
+
+private actor RetiredWorkoutKitMock: WatchWorkoutScheduling {
+    let capacity = 0
+    var rows: [ScheduledWatchPlanSummary] = []
+    var queryCount = 0
+
+    nonisolated func isSupported() -> Bool { false }
+    func authorizationState() async -> WatchSchedulerAuthState {
+        queryCount += 1
+        return rows.isEmpty ? .unsupported : .authorized
+    }
+    func requestAuthorization() async -> WatchSchedulerAuthState { .unsupported }
+    func scheduledPlans() async -> [ScheduledWatchPlanSummary] { rows }
+    func schedule(_ planned: PlannedWatchWorkout) async throws -> WorkoutPlan {
+        throw CocoaError(.featureUnsupported)
+    }
+    func remove(_ planned: PlannedWatchWorkout) async throws {
+        rows.removeAll { $0.id == planned.id && $0.scheduledDate == planned.scheduledFor }
+    }
+    func seed(_ row: ScheduledWatchPlanSummary) { rows.append(row) }
+}
+
+@Test func retiredWorkoutKitRetractsLegacyManagedOnceWithoutChurningUnmanagedRows() async throws {
+    let dir = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+    defer { try? FileManager.default.removeItem(at: dir) }
+    let store = CoordinatedContainerFileStore(rootURL: dir)
+    let router = BallastCommandRouter(store: store)
+
+    // Seed calendar with one legacy Ballast-submitted WorkoutKit run plus one unmanaged third-party WorkoutKit row.
+    let run = TrainingSlot(day: "2027-03-09", time: "11:00", timeZone: "UTC", title: "Easy",
+                           goal: .init(goalKind: .timeSeconds, goalValue: 900))
+    let start = try #require(run.date)
+    let now = start.addingTimeInterval(-3600)
+    let legacyPlan = run.prescription(at: start)
+    let thirdParty = ScheduledWatchPlanSummary(id: UUID(), displayName: "ThirdParty", activityType: "running",
+                                               scheduledDate: start.addingTimeInterval(3600), isComplete: false)
+    let managed = ScheduledWatchPlanSummary(id: run.id, displayName: run.title, activityType: "running",
+                                            scheduledDate: start, isComplete: false)
+
+    var seeded = TrainingCalendar()
+    seeded.entries = [TrainingEntry(slot: run)]
+    seeded.submitted[run.id.uuidString] = legacyPlan
+    try router.persist(seeded)
+
+    let scheduler = RetiredWorkoutKitMock()
+    await scheduler.seed(managed)
+    await scheduler.seed(thirdParty)
+    let phone = WorkoutInboxProcessor(store: store, scheduler: scheduler)
+
+    // Pass 1: retracts ONLY Ballast's legacy managed row, leaves unmanaged third-party row intact, sets .notApplicable.
+    let firstReport = try await phone.processInbox(now: now)
+    #expect(firstReport.cancelledIDs == [run.id])
+    #expect(await scheduler.scheduledPlans() == [thirdParty])
+    let afterFirst = try router.trainingCalendar()
+    #expect(afterFirst.submitted.isEmpty)
+    #expect(afterFirst.entries.first?.delivery == .notApplicable)
+    #expect(afterFirst.authorization == WatchSchedulerAuthState.unsupported.rawValue)
+
+    // Pass 2 (30 minutes later): zero WorkoutKit queries and zero calendar rewrites even though unmanaged row remains.
+    let queriesBefore = await scheduler.queryCount
+    let secondReport = try await phone.processInbox(now: now.addingTimeInterval(1800))
+    #expect(secondReport == InboxSyncReport())
+    #expect(await scheduler.queryCount == queriesBefore)
+    #expect(try router.trainingCalendar() == afterFirst)
+}

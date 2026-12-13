@@ -116,6 +116,7 @@ final class BallastAppState {
     // Watch plans
     private let liftLink = LiftLink()
     private(set) var wrist: WatchReport?
+    private(set) var isWatchAppAvailable = false
     var training = TrainingCalendar()
     var trainingFocus: TrainingSlot?
     var trainingRequests: [TrainingRequest] = []
@@ -321,8 +322,14 @@ final class BallastAppState {
         ScaleRuntime.setEnabled(features.scale)
         liftLink.activate(
             { [weak self] data in Task { await self?.receiveWatch(data) } },
-            livePacket: { [weak self] packet in Task { await self?.handleWatchCompanionPacket(packet) } }
+            livePacket: { [weak self] packet in Task { await self?.handleWatchCompanionPacket(packet) } },
+            watchStateChange: { [weak self] in
+                guard let self else { return }
+                let available = self.liftLink.isWatchAppAvailable
+                if self.isWatchAppAvailable != available { self.isWatchAppAvailable = available }
+            }
         )
+        isWatchAppAvailable = liftLink.isWatchAppAvailable
         LiftHealthRecorder.shared.onWatchCommand = { [weak self] packet in
             Task { await self?.handleWatchCompanionPacket(packet) }
         }
@@ -768,10 +775,10 @@ final class BallastAppState {
         try publishWatch()
     }
 
-    var isWatchAppAvailable: Bool { liftLink.isWatchAppAvailable }
-
     func awaitWatchActivation() async {
         await liftLink.awaitActivation()
+        let available = liftLink.isWatchAppAvailable
+        if isWatchAppAvailable != available { isWatchAppAvailable = available }
     }
 
     func retryWatch() {
@@ -804,14 +811,16 @@ final class BallastAppState {
 
     func launchCardioOnWatch(entry: TrainingEntry?, activity: String, title: String, indoor: Bool) async throws {
         let plan = entry.flatMap { WatchRunPlan.plan(for: $0.slot) }
-        pendingCardioLaunch = WatchCardioLaunch(
+        let launch = WatchCardioLaunch(
             plannedSlotID: entry?.id,
             activity: activity,
             title: title,
             indoor: indoor,
             plan: plan
         )
+        pendingCardioLaunch = launch
         try? publishWatch()
+        liftLink.sendPacket(.cardioLaunch(launch))
         try await LiftHealthRecorder.shared.startCardioOnWatch(activity: activity, indoor: indoor)
     }
 
@@ -868,7 +877,7 @@ final class BallastAppState {
             await LiftHealthRecorder.shared.handleWatchHealthUnavailable(execution: execution)
         case .watchEndedLocally(let execution):
             LiftHealthRecorder.shared.handleWatchEndedLocally(execution: execution)
-        case .metrics, .snapshot, .finish, .discard:
+        case .metrics, .snapshot, .finish, .discard, .cardioLaunch:
             break
         }
     }
@@ -1123,6 +1132,8 @@ final class BallastAppState {
             return (status, loadedConfig, workouts, result, nutrition, supplements, conditionsResult, trainingMetrics)
         }.value
         guard read == snapshotRead, selected == features else { return }
+        let previousWatchMaxHR = resolvedWatchMaxHeartRateBPM
+        let previousWatchRestingHR = resolvedWatchRestingHeartRateBPM
         if syncStatus != snapshot.0 { syncStatus = snapshot.0 }
         if let current = snapshot.1, config == startingConfig {
             let previousMirror = mirrorHealthGate.isEnabled
@@ -1162,6 +1173,10 @@ final class BallastAppState {
             }
         }
         if didChangeDisplay { reportRevision += 1 }
+        if hasLoadedTraining,
+           resolvedWatchMaxHeartRateBPM != previousWatchMaxHR || resolvedWatchRestingHeartRateBPM != previousWatchRestingHR {
+            try? publishWatch()
+        }
     }
 
     private static func loadWebhookConfiguration(_ keychain: any KeychainStore) -> WebhookConfiguration {

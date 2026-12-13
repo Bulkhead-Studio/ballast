@@ -24,6 +24,8 @@ final class WatchState {
     private var lastPhoneLiveLift: PhoneLiveLift?
     private var lastCardioLaunch: WatchCardioLaunch?
     private var consumedCardioLaunchIDs: [UUID] = []
+    private var cardioLaunchWaiters: [(id: UUID, activity: HKWorkoutActivityType, continuation: CheckedContinuation<Void, Never>)] = []
+    private var cardioLaunchTimeouts: [UUID: Task<Void, Never>] = [:]
     private var unavailableCompanionExec: UUID?
     private var localEndedCompanionExec: UUID?
     private var activationTask: Task<Void, Never>?
@@ -135,22 +137,11 @@ final class WatchState {
         case .running, .cycling, .walking, .swimming:
             guard !companion.active, !run.active, !journal.started || journal.complete else { return }
             let routeOptIn = UserDefaults.standard.bool(forKey: "run.route")
-            let includeRoute = routeOptIn && configuration.locationType == .outdoor
-            let matchedPlan: WatchRunPlan? = {
-                guard let launch = lastCardioLaunch,
-                      !consumedCardioLaunchIDs.contains(launch.id),
-                      abs(launch.createdAt.timeIntervalSinceNow) <= 120,
-                      Self.matchesActivity(launch.activity, configuration.activityType) else {
-                    return nil
-                }
-                consumedCardioLaunchIDs.append(launch.id)
-                if consumedCardioLaunchIDs.count > 32 {
-                    consumedCardioLaunchIDs = Array(consumedCardioLaunchIDs.suffix(32))
-                }
-                lastCardioLaunch = nil
-                guard let slotID = launch.plannedSlotID else { return nil }
-                return launch.plan ?? (state.runs ?? []).first(where: { $0.id == slotID })
-            }()
+            let includeRoute = routeOptIn && configuration.locationType == .outdoor && configuration.activityType != .swimming
+            if !hasMatchingCardioLaunch(for: configuration.activityType) {
+                await awaitCardioLaunch(for: configuration.activityType, timeoutSeconds: 1.2)
+            }
+            let matchedPlan = consumeMatchingCardioLaunch(for: configuration.activityType)
             await startCardio(
                 plan: matchedPlan,
                 includeRoute: includeRoute,
@@ -161,6 +152,51 @@ final class WatchState {
         default:
             break
         }
+    }
+
+    private func hasMatchingCardioLaunch(for activityType: HKWorkoutActivityType) -> Bool {
+        guard let launch = lastCardioLaunch,
+              !consumedCardioLaunchIDs.contains(launch.id),
+              abs(launch.createdAt.timeIntervalSinceNow) <= 120,
+              Self.matchesActivity(launch.activity, activityType) else { return false }
+        return true
+    }
+
+    private func consumeMatchingCardioLaunch(for activityType: HKWorkoutActivityType) -> WatchRunPlan? {
+        guard hasMatchingCardioLaunch(for: activityType), let launch = lastCardioLaunch else { return nil }
+        consumedCardioLaunchIDs.append(launch.id)
+        if consumedCardioLaunchIDs.count > 32 {
+            consumedCardioLaunchIDs = Array(consumedCardioLaunchIDs.suffix(32))
+        }
+        lastCardioLaunch = nil
+        guard let slotID = launch.plannedSlotID else { return nil }
+        return launch.plan ?? (state.runs ?? []).first(where: { $0.id == slotID })
+    }
+
+    private func awaitCardioLaunch(for activityType: HKWorkoutActivityType, timeoutSeconds: Double) async {
+        guard !hasMatchingCardioLaunch(for: activityType) else { return }
+        let token = UUID()
+        await withCheckedContinuation { continuation in
+            cardioLaunchWaiters.append((token, activityType, continuation))
+            cardioLaunchTimeouts[token] = Task { @MainActor [weak self] in
+                try? await Task.sleep(for: .seconds(timeoutSeconds))
+                guard !Task.isCancelled else { return }
+                self?.resumeCardioLaunchWaiter(id: token)
+            }
+        }
+    }
+
+    private func resumeCardioLaunchWaiter(id: UUID) {
+        cardioLaunchTimeouts.removeValue(forKey: id)?.cancel()
+        if let idx = cardioLaunchWaiters.firstIndex(where: { $0.id == id }) {
+            let waiter = cardioLaunchWaiters.remove(at: idx)
+            waiter.continuation.resume()
+        }
+    }
+
+    private func notifyCardioLaunchArrived(_ launch: WatchCardioLaunch) {
+        let matching = cardioLaunchWaiters.filter { Self.matchesActivity(launch.activity, $0.activity) }.map(\.id)
+        for id in matching { resumeCardioLaunchWaiter(id: id) }
     }
 
     private static func matchesActivity(_ name: String, _ type: HKWorkoutActivityType) -> Bool {
@@ -186,6 +222,11 @@ final class WatchState {
         case .discard(let exec):
             if let exec, lastPhoneLiveLift?.execution == exec { lastPhoneLiveLift = nil }
             Task { await companion.discardFromPhone(execution: exec) }
+        case .cardioLaunch(let launch):
+            if !consumedCardioLaunchIDs.contains(launch.id) {
+                lastCardioLaunch = launch
+                notifyCardioLaunchArrived(launch)
+            }
         default:
             break
         }
@@ -219,6 +260,7 @@ final class WatchState {
                 let incomingLive = reply.liveLift
                 if let launch = reply.cardioLaunch, !consumedCardioLaunchIDs.contains(launch.id) {
                     lastCardioLaunch = launch
+                    notifyCardioLaunchArrived(launch)
                 }
                 if !outcomes.isEmpty || incomingLive != nil {
                     Task { @MainActor [weak self] in

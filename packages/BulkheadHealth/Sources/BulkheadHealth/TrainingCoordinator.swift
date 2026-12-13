@@ -240,7 +240,8 @@ public actor WorkoutInboxProcessor {
             calendar.entries.append(entry)
         }
         if calendar.entries.count != initial.entries.count { calendar.revision += 1 }
-        let access = await scheduler.authorizationState()
+        let shouldQueryWatch = scheduler.isSupported() || !calendar.submitted.isEmpty
+        let access = shouldQueryWatch ? await scheduler.authorizationState() : .unsupported
         let rows = access == .authorized ? await scheduler.scheduledPlans() : []
         let agentConfig = try router.store.loadConfig()
         let features = agentConfig?.features ?? BallastFeatures()

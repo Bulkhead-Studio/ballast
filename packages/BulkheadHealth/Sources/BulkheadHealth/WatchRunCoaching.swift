@@ -85,6 +85,7 @@ public enum HeartRateZones {
 
 public struct RunSplit: Codable, Equatable, Identifiable, Sendable {
     public let index: Int
+    public let lapNumber: Int?
     public let distanceMeters: Double
     public let durationSeconds: Double
     public let averageBPM: Double?
@@ -92,6 +93,8 @@ public struct RunSplit: Codable, Equatable, Identifiable, Sendable {
     public let completedAtElapsed: Double
 
     public var id: Int { index }
+
+    public var displayNumber: Int { lapNumber ?? index }
 
     public var paceSecondsPerKm: Double? {
         guard distanceMeters >= 10, durationSeconds > 0 else { return nil }
@@ -105,6 +108,7 @@ public struct RunSplit: Codable, Equatable, Identifiable, Sendable {
 
     public init(
         index: Int,
+        lapNumber: Int? = nil,
         distanceMeters: Double,
         durationSeconds: Double,
         averageBPM: Double?,
@@ -112,6 +116,7 @@ public struct RunSplit: Codable, Equatable, Identifiable, Sendable {
         completedAtElapsed: Double
     ) {
         self.index = index
+        self.lapNumber = lapNumber
         self.distanceMeters = distanceMeters
         self.durationSeconds = durationSeconds
         self.averageBPM = averageBPM
@@ -177,6 +182,7 @@ public struct RunSplitTracker: Sendable {
         let avgHR = hrCount > 0 ? hrSum / Double(hrCount) : nil
         let split = RunSplit(
             index: splits.count + 1,
+            lapNumber: targetLap,
             distanceMeters: dist,
             durationSeconds: dur,
             averageBPM: avgHR,
@@ -301,22 +307,25 @@ public struct TargetZoneCoach: Sendable {
                   let speed = speedMetersPerSecond, speed > 0.2 else { return nil }
             let fastPace = min(a, b)
             let slowPace = max(a, b)
+            // Exact pacer targets (fast == slow) get a +/- 5 s/km tolerance so GPS noise does not fire nonstop alerts.
+            let effectiveFast = fastPace == slowPace ? max(60.0, fastPace - 5.0) : fastPace
+            let effectiveSlow = fastPace == slowPace ? slowPace + 5.0 : slowPace
             let currentPace = 1000.0 / speed
             // Higher seconds/km = slower pace -> need to speed up; lower seconds/km = faster -> slow down.
-            let span = max(10.0, slowPace - fastPace)
-            if currentPace > slowPace {
+            let span = max(10.0, effectiveSlow - effectiveFast)
+            if currentPace > effectiveSlow {
                 guidance = .speedUp
-                let excess = min(1.0, (currentPace - slowPace) / span)
+                let excess = min(1.0, (currentPace - effectiveSlow) / span)
                 gauge = max(0.0, 0.25 - excess * 0.25)
                 cueText = "Speed up"
-            } else if currentPace < fastPace {
+            } else if currentPace < effectiveFast {
                 guidance = .slowDown
-                let excess = min(1.0, (fastPace - currentPace) / span)
+                let excess = min(1.0, (effectiveFast - currentPace) / span)
                 gauge = min(1.0, 0.75 + excess * 0.25)
                 cueText = "Slow down"
             } else {
                 guidance = .inZone
-                let frac = slowPace == fastPace ? 0.5 : (slowPace - currentPace) / (slowPace - fastPace)
+                let frac = (effectiveSlow - currentPace) / (effectiveSlow - effectiveFast)
                 gauge = 0.25 + max(0.0, min(1.0, frac)) * 0.50
                 cueText = "In pace zone"
             }
@@ -415,6 +424,14 @@ public struct TargetZoneCoach: Sendable {
         }
     }
 
+    public static func spokenPace(_ secondsPerKm: Double) -> String {
+        guard secondsPerKm.isFinite, secondsPerKm > 0, secondsPerKm < 1_000_000 else { return "" }
+        let total = Int(secondsPerKm.rounded())
+        let mins = total / 60
+        let secs = total % 60
+        return secs == 0 ? "\(mins) flat" : "\(mins) \(secs)"
+    }
+
     private static func clock(_ seconds: Double) -> String {
         guard seconds.isFinite, seconds >= 0, seconds < 1_000_000 else { return "–:––" }
         let total = Int(seconds.rounded())
@@ -436,9 +453,15 @@ public struct RollingCadenceEstimator: Sendable {
 
     public mutating func record(elapsedSeconds: Double, cumulativeSteps: Double) -> Double? {
         guard elapsedSeconds.isFinite, cumulativeSteps.isFinite, elapsedSeconds >= 0, cumulativeSteps >= 0 else { return nil }
-        if let last = samples.last, elapsedSeconds <= last.elapsedSeconds {
-            if cumulativeSteps >= last.cumulativeSteps {
-                samples[samples.count - 1] = Point(elapsedSeconds: elapsedSeconds, cumulativeSteps: cumulativeSteps)
+        if let last = samples.last {
+            if elapsedSeconds - last.elapsedSeconds < 1.0 {
+                // Coalesce high-frequency multi-sensor callbacks (~1 Hz bucket) so the window never collapses below windowSeconds.
+                samples[samples.count - 1] = Point(
+                    elapsedSeconds: max(last.elapsedSeconds, elapsedSeconds),
+                    cumulativeSteps: max(last.cumulativeSteps, cumulativeSteps)
+                )
+            } else {
+                samples.append(Point(elapsedSeconds: elapsedSeconds, cumulativeSteps: max(last.cumulativeSteps, cumulativeSteps)))
             }
         } else {
             samples.append(Point(elapsedSeconds: elapsedSeconds, cumulativeSteps: cumulativeSteps))
@@ -453,7 +476,7 @@ public struct RollingCadenceEstimator: Sendable {
         guard let first = samples.first, let last = samples.last else { return nil }
         let dt = last.elapsedSeconds - first.elapsedSeconds
         let ds = last.cumulativeSteps - first.cumulativeSteps
-        guard dt >= 4.0, ds >= 0 else { return nil }
+        guard dt >= 4.0, ds > 0 else { return nil }
         let spm = (ds / dt) * 60.0
         guard spm >= 40, spm <= 260 else { return nil }
         return spm

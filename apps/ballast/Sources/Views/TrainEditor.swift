@@ -256,8 +256,7 @@ struct TrainSessionEditor: View {
             }
         } footer: {
             if !draft.slot.isStrength {
-                Text(draft.slot.time == nil ? "Set a time to schedule this workout on Apple Watch." :
-                        "Watch scheduling covers the next seven days, subject to available space.")
+                Text("Planned cardio sessions within seven days sync to Ballast on Apple Watch for phone-free starts.")
             }
         }
         .onChange(of: maxWeeks) { _, limit in occurrences = min(limit, occurrences) }

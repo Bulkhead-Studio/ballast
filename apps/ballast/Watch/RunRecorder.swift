@@ -9,7 +9,7 @@ import BulkheadHealth
 import Observation
 
 @MainActor @Observable
-final class RunRecorder: NSObject, HKWorkoutSessionDelegate, HKLiveWorkoutBuilderDelegate {
+final class RunRecorder: NSObject, HKWorkoutSessionDelegate, HKLiveWorkoutBuilderDelegate, AVSpeechSynthesizerDelegate {
     private let store = HKHealthStore()
     private let url = URL.applicationSupportDirectory.appending(path: "Run.json")
     private var session: HKWorkoutSession?
@@ -24,6 +24,11 @@ final class RunRecorder: NSObject, HKWorkoutSessionDelegate, HKLiveWorkoutBuilde
     private var cadenceEstimator = RollingCadenceEstimator()
     private var elevationTracker = ElevationGainTracker()
     private let speechSynthesizer = AVSpeechSynthesizer()
+
+    override init() {
+        super.init()
+        speechSynthesizer.delegate = self
+    }
 
     private(set) var maxHeartRateBPM: Double = 190.0
     private(set) var restingHeartRateBPM: Double?
@@ -116,7 +121,7 @@ final class RunRecorder: NSObject, HKWorkoutSessionDelegate, HKLiveWorkoutBuilde
             session = workout
             workout.delegate = self
             let builder = workout.associatedWorkoutBuilder()
-            builder.dataSource = HKLiveWorkoutDataSource(healthStore: store, workoutConfiguration: config)
+            attachDataSource(to: builder, configuration: config, activity: activityName)
             builder.delegate = self
             metrics = RunMetrics(activityType: activityName)
             routeIssue = false
@@ -132,6 +137,26 @@ final class RunRecorder: NSObject, HKWorkoutSessionDelegate, HKLiveWorkoutBuilde
             discard()
             message = "Couldn’t start workout. Check Health access on your Watch."
         }
+    }
+
+    private func attachDataSource(to builder: HKLiveWorkoutBuilder, configuration: HKWorkoutConfiguration, activity: String) {
+        let dataSource = HKLiveWorkoutDataSource(healthStore: store, workoutConfiguration: configuration)
+        switch activity {
+        case "running":
+            dataSource.enableCollection(for: HKQuantityType(.stepCount), predicate: nil)
+            dataSource.enableCollection(for: HKQuantityType(.runningPower), predicate: nil)
+            dataSource.enableCollection(for: HKQuantityType(.runningStrideLength), predicate: nil)
+            dataSource.enableCollection(for: HKQuantityType(.runningVerticalOscillation), predicate: nil)
+            dataSource.enableCollection(for: HKQuantityType(.runningGroundContactTime), predicate: nil)
+        case "walking":
+            dataSource.enableCollection(for: HKQuantityType(.stepCount), predicate: nil)
+        case "cycling":
+            dataSource.enableCollection(for: HKQuantityType(.cyclingPower), predicate: nil)
+            dataSource.enableCollection(for: HKQuantityType(.cyclingCadence), predicate: nil)
+        default:
+            break
+        }
+        builder.dataSource = dataSource
     }
 
     private func resetSessionEngines(activity: String) {
@@ -180,7 +205,9 @@ final class RunRecorder: NSObject, HKWorkoutSessionDelegate, HKLiveWorkoutBuilde
             needsSplitRecoverySync = true
             metrics = RunMetrics(activityType: run.resolvedActivity)
             workout.delegate = self
-            workout.associatedWorkoutBuilder().delegate = self
+            let builder = workout.associatedWorkoutBuilder()
+            attachDataSource(to: builder, configuration: workout.workoutConfiguration, activity: run.resolvedActivity)
+            builder.delegate = self
             follow(workout, run: run)
         } catch {
             message = "Couldn’t restore the workout. Unlock the Watch and retry."
@@ -264,6 +291,9 @@ final class RunRecorder: NSObject, HKWorkoutSessionDelegate, HKLiveWorkoutBuilde
         splitBannerTask = nil
         splitBanner = nil
         wasAutoPaused = false
+        needsSplitRecoverySync = false
+        speechSynthesizer.stopSpeaking(at: .immediate)
+        try? AVAudioSession.sharedInstance().setActive(false, options: .notifyOthersOnDeactivation)
         try? FileManager.default.removeItem(at: url)
         record = nil
         session = nil
@@ -333,6 +363,10 @@ final class RunRecorder: NSObject, HKWorkoutSessionDelegate, HKLiveWorkoutBuilde
                 WKInterfaceDevice.current().play(.notification)
                 speakIfEnabled("Workout goal reached.")
             }
+            if manual {
+                updateStepCoaching()
+                sendMetrics()
+            }
         } catch { message = "Couldn’t save the interval. Check Watch storage." }
     }
 
@@ -367,18 +401,16 @@ final class RunRecorder: NSObject, HKWorkoutSessionDelegate, HKLiveWorkoutBuilde
         case "walking":
             metrics.speed = builder.statistics(for: HKQuantityType(.walkingSpeed))?.mostRecentQuantity()?.doubleValue(
                 for: .meter().unitDivided(by: .second()))
-            if let steps = builder.statistics(for: HKQuantityType(.stepCount))?.sumQuantity()?.doubleValue(for: .count()),
-               let spm = cadenceEstimator.record(elapsedSeconds: metrics.seconds, cumulativeSteps: steps) {
-                metrics.cadenceSPM = spm
+            if let steps = builder.statistics(for: HKQuantityType(.stepCount))?.sumQuantity()?.doubleValue(for: .count()) {
+                metrics.cadenceSPM = cadenceEstimator.record(elapsedSeconds: metrics.seconds, cumulativeSteps: steps)
             }
         case "swimming":
             metrics.speed = nil
         default:
             metrics.speed = builder.statistics(for: HKQuantityType(.runningSpeed))?.mostRecentQuantity()?.doubleValue(
                 for: .meter().unitDivided(by: .second()))
-            if let steps = builder.statistics(for: HKQuantityType(.stepCount))?.sumQuantity()?.doubleValue(for: .count()),
-               let spm = cadenceEstimator.record(elapsedSeconds: metrics.seconds, cumulativeSteps: steps) {
-                metrics.cadenceSPM = spm
+            if let steps = builder.statistics(for: HKQuantityType(.stepCount))?.sumQuantity()?.doubleValue(for: .count()) {
+                metrics.cadenceSPM = cadenceEstimator.record(elapsedSeconds: metrics.seconds, cumulativeSteps: steps)
             }
             metrics.powerWatts = builder.statistics(for: HKQuantityType(.runningPower))?.mostRecentQuantity()?.doubleValue(for: .watt())
             metrics.strideLengthMeters = builder.statistics(for: HKQuantityType(.runningStrideLength))?.mostRecentQuantity()?.doubleValue(for: .meter())
@@ -410,14 +442,17 @@ final class RunRecorder: NSObject, HKWorkoutSessionDelegate, HKLiveWorkoutBuilde
         if !paused, let newLap = splitTracker.update(elapsedSeconds: metrics.seconds, totalMetres: metrics.metres, bpm: metrics.bpm) {
             let event = HKWorkoutEvent(type: .lap, dateInterval: DateInterval(start: Date(), duration: 0), metadata: nil)
             Task { try? await builder.addWorkoutEvents([event]) }
-            let unitName = activity == "swimming" ? "Lap \(newLap.index)" : "Kilometer \(newLap.index)"
+            let unitName = activity == "swimming" ? "Lap \(newLap.displayNumber)" : "Kilometer \(newLap.displayNumber)"
             presentSplit(newLap, announcePrefix: unitName)
             WKInterfaceDevice.current().play(.success)
         }
         metrics.completedLaps = splitTracker.splits.count
         if let last = splitTracker.lastSplit {
-            metrics.lastSplitIndex = last.index
+            metrics.lastSplitIndex = last.displayNumber
+            metrics.lastSplitIsManual = last.isManual
             metrics.lastSplitPaceSecondsPerKm = last.paceSecondsPerKm
+            metrics.lastSplitSpeedMetersPerSecond = last.speedMetersPerSecond
+            metrics.lastSplitDurationSeconds = last.durationSeconds
         }
 
         advance(manual: false)
@@ -494,10 +529,11 @@ final class RunRecorder: NSObject, HKWorkoutSessionDelegate, HKLiveWorkoutBuilde
                 self?.splitBanner = nil
             }
         }
-        if let paceSec = split.paceSecondsPerKm, metrics.resolvedActivity != "swimming" {
-            let mins = Int(paceSec) / 60
-            let secs = Int(paceSec.rounded()) % 60
-            speakIfEnabled("\(announcePrefix). Pace \(mins) \(secs).")
+        if metrics.resolvedActivity == "cycling", let mps = split.speedMetersPerSecond {
+            speakIfEnabled(String(format: "%@. %.1f kilometers per hour.", announcePrefix, mps * 3.6))
+        } else if let paceSec = split.paceSecondsPerKm, metrics.resolvedActivity != "swimming" {
+            let spoken = TargetZoneCoach.spokenPace(paceSec)
+            speakIfEnabled("\(announcePrefix). Pace \(spoken).")
         } else {
             speakIfEnabled("\(announcePrefix) complete.")
         }
@@ -511,6 +547,22 @@ final class RunRecorder: NSObject, HKWorkoutSessionDelegate, HKLiveWorkoutBuilde
         let utterance = AVSpeechUtterance(string: text)
         utterance.rate = AVSpeechUtteranceDefaultSpeechRate * 1.04
         speechSynthesizer.speak(utterance)
+    }
+
+    nonisolated func speechSynthesizer(_ synthesizer: AVSpeechSynthesizer, didFinish utterance: AVSpeechUtterance) {
+        Task { @MainActor in
+            if !self.speechSynthesizer.isSpeaking {
+                try? AVAudioSession.sharedInstance().setActive(false, options: .notifyOthersOnDeactivation)
+            }
+        }
+    }
+
+    nonisolated func speechSynthesizer(_ synthesizer: AVSpeechSynthesizer, didCancel utterance: AVSpeechUtterance) {
+        Task { @MainActor in
+            if !self.speechSynthesizer.isSpeaking {
+                try? AVAudioSession.sharedInstance().setActive(false, options: .notifyOthersOnDeactivation)
+            }
+        }
     }
 
     private func sendMetrics() {

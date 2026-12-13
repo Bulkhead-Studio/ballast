@@ -46,6 +46,54 @@ struct TrainingWindow {
 
     func reconcile(_ original: TrainingCalendar, access: WatchSchedulerAuthState,
                    rows: [ScheduledWatchPlanSummary], now: Date, runningEnabled: Bool) async throws -> InboxSyncReport {
+        if !scheduler.isSupported() {
+            var calendar = original
+            calendar.authorization = WatchSchedulerAuthState.unsupported.rawValue
+            calendar.capacity = 0
+            calendar.externalCount = 0
+            for i in calendar.entries.indices {
+                calendar.entries[i].delivery = .notApplicable
+            }
+            var removed = Set<UUID>()
+            var failures: [UUID: String] = [:]
+            if !original.submitted.isEmpty && access == .authorized {
+                let candidates = Dictionary(grouping: rows.filter(original.manages), by: \.id)
+                for (id, matches) in candidates {
+                    let prior = calendar.submitted[id.uuidString]
+                    var cleanup = Set<DateComponents>()
+                    for row in matches {
+                        try Task.checkCancellation()
+                        guard let when = row.scheduledDate else { continue }
+                        guard cleanup.insert(WorkoutPlanBuilder.scheduleDateComponents(for: when)).inserted else { continue }
+                        guard let previous = prior ?? calendar.entries.first(where: { $0.id == id })?.slot.prescription(at: when) else { continue }
+                        do {
+                            try await scheduler.remove(previous.at(when))
+                            removed.insert(id)
+                        } catch { failures[id] = error.localizedDescription }
+                    }
+                }
+                let current = removed.isEmpty ? rows : await scheduler.scheduledPlans()
+                let remaining = Set(current.filter(original.manages).map(\.id))
+                for key in calendar.submitted.keys where !remaining.contains(where: { $0.uuidString == key }) {
+                    calendar.submitted[key] = nil
+                }
+                let gone = removed.subtracting(remaining)
+                for id in removed where !gone.contains(id) {
+                    failures[id] = "Apple still reports the previous occurrence."
+                }
+                if calendar != original || !removed.isEmpty {
+                    calendar.lastReconciledAt = now
+                    try router.persist(calendar)
+                }
+                return InboxSyncReport(scheduledIDs: [], cancelledIDs: Array(gone), failedIDs: failures)
+            }
+            if !original.submitted.isEmpty {
+                calendar.submitted = [:]
+            }
+            if calendar != original { try router.persist(calendar) }
+            return InboxSyncReport()
+        }
+
         var calendar = original
         calendar.authorization = access.rawValue
         calendar.capacity = max(0, scheduler.capacity)

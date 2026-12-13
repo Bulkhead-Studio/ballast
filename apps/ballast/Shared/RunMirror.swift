@@ -25,7 +25,10 @@ struct RunMetrics: Codable, Equatable, Sendable {
     var hrZoneProgress: Double?
     var completedLaps: Int?
     var lastSplitPaceSecondsPerKm: Double?
+    var lastSplitSpeedMetersPerSecond: Double?
+    var lastSplitDurationSeconds: Double?
     var lastSplitIndex: Int?
+    var lastSplitIsManual: Bool?
     var stepTitle: String?
     var stepRemaining: String?
     var targetRange: String?
@@ -181,7 +184,8 @@ struct RunMirrorView: View {
                         Text(metrics.pace + " /km").foregroundStyle(.secondary)
                     }
                     if let cadence = metrics.cadenceSPM {
-                        Text("\(Int(cadence.rounded())) spm").font(.caption).foregroundStyle(.secondary)
+                        let unit = metrics.resolvedActivity == "cycling" ? "rpm" : "spm"
+                        Text("\(Int(cadence.rounded())) \(unit)").font(.caption).foregroundStyle(.secondary)
                     }
                     Spacer()
                     if let step = metrics.stepTitle {

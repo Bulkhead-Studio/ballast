@@ -530,8 +530,10 @@ struct RunSessionView: View {
     }
 
     private var hasRunningFormMetrics: Bool {
-        metrics.powerWatts != nil || metrics.strideLengthMeters != nil ||
-            metrics.groundContactTimeMs != nil || metrics.verticalOscillationCm != nil
+        metrics.resolvedActivity == "running" && (
+            metrics.powerWatts != nil || metrics.strideLengthMeters != nil ||
+                metrics.groundContactTimeMs != nil || metrics.verticalOscillationCm != nil
+        )
     }
 
     private func splitsAndEffortPage() -> some View {
@@ -617,6 +619,9 @@ struct RunSessionView: View {
             if metrics.avgSpeed != nil {
                 cells.append(.init(label: "Avg Speed", value: "\(metrics.avgSpeedKmh) km/h", tint: .mint))
             }
+            if let watts = metrics.powerWatts {
+                cells.append(.init(label: "Power", value: "\(Int(watts.rounded())) W", tint: .orange))
+            }
         } else if metrics.resolvedActivity != "swimming" {
             if metrics.avgSpeed != nil {
                 cells.append(.init(label: "Avg Pace", value: "\(metrics.avgPace) /km", tint: .mint))
@@ -625,8 +630,15 @@ struct RunSessionView: View {
                 cells.append(.init(label: "Lap Pace", value: "\(metrics.lapPace) /km", tint: .yellow))
             }
         }
-        if let splitIdx = metrics.lastSplitIndex, let splitPace = metrics.lastSplitPaceSecondsPerKm {
-            cells.append(.init(label: "Split \(splitIdx)", value: RunMetrics.clock(splitPace), tint: .cyan))
+        if let splitIdx = metrics.lastSplitIndex {
+            let label = metrics.lastSplitIsManual == true ? "Seg \(splitIdx)" : (metrics.resolvedActivity == "swimming" ? "Lap \(splitIdx)" : "Km \(splitIdx)")
+            if metrics.resolvedActivity == "cycling", let mps = metrics.lastSplitSpeedMetersPerSecond, mps > 0.1 {
+                cells.append(.init(label: label, value: String(format: "%.1f km/h", mps * 3.6), tint: .cyan))
+            } else if metrics.resolvedActivity == "swimming", let dur = metrics.lastSplitDurationSeconds {
+                cells.append(.init(label: label, value: RunMetrics.clock(dur), tint: .cyan))
+            } else if let splitPace = metrics.lastSplitPaceSecondsPerKm {
+                cells.append(.init(label: label, value: RunMetrics.clock(splitPace), tint: .cyan))
+            }
         }
         if let cadence = metrics.cadenceSPM {
             let unit = metrics.resolvedActivity == "cycling" ? "rpm" : "spm"
@@ -653,11 +665,14 @@ struct RunSessionView: View {
     }
 
     private func splitToast(_ split: RunSplit) -> some View {
-        HStack(spacing: 6) {
-            Text(split.isManual ? "Seg \(split.index)" : "Km \(split.index)")
+        let prefix = split.isManual ? "Seg \(split.index)" : (metrics.resolvedActivity == "swimming" ? "Lap \(split.displayNumber)" : "Km \(split.displayNumber)")
+        return HStack(spacing: 6) {
+            Text(prefix)
                 .fontWeight(.bold)
                 .foregroundStyle(.mint)
-            if let pace = split.paceSecondsPerKm, metrics.resolvedActivity != "swimming" {
+            if metrics.resolvedActivity == "cycling", let mps = split.speedMetersPerSecond, mps > 0.1 {
+                Text(String(format: "%.1f km/h", mps * 3.6))
+            } else if let pace = split.paceSecondsPerKm, metrics.resolvedActivity != "swimming" {
                 Text(RunMetrics.clock(pace) + "/km")
             } else {
                 Text(RunMetrics.clock(split.durationSeconds))

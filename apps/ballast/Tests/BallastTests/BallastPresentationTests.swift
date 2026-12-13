@@ -263,6 +263,8 @@ import BulkheadHealth
         indoor: false,
         plan: nil
     )
+    let cardioPacket = LiftMirrorPacket.cardioLaunch(cardioLaunch)
+    #expect(try JSONDecoder().decode(LiftMirrorPacket.self, from: JSONEncoder().encode(cardioPacket)) == cardioPacket)
     let report = PhoneReport(
         offer: nil, released: nil, liveLift: live, endedCompanions: ended, cardioLaunch: cardioLaunch,
         maxHeartRateBPM: 188, restingHeartRateBPM: 51

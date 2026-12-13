@@ -116,6 +116,7 @@ enum LiftMirrorPacket: Codable, Equatable, Sendable {
     case snapshot(PhoneLiveLift)
     case finish(execution: UUID?, at: Date)
     case discard(execution: UUID?)
+    case cardioLaunch(WatchCardioLaunch)
 }
 
 struct WatchReport: Codable, Sendable {
@@ -180,6 +181,7 @@ struct PhoneReport: Codable, Sendable {
 final class LiftLink: NSObject, WCSessionDelegate {
     private var received: ((Data?) -> Void)?
     private var onLivePacket: ((LiftMirrorPacket) -> Void)?
+    private var onWatchStateChange: (() -> Void)?
     private var activationWaiters: [(id: UUID, continuation: CheckedContinuation<Void, Never>)] = []
     private var activationTimeoutTasks: [UUID: Task<Void, Never>] = [:]
     private let key = "ballast.lift.v1"
@@ -194,10 +196,15 @@ final class LiftLink: NSObject, WCSessionDelegate {
     }
     #endif
 
-    func activate(_ handler: @escaping (Data?) -> Void, livePacket: ((LiftMirrorPacket) -> Void)? = nil) {
+    func activate(
+        _ handler: @escaping (Data?) -> Void,
+        livePacket: ((LiftMirrorPacket) -> Void)? = nil,
+        watchStateChange: (() -> Void)? = nil
+    ) {
         guard WCSession.isSupported() else { return }
         received = handler
         onLivePacket = livePacket
+        onWatchStateChange = watchStateChange
         WCSession.default.delegate = self
         WCSession.default.activate()
     }
@@ -272,6 +279,7 @@ final class LiftLink: NSObject, WCSessionDelegate {
                              error: (any Error)?) {
         Task { @MainActor in
             self.resumeActivationWaiters()
+            self.onWatchStateChange?()
             self.refresh()
         }
     }
@@ -292,15 +300,25 @@ final class LiftLink: NSObject, WCSessionDelegate {
 
     #if os(iOS)
     nonisolated func sessionWatchStateDidChange(_ session: WCSession) {
-        Task { @MainActor in self.refresh() }
+        Task { @MainActor in
+            self.onWatchStateChange?()
+            self.refresh()
+        }
     }
 
     nonisolated func sessionDidBecomeInactive(_ session: WCSession) {
-        Task { @MainActor in self.received?(nil) }
+        Task { @MainActor in
+            self.onWatchStateChange?()
+            self.received?(nil)
+        }
     }
 
     nonisolated func sessionDidDeactivate(_ session: WCSession) {
-        Task { @MainActor in self.received?(nil); WCSession.default.activate() }
+        Task { @MainActor in
+            self.onWatchStateChange?()
+            self.received?(nil)
+            WCSession.default.activate()
+        }
     }
     #endif
 }

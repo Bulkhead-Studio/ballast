@@ -280,21 +280,20 @@ public struct WatchRunRecord: Codable, Sendable {
         activeKcal: Double = 0,
         manual: Bool = false
     ) -> Bool {
-        guard !saving, let step = current, seconds.isFinite, metres.isFinite, activeKcal.isFinite,
-              seconds >= startSeconds, metres >= startMetres, activeKcal >= startKcal else { return false }
+        guard !saving, let step = current, seconds.isFinite, metres.isFinite, activeKcal.isFinite else { return false }
         if !manual {
             guard let goal = step.goalValue, goal > 0 else { return false }
             switch step.goalKind {
-            case .timeSeconds: guard seconds - startSeconds >= goal else { return false }
-            case .distanceMeters: guard metres - startMetres >= goal else { return false }
-            case .energyKcal: guard activeKcal - startKcal >= goal else { return false }
+            case .timeSeconds: guard seconds >= startSeconds, seconds - startSeconds >= goal else { return false }
+            case .distanceMeters: guard metres >= startMetres, metres - startMetres >= goal else { return false }
+            case .energyKcal: guard activeKcal >= startKcal, activeKcal - startKcal >= goal else { return false }
             case .open: return false
             }
         }
         index += 1
-        startSeconds = seconds
-        startMetres = metres
-        startKcal = activeKcal
+        startSeconds = max(startSeconds, seconds)
+        startMetres = max(startMetres, metres)
+        startKcal = max(startKcal, activeKcal)
         return true
     }
 

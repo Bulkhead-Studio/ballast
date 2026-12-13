@@ -234,9 +234,15 @@ struct TrainSessionDetail: View {
             } header: {
                 Text("Apple Watch")
             } footer: {
-                Text(syncedToWatch
-                    ? "Synced to Ballast on Apple Watch for phone-free starts. Finished workouts save directly to Apple Health."
-                    : "Syncs to Ballast on Apple Watch within 7 days of this session. Finished workouts save directly to Apple Health.")
+                if !state.isWatchAppAvailable {
+                    Text("Install Ballast on your paired Apple Watch to start and track cardio workouts from your wrist.")
+                } else if syncedToWatch {
+                    Text("Synced to Ballast on Apple Watch for phone-free starts. Finished workouts save directly to Apple Health.")
+                } else if entry.isLate {
+                    Text("Tap Start on Apple Watch now, or move this session into the next seven days for phone-free wrist starts.")
+                } else {
+                    Text("Syncs to Ballast on Apple Watch within seven days of this session. Finished workouts save directly to Apple Health.")
+                }
             }
         }
     }

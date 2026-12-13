@@ -158,7 +158,7 @@ import HealthKit
     #expect(recovered.splits.isEmpty)
     let km4Update = recovered.update(elapsedSeconds: 1200, totalMetres: 4010, bpm: 155)
     let km4 = try #require(km4Update)
-    #expect(km4.index == 1 && abs(km4.distanceMeters - 810) < 0.1)
+    #expect(km4.index == 1 && km4.displayNumber == 4 && abs(km4.distanceMeters - 810) < 0.1)
 }
 
 @Test func targetZoneCoachInvertsPaceSignAndDebouncesWristCues() throws {
@@ -220,18 +220,63 @@ import HealthKit
     )
     let inZone = try #require(inZoneEval)
     #expect(inZone.guidance == .inZone && !inZone.shouldCue && abs(inZone.gaugePosition - 0.5) < 0.01)
+
+    // Pacer exact-pace target (300..300 s/km) uses +/- 5 s/km tolerance so GPS noise stays in zone.
+    let pacerStep = PlannedWorkoutStep(
+        displayName: "5K Pacer", goalKind: .distanceMeters, goalValue: 5000,
+        alertKind: .paceRangeSecondsPerKm, alertMin: 300, alertMax: 300
+    )
+    let pacerInRange = coach.evaluate(
+        step: pacerStep, stepIndex: 1, elapsedSeconds: 100, stepElapsedSeconds: 30,
+        speedMetersPerSecond: 1000.0 / 303.0, bpm: 160, powerWatts: nil, cadenceSPM: nil
+    )
+    let pacerOK = try #require(pacerInRange)
+    #expect(pacerOK.guidance == .inZone)
+    let pacerSlow = coach.evaluate(
+        step: pacerStep, stepIndex: 1, elapsedSeconds: 120, stepElapsedSeconds: 50,
+        speedMetersPerSecond: 1000.0 / 308.0, bpm: 160, powerWatts: nil, cadenceSPM: nil
+    )
+    #expect(pacerSlow?.guidance == .speedUp)
+
+    // Spoken pace rounds consistently at :59.6 -> "5 flat" (never "4 0").
+    #expect(TargetZoneCoach.spokenPace(299.6) == "5 flat")
+    #expect(TargetZoneCoach.spokenPace(292.4) == "4 52")
 }
 
 @Test func cadenceEstimatorAndElevationTrackerFilterJitter() throws {
     var cadence = RollingCadenceEstimator(windowSeconds: 15)
     let c0 = cadence.record(elapsedSeconds: 0, cumulativeSteps: 0)
     #expect(c0 == nil)
-    let c2 = cadence.record(elapsedSeconds: 2, cumulativeSteps: 6)
-    #expect(c2 == nil)
-    // 10 seconds at 180 spm = 30 steps
-    let c10 = cadence.record(elapsedSeconds: 10, cumulativeSteps: 30)
-    let spm = try #require(c10)
-    #expect(abs(spm - 180) < 0.5)
+    // Simulate 100 high-frequency multi-sensor callbacks (10 Hz) over 10s at 180 spm (3 steps/s).
+    var lastSPM: Double?
+    for tick in 1...100 {
+        let t = Double(tick) * 0.1
+        lastSPM = cadence.record(elapsedSeconds: t, cumulativeSteps: t * 3.0)
+    }
+    let spm = try #require(lastSPM)
+    #expect(abs(spm - 180) < 1.0)
+
+    // Stopping for 16s clears stale cadence (returns nil).
+    var stoppedSPM: Double? = spm
+    for s in 11...28 {
+        stoppedSPM = cadence.record(elapsedSeconds: Double(s), cumulativeSteps: 30.0)
+    }
+    #expect(stoppedSPM == nil)
+
+    // WatchRunRecord.advance never stalls time/manual transitions when activeKcal is 0/nil after prior kcal.
+    let multi = TrainingSlot(
+        day: BulkheadHealthCodec.dayString(from: Date()), title: "Intervals", kind: .custom,
+        warmup: .init(goalKind: .timeSeconds, goalValue: 60),
+        blocks: [.init(iterations: 1, work: .init(goalKind: .timeSeconds, goalValue: 60), recovery: .init(goalKind: .open))]
+    )
+    let multiPlan = try #require(WatchRunPlan.plan(for: multi))
+    var run = WatchRunRecord(plan: multiPlan)
+    let step0Done = run.advance(seconds: 60, metres: 200, activeKcal: 55)
+    #expect(step0Done && run.index == 1)
+    let step1Done = run.advance(seconds: 120, metres: 420, activeKcal: 0)
+    #expect(step1Done && run.index == 2)
+    let manualDone = run.advance(seconds: 125, metres: 430, activeKcal: 0, manual: true)
+    #expect(manualDone && run.current == nil)
 
     var elev = ElevationGainTracker(thresholdMeters: 1.5)
     elev.record(altitudeMeters: 100, verticalAccuracyMeters: 5)
