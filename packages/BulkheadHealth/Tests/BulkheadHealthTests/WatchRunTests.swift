@@ -98,8 +98,10 @@ import HealthKit
     )
     let kcalPlan = try #require(WatchRunPlan.plan(for: kcalSlot))
     var kcalRun = WatchRunRecord(plan: kcalPlan)
-    #expect(!kcalRun.advance(seconds: 600, metres: 1500, activeKcal: 199))
-    #expect(kcalRun.advance(seconds: 610, metres: 1520, activeKcal: 205))
+    let kcalBefore = !kcalRun.advance(seconds: 600, metres: 1500, activeKcal: 199)
+    #expect(kcalBefore)
+    let kcalDone = kcalRun.advance(seconds: 610, metres: 1520, activeKcal: 205)
+    #expect(kcalDone)
     #expect(kcalRun.current == nil)
 }
 
@@ -135,22 +137,27 @@ import HealthKit
 
 @Test func runSplitTrackerAutoLapsManualSegmentsAndSafeRecoverySync() throws {
     var tracker = RunSplitTracker(autoLapMeters: 1000)
-    #expect(tracker.update(elapsedSeconds: 150, totalMetres: 500, bpm: 144) == nil)
-    let km1 = try #require(tracker.update(elapsedSeconds: 300, totalMetres: 1005, bpm: 148))
+    let halfKm = tracker.update(elapsedSeconds: 150, totalMetres: 500, bpm: 144)
+    #expect(halfKm == nil)
+    let km1Update = tracker.update(elapsedSeconds: 300, totalMetres: 1005, bpm: 148)
+    let km1 = try #require(km1Update)
     #expect(km1.index == 1 && !km1.isManual)
     #expect(abs((km1.averageBPM ?? 0) - 146) < 0.01)
     #expect(abs((km1.paceSecondsPerKm ?? 0) - (300 / 1.005)) < 0.5)
 
-    let seg = try #require(tracker.markManualSegment(elapsedSeconds: 420, totalMetres: 1405, bpm: 162))
+    let manualSeg = tracker.markManualSegment(elapsedSeconds: 420, totalMetres: 1405, bpm: 162)
+    let seg = try #require(manualSeg)
     #expect(seg.index == 2 && seg.isManual)
     #expect(abs(seg.distanceMeters - 400) < 0.01 && abs(seg.durationSeconds - 120) < 0.01)
 
     // Recovery mid-run at 3.2 km aligns baseline without emitting a bogus 3.2 km lap.
     var recovered = RunSplitTracker(autoLapMeters: 1000)
     recovered.synchronizeRecovered(elapsedSeconds: 960, totalMetres: 3200)
-    #expect(recovered.update(elapsedSeconds: 965, totalMetres: 3215, bpm: 150) == nil)
+    let recoveredEarly = recovered.update(elapsedSeconds: 965, totalMetres: 3215, bpm: 150)
+    #expect(recoveredEarly == nil)
     #expect(recovered.splits.isEmpty)
-    let km4 = try #require(recovered.update(elapsedSeconds: 1200, totalMetres: 4010, bpm: 155))
+    let km4Update = recovered.update(elapsedSeconds: 1200, totalMetres: 4010, bpm: 155)
+    let km4 = try #require(km4Update)
     #expect(km4.index == 1 && abs(km4.distanceMeters - 810) < 0.1)
 }
 
@@ -167,54 +174,63 @@ import HealthKit
     )
 
     // Running at 5:30/km (speed = 1000/330 m/s) is TOO SLOW -> speedUp, but suppressed during 15s grace period.
-    let grace = try #require(coach.evaluate(
+    let graceEval = coach.evaluate(
         step: step, stepIndex: 0, elapsedSeconds: 10, stepElapsedSeconds: 10,
         speedMetersPerSecond: 1000.0 / 330.0, bpm: 150, powerWatts: nil, cadenceSPM: nil
-    ))
+    )
+    let grace = try #require(graceEval)
     #expect(grace.guidance == .speedUp && !grace.shouldCue && grace.gaugePosition < 0.25)
 
     // After grace (t=20): begins drift confirmation, still no cue until +8s.
-    let driftStart = try #require(coach.evaluate(
+    let driftStartEval = coach.evaluate(
         step: step, stepIndex: 0, elapsedSeconds: 20, stepElapsedSeconds: 20,
         speedMetersPerSecond: 1000.0 / 330.0, bpm: 150, powerWatts: nil, cadenceSPM: nil
-    ))
+    )
+    let driftStart = try #require(driftStartEval)
     #expect(!driftStart.shouldCue)
 
     // Confirmed drift at t=28 -> fires cue once!
-    let driftFire = try #require(coach.evaluate(
+    let driftFireEval = coach.evaluate(
         step: step, stepIndex: 0, elapsedSeconds: 28, stepElapsedSeconds: 28,
         speedMetersPerSecond: 1000.0 / 330.0, bpm: 150, powerWatts: nil, cadenceSPM: nil
-    ))
+    )
+    let driftFire = try #require(driftFireEval)
     #expect(driftFire.guidance == .speedUp && driftFire.shouldCue)
 
     // Inside 25s cooldown (t=40) -> suppressed.
-    let cooldown = try #require(coach.evaluate(
+    let cooldownEval = coach.evaluate(
         step: step, stepIndex: 0, elapsedSeconds: 40, stepElapsedSeconds: 40,
         speedMetersPerSecond: 1000.0 / 330.0, bpm: 150, powerWatts: nil, cadenceSPM: nil
-    ))
+    )
+    let cooldown = try #require(cooldownEval)
     #expect(!cooldown.shouldCue)
 
     // Running at 4:20/km (260s/km) is TOO FAST -> slowDown, gauge > 0.75.
-    let tooFast = try #require(coach.evaluate(
+    let tooFastEval = coach.evaluate(
         step: step, stepIndex: 0, elapsedSeconds: 55, stepElapsedSeconds: 55,
         speedMetersPerSecond: 1000.0 / 260.0, bpm: 165, powerWatts: nil, cadenceSPM: nil
-    ))
+    )
+    let tooFast = try #require(tooFastEval)
     #expect(tooFast.guidance == .slowDown && tooFast.gaugePosition > 0.75)
 
     // Running at 4:50/km (290s/km) is IN ZONE -> inZone, gauge = 0.50.
-    let inZone = try #require(coach.evaluate(
+    let inZoneEval = coach.evaluate(
         step: step, stepIndex: 0, elapsedSeconds: 70, stepElapsedSeconds: 70,
         speedMetersPerSecond: 1000.0 / 290.0, bpm: 158, powerWatts: nil, cadenceSPM: nil
-    ))
+    )
+    let inZone = try #require(inZoneEval)
     #expect(inZone.guidance == .inZone && !inZone.shouldCue && abs(inZone.gaugePosition - 0.5) < 0.01)
 }
 
 @Test func cadenceEstimatorAndElevationTrackerFilterJitter() throws {
     var cadence = RollingCadenceEstimator(windowSeconds: 15)
-    #expect(cadence.record(elapsedSeconds: 0, cumulativeSteps: 0) == nil)
-    #expect(cadence.record(elapsedSeconds: 2, cumulativeSteps: 6) == nil)
+    let c0 = cadence.record(elapsedSeconds: 0, cumulativeSteps: 0)
+    #expect(c0 == nil)
+    let c2 = cadence.record(elapsedSeconds: 2, cumulativeSteps: 6)
+    #expect(c2 == nil)
     // 10 seconds at 180 spm = 30 steps
-    let spm = try #require(cadence.record(elapsedSeconds: 10, cumulativeSteps: 30))
+    let c10 = cadence.record(elapsedSeconds: 10, cumulativeSteps: 30)
+    let spm = try #require(c10)
     #expect(abs(spm - 180) < 0.5)
 
     var elev = ElevationGainTracker(thresholdMeters: 1.5)

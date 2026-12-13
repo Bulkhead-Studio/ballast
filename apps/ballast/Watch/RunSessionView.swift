@@ -109,14 +109,30 @@ struct RunStartView: View {
                 }
             }
 
-            DisclosureGroup("Run Options", isExpanded: $showSettings) {
-                Toggle("Save GPS route", isOn: $route).font(.caption)
-                Toggle("Auto-pause", isOn: $autoPause).font(.caption)
-                Toggle("Voice cues", isOn: $voiceCues).font(.caption)
+            Button {
+                showSettings.toggle()
+            } label: {
+                HStack {
+                    Text("Run Options")
+                        .font(.caption.weight(.medium))
+                    Spacer(minLength: 0)
+                    Image(systemName: showSettings ? "chevron.up" : "chevron.down")
+                        .font(.caption2.weight(.semibold))
+                        .foregroundStyle(.secondary)
+                }
             }
-            .font(.caption.weight(.medium))
+            .buttonStyle(.plain)
             .padding(.horizontal, 4)
             .padding(.top, 2)
+
+            if showSettings {
+                VStack(alignment: .leading, spacing: 4) {
+                    Toggle("Save GPS route", isOn: $route).font(.caption)
+                    Toggle("Auto-pause", isOn: $autoPause).font(.caption)
+                    Toggle("Voice cues", isOn: $voiceCues).font(.caption)
+                }
+                .padding(.horizontal, 4)
+            }
         }
     }
 
