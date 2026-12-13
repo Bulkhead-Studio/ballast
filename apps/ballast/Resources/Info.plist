@@ -62,6 +62,18 @@
 	<string>group.$(BULKHEAD_BUNDLE_ID_PREFIX).gram</string>
 	<key>NutritionICloudContainer</key>
 	<string>iCloud.$(BULKHEAD_BUNDLE_ID_PREFIX).ballast</string>
+	<key>NSUbiquitousContainers</key>
+	<dict>
+		<key>BALLAST_ICLOUD_CONTAINER_ID</key>
+		<dict>
+			<key>NSUbiquitousContainerIsDocumentScopePublic</key>
+			<true/>
+			<key>NSUbiquitousContainerName</key>
+			<string>Ballast</string>
+			<key>NSUbiquitousContainerSupportedFolderLevels</key>
+			<string>Any</string>
+		</dict>
+	</dict>
 	<key>NSBluetoothAlwaysUsageDescription</key>
 	<string>Connects to your chosen scale to log weigh-ins while Ballast is in the background.</string>
 </dict>
