@@ -640,6 +640,41 @@ UserDefaults """# \#(Security)
     return errors
 
 
+def check_ballast_icloud_scope(root: Path) -> tuple[str, str]:
+    plist_path = root / "apps" / "ballast" / "Resources" / "Info.plist"
+    project_path = root / "apps" / "ballast" / "project.yml"
+    if not plist_path.is_file() or not project_path.is_file():
+        return "pass", "no Ballast Info.plist/project.yml"
+    try:
+        plist = plistlib.loads(plist_path.read_bytes())
+    except (ExpatError, plistlib.InvalidFileException, ValueError) as exc:
+        return "fail", f"apps/ballast/Resources/Info.plist invalid plist: {exc}"
+    containers = plist.get("NSUbiquitousContainers")
+    if not isinstance(containers, dict) or set(containers.keys()) != {"BALLAST_ICLOUD_CONTAINER_ID"}:
+        return (
+            "fail",
+            "apps/ballast/Resources/Info.plist must declare NSUbiquitousContainers with sole key "
+            "BALLAST_ICLOUD_CONTAINER_ID -> keeps Mac ballast-mcp iCloud sync active without hardcoding a prefix",
+        )
+    entry = containers.get("BALLAST_ICLOUD_CONTAINER_ID")
+    if not isinstance(entry, dict) or entry.get("NSUbiquitousContainerIsDocumentScopePublic") is not True:
+        return (
+            "fail",
+            "NSUbiquitousContainers.BALLAST_ICLOUD_CONTAINER_ID must set NSUbiquitousContainerIsDocumentScopePublic = true "
+            "-> prevents macOS bird blocked-app-uninstalled sync stall",
+        )
+    if entry.get("NSUbiquitousContainerSupportedFolderLevels") != "Any":
+        return "fail", "NSUbiquitousContainers must set NSUbiquitousContainerSupportedFolderLevels = Any"
+    proj = project_path.read_text(encoding="utf-8", errors="replace")
+    if "INFOPLIST_PREPROCESS: YES" not in proj or "BALLAST_ICLOUD_CONTAINER_ID=iCloud.$(BULKHEAD_BUNDLE_ID_PREFIX).ballast" not in proj:
+        return (
+            "fail",
+            "apps/ballast/project.yml must set INFOPLIST_PREPROCESS: YES and "
+            "BALLAST_ICLOUD_CONTAINER_ID=iCloud.$(BULKHEAD_BUNDLE_ID_PREFIX).ballast",
+        )
+    return "pass", "Ballast NSUbiquitousContainers public iCloud Drive scope & preprocess expansion ok"
+
+
 def selftest_controls(root: Path) -> tuple[str, str]:
     errors: list[str] = []
     with tempfile.TemporaryDirectory() as td:
@@ -696,9 +731,44 @@ def selftest_controls(root: Path) -> tuple[str, str]:
         st_xc_ok, _ = check_xcconfig_override_order(p)
         if st_xc_ok != "pass":
             errors.append("check_xcconfig_override_order false-failed valid include-last xcconfig")
+        # 3. Verify ballast-icloud-scope positive and negative controls
+        bi_plist = p / "apps" / "ballast" / "Resources" / "Info.plist"
+        bi_proj = p / "apps" / "ballast" / "project.yml"
+        bi_plist.parent.mkdir(parents=True, exist_ok=True)
+        bi_proj.write_text(
+            "INFOPLIST_PREPROCESS: YES\n"
+            "INFOPLIST_PREPROCESSOR_DEFINITIONS: BALLAST_ICLOUD_CONTAINER_ID=iCloud.$(BULKHEAD_BUNDLE_ID_PREFIX).ballast\n",
+            encoding="utf-8",
+        )
+        bi_plist.write_bytes(plistlib.dumps({"CFBundleName": "Ballast"}))
+        if check_ballast_icloud_scope(p)[0] != "fail":
+            errors.append("check_ballast_icloud_scope missed missing NSUbiquitousContainers")
+        bi_plist.write_bytes(plistlib.dumps({
+            "NSUbiquitousContainers": {
+                "BALLAST_ICLOUD_CONTAINER_ID": {
+                    "NSUbiquitousContainerIsDocumentScopePublic": False,
+                    "NSUbiquitousContainerSupportedFolderLevels": "Any",
+                }
+            }
+        }))
+        if check_ballast_icloud_scope(p)[0] != "fail":
+            errors.append("check_ballast_icloud_scope missed DocumentScopePublic=false")
+        bi_plist.write_bytes(plistlib.dumps({
+            "NSUbiquitousContainers": {
+                "BALLAST_ICLOUD_CONTAINER_ID": {
+                    "NSUbiquitousContainerIsDocumentScopePublic": True,
+                    "NSUbiquitousContainerSupportedFolderLevels": "Any",
+                }
+            }
+        }))
+        if check_ballast_icloud_scope(p)[0] != "pass":
+            errors.append("check_ballast_icloud_scope false-failed valid config")
+        bi_proj.write_text("INFOPLIST_FILE: Resources/Info.plist\n", encoding="utf-8")
+        if check_ballast_icloud_scope(p)[0] != "fail":
+            errors.append("check_ballast_icloud_scope missed missing INFOPLIST_PREPROCESS")
     if errors:
         return "fail", "; ".join(errors)
-    return "pass", "self-tests ok (docs, private, syntax, makefile, xcconfig-override-order, offline-features-zero-network, messanen-zero-network, messanen-no-classification-ui, feature-dependency-closure positive and negative controls)"
+    return "pass", "self-tests ok (docs, private, syntax, makefile, xcconfig-override-order, ballast-icloud-scope, offline-features-zero-network, messanen-zero-network, messanen-no-classification-ui, feature-dependency-closure positive and negative controls)"
 
 
 def main() -> int:
@@ -716,6 +786,7 @@ def main() -> int:
         ("check-private", check_private),
         ("makefile-fail-closed", check_makefile_fail_closed),
         ("xcconfig-override-order", check_xcconfig_override_order),
+        ("ballast-icloud-scope", check_ballast_icloud_scope),
         ("feature-dependency-closure", check_feature_closure),
         ("offline-features-zero-network", check_offline_features_zero_network),
         ("messanen-zero-network", check_messanen_zero_network),
