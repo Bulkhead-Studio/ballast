@@ -19,6 +19,8 @@ struct ContentView: View {
     @State private var showSettings = false
     @State private var showBlockSenderAlert = false
     @State private var quickSenderDraft = ""
+    @State private var showAllowSenderAlert = false
+    @State private var quickAllowDraft = ""
     @FocusState private var isCommandFocused: Bool
     @Namespace private var glassNS
 
@@ -46,9 +48,7 @@ struct ContentView: View {
 
                     blockedSendersCard
 
-                    if !store.pack.userAllowedSenders.isEmpty {
-                        rescuedExceptionsCard
-                    }
+                    rescuedExceptionsCard
                 }
                 .padding(.horizontal, 16)
                 .padding(.top, 8)
@@ -92,6 +92,20 @@ struct ContentView: View {
                 }
             } message: {
                 Text("Future SMS from this sender go silently to Spam with zero notifications.")
+            }
+            .alert("Trust / Rescue Sender", isPresented: $showAllowSenderAlert) {
+                TextField("Sender ID or +972…", text: $quickAllowDraft)
+                    .textInputAutocapitalization(.never)
+                    .autocorrectionDisabled()
+                Button("Allow") {
+                    store.allowSender(quickAllowDraft)
+                    quickAllowDraft = ""
+                }
+                Button("Cancel", role: .cancel) {
+                    quickAllowDraft = ""
+                }
+            } message: {
+                Text("Future SMS from this sender always stay in your Inbox and override all spam rules.")
             }
             .sensoryFeedback(.success, trigger: store.pack.compiledAt)
             .sensoryFeedback(.impact(weight: .light), trigger: store.pack.gateMode)
@@ -340,37 +354,74 @@ struct ContentView: View {
         )
     }
 
-    // MARK: - Card 4: Rescued Exceptions (Only Shown If User Rescued a Sender)
+    // MARK: - Card 4: Trusted / Rescued Senders (1-Tap False-Positive Rescue)
 
     private var rescuedExceptionsCard: some View {
-        VStack(alignment: .leading, spacing: 10) {
-            Label("Rescued Exceptions", systemImage: "checkmark.shield.fill")
-                .font(.subheadline.weight(.semibold))
-                .foregroundStyle(BulkheadPalette.gaugeEmerald)
+        VStack(alignment: .leading, spacing: 12) {
+            HStack {
+                Label("Trusted Senders", systemImage: "checkmark.shield.fill")
+                    .font(.subheadline.weight(.semibold))
+                    .foregroundStyle(BulkheadPalette.gaugeEmerald)
 
-            VStack(spacing: 8) {
-                ForEach(store.pack.userAllowedSenders, id: \.self) { sender in
-                    HStack {
-                        Text(sender)
-                            .font(.subheadline.weight(.medium))
-                        Spacer()
-                        Button {
-                            withAnimation(.snappy) {
-                                store.removeAllowedSender(sender)
-                            }
-                        } label: {
-                            Image(systemName: "xmark.circle.fill")
+                if !store.pack.userAllowedSenders.isEmpty {
+                    Text("\(store.pack.userAllowedSenders.count)")
+                        .font(.caption2.monospacedDigit().weight(.semibold))
+                        .foregroundStyle(BulkheadPalette.gaugeEmerald)
+                        .padding(.horizontal, 7)
+                        .padding(.vertical, 2)
+                        .background(BulkheadPalette.gaugeEmerald.opacity(0.14), in: Capsule())
+                        .contentTransition(.numericText())
+                }
+
+                Spacer()
+
+                Button {
+                    isCommandFocused = false
+                    showAllowSenderAlert = true
+                } label: {
+                    Label("Allow", systemImage: "plus")
+                        .font(.caption.weight(.semibold))
+                        .padding(.horizontal, 10)
+                        .padding(.vertical, 5)
+                        .foregroundStyle(BulkheadPalette.gaugeEmerald)
+                        .background(BulkheadPalette.gaugeEmerald.opacity(0.14), in: Capsule())
+                }
+                .buttonStyle(.plain)
+            }
+
+            if store.pack.userAllowedSenders.isEmpty {
+                Text("Rescued a message in Messages Spam? Add its sender here (or type 'allow Sender') so future texts stay in Inbox.")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+            } else {
+                VStack(spacing: 8) {
+                    ForEach(store.pack.userAllowedSenders, id: \.self) { sender in
+                        HStack(spacing: 10) {
+                            Image(systemName: "checkmark.circle.fill")
                                 .font(.subheadline)
-                                .foregroundStyle(.tertiary)
+                                .foregroundStyle(BulkheadPalette.gaugeEmerald)
+                            Text(sender)
+                                .font(.subheadline.weight(.medium))
+                            Spacer()
+                            Button {
+                                withAnimation(.snappy) {
+                                    store.removeAllowedSender(sender)
+                                }
+                            } label: {
+                                Image(systemName: "xmark.circle.fill")
+                                    .font(.subheadline)
+                                    .foregroundStyle(.tertiary)
+                            }
+                            .buttonStyle(.plain)
+                            .accessibilityLabel("Remove trusted sender \(sender)")
                         }
-                        .buttonStyle(.plain)
+                        .padding(.horizontal, 12)
+                        .padding(.vertical, 9)
+                        .background(
+                            Color(.tertiarySystemGroupedBackground),
+                            in: RoundedRectangle(cornerRadius: 12, style: .continuous)
+                        )
                     }
-                    .padding(.horizontal, 12)
-                    .padding(.vertical, 9)
-                    .background(
-                        Color(.tertiarySystemGroupedBackground),
-                        in: RoundedRectangle(cornerRadius: 12, style: .continuous)
-                    )
                 }
             }
         }
@@ -395,7 +446,7 @@ struct ContentView: View {
                 .buttonBorderShape(.circle)
                 .controlSize(.regular)
 
-                TextField("Tune shield or 'block Sender'…", text: $commandText)
+                TextField("Tune shield, 'block X', or 'allow X'…", text: $commandText)
                     .focused($isCommandFocused)
                     .font(.subheadline)
                     .submitLabel(.send)
@@ -430,11 +481,19 @@ struct ContentView: View {
             return
         }
 
-        // Direct sender block executes instantaneously right on Home (zero chat needed).
+        // Direct sender block/allow execute instantaneously right on Home (zero chat needed).
         if let senders = DirectCommandParser.parseBlockSenders(trimmed) {
             withAnimation(.snappy) {
                 for s in senders {
                     store.blockSender(s)
+                }
+            }
+            return
+        }
+        if let senders = DirectCommandParser.parseAllowSenders(trimmed) {
+            withAnimation(.snappy) {
+                for s in senders {
+                    store.allowSender(s)
                 }
             }
             return

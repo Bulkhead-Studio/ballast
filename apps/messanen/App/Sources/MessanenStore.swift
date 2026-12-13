@@ -13,6 +13,7 @@ import WidgetKit
 @Observable
 final class MessanenStore {
     var pack: CompiledPack
+    var storageStatus: PackStorageStatus
     /// Ephemeral tuning session messages — reset cleanly on each new tuning session.
     var tunerMessages: [PolicyChatMessage] = []
     var isThinking = false
@@ -26,7 +27,13 @@ final class MessanenStore {
             loaded.classifier = FeedbackEngine.retrainClassifier(for: loaded)
         }
         self.pack = loaded
-        try? SharedPackStore.save(loaded, appGroupID: AppConfig.appGroupID)
+        self.storageStatus = SharedPackStore.storageStatus(appGroupID: AppConfig.appGroupID)
+        do {
+            try SharedPackStore.save(loaded, appGroupID: AppConfig.appGroupID)
+            self.storageStatus = SharedPackStore.storageStatus(appGroupID: AppConfig.appGroupID)
+        } catch {
+            self.errorMessage = "Could not save filter pack: \(error.localizedDescription)"
+        }
     }
 
     var isAppleIntelligenceReady: Bool {
@@ -38,8 +45,11 @@ final class MessanenStore {
     }
 
     var packSizeKB: Int {
+        if storageStatus.fileExists, storageStatus.byteCount > 0 {
+            return max(1, (storageStatus.byteCount + 512) / 1024)
+        }
         guard let data = try? JSONEncoder().encode(pack) else { return 0 }
-        return max(1, data.count / 1024)
+        return max(1, (data.count + 512) / 1024)
     }
 
     var flaggedSpamRecords: [FeedbackRecord] {
@@ -49,7 +59,28 @@ final class MessanenStore {
     // MARK: - Pack Sync & Evaluation
 
     func reloadFromAppGroup() {
-        pack = SharedPackStore.loadReadOnly(appGroupID: AppConfig.appGroupID)
+        let result = SharedPackStore.loadReadOnlyWithSource(appGroupID: AppConfig.appGroupID)
+        let currentStatus = SharedPackStore.storageStatus(appGroupID: AppConfig.appGroupID)
+        if result.source == .starterDefault && !currentStatus.fileExists {
+            // Self-heal if an earlier startup write missed (e.g. launched while locked).
+            do {
+                try SharedPackStore.save(pack, appGroupID: AppConfig.appGroupID)
+                errorMessage = nil
+            } catch {
+                errorMessage = "Could not save filter pack: \(error.localizedDescription)"
+            }
+        } else {
+            pack = result.pack
+        }
+        storageStatus = SharedPackStore.storageStatus(appGroupID: AppConfig.appGroupID)
+    }
+
+    func refreshStorageStatus() {
+        storageStatus = SharedPackStore.storageStatus(appGroupID: AppConfig.appGroupID)
+    }
+
+    func syncPackNow() {
+        persistPack(status: "Synced filter pack")
     }
 
     func evaluate(_ message: SMSMessage) -> FilterDecision {
@@ -79,6 +110,13 @@ final class MessanenStore {
     func unblockSender(_ sender: String) {
         pack = FeedbackEngine.unblockSender(sender, in: pack)
         persistPack(status: "Unblocked \(sender)")
+    }
+
+    func allowSender(_ rawSender: String) {
+        let cleaned = rawSender.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !cleaned.isEmpty else { return }
+        pack = FeedbackEngine.allowSender(cleaned, in: pack)
+        persistPack(status: "Trusted \(cleaned)")
     }
 
     func removeAllowedSender(_ sender: String) {
@@ -152,7 +190,7 @@ final class MessanenStore {
         errorMessage = nil
         tunerMessages.append(PolicyChatMessage(role: .user, text: text))
 
-        // Instant zero-LLM sender-block fast path.
+        // Instant zero-LLM sender-block / sender-allow fast paths.
         if let directSenders = DirectCommandParser.parseBlockSenders(text) {
             for sender in directSenders {
                 pack = FeedbackEngine.blockSender(sender, in: pack)
@@ -168,11 +206,27 @@ final class MessanenStore {
             return
         }
 
-        guard isAppleIntelligenceReady else {
+        if let allowedSenders = DirectCommandParser.parseAllowSenders(text) {
+            for sender in allowedSenders {
+                pack = FeedbackEngine.allowSender(sender, in: pack)
+            }
+            persistPack(status: "Trusted \(allowedSenders.joined(separator: ", "))")
+            let formatted = allowedSenders.map { "**\($0)**" }.joined(separator: ", ")
             tunerMessages.append(
                 PolicyChatMessage(
                     role: .assistant,
-                    text: "Enable **Apple Intelligence** in iOS Settings to tune natural-language rules on-device, or type `block Sender` to block a sender directly."
+                    text: "Trusted \(formatted) immediately — all future SMS from them stay in your Inbox."
+                )
+            )
+            return
+        }
+
+        let isHebrewInput = text.unicodeScalars.contains { (0x0590...0x05FF).contains($0.value) }
+        guard isAppleIntelligenceReady || isHebrewInput else {
+            tunerMessages.append(
+                PolicyChatMessage(
+                    role: .assistant,
+                    text: "Enable **Apple Intelligence** in iOS Settings for English AI tuning, or type `block Sender`, `allow Sender`, or Hebrew rules directly offline."
                 )
             )
             return
@@ -208,14 +262,11 @@ final class MessanenStore {
               !isDistilling
         else { return false }
 
-        guard isAppleIntelligenceReady else {
-            errorMessage = AppleIntelligenceBridge.availabilityLabel
-            return false
-        }
-
         isDistilling = true
         errorMessage = nil
-        statusMessage = "Updating offline shield · Apple Intelligence"
+        statusMessage = isAppleIntelligenceReady
+            ? "Updating offline shield · Apple Intelligence"
+            : "Updating offline bilingual shield"
 
         var updatedPack = pack
         for sender in proposal.addBlockSenders {
@@ -233,6 +284,7 @@ final class MessanenStore {
             )
             pack = compiled
             try SharedPackStore.save(compiled, appGroupID: AppConfig.appGroupID)
+            storageStatus = SharedPackStore.storageStatus(appGroupID: AppConfig.appGroupID)
             tunerMessages[idx].proposal?.applied = true
             statusMessage = String(
                 format: "Shield updated · %d rules · %.1fs",
@@ -243,6 +295,7 @@ final class MessanenStore {
             return true
         } catch {
             errorMessage = error.localizedDescription
+            storageStatus = SharedPackStore.storageStatus(appGroupID: AppConfig.appGroupID)
             statusMessage = nil
             isDistilling = false
             return false
@@ -252,9 +305,11 @@ final class MessanenStore {
     private func persistPack(status: String) {
         do {
             try SharedPackStore.save(pack, appGroupID: AppConfig.appGroupID)
+            storageStatus = SharedPackStore.storageStatus(appGroupID: AppConfig.appGroupID)
             statusMessage = status
             errorMessage = nil
         } catch {
+            storageStatus = SharedPackStore.storageStatus(appGroupID: AppConfig.appGroupID)
             errorMessage = error.localizedDescription
         }
     }

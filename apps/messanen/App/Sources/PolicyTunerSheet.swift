@@ -165,7 +165,7 @@ struct PolicyTunerSheet: View {
                 MarkdownPolicyView(markdown: proposal.policyMarkdown, compact: true)
             }
 
-            if !proposal.addBlockSenders.isEmpty {
+            if !proposal.addBlockSenders.isEmpty || !proposal.addAllowSenders.isEmpty {
                 ScrollView(.horizontal, showsIndicators: false) {
                     HStack(spacing: 6) {
                         ForEach(proposal.addBlockSenders, id: \.self) { sender in
@@ -175,6 +175,14 @@ struct PolicyTunerSheet: View {
                                 .padding(.vertical, 4)
                                 .foregroundStyle(.red)
                                 .background(Color.red.opacity(0.12), in: Capsule())
+                        }
+                        ForEach(proposal.addAllowSenders, id: \.self) { sender in
+                            Label(sender, systemImage: "checkmark.shield.fill")
+                                .font(.caption2.weight(.semibold))
+                                .padding(.horizontal, 8)
+                                .padding(.vertical, 4)
+                                .foregroundStyle(BulkheadPalette.gaugeEmerald)
+                                .background(BulkheadPalette.gaugeEmerald.opacity(0.14), in: Capsule())
                         }
                     }
                 }

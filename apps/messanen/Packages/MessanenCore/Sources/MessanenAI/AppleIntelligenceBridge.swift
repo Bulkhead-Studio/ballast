@@ -64,23 +64,24 @@ public enum AppleIntelligenceBridge {
         history: [PolicyChatMessage],
         pack: CompiledPack
     ) async throws -> PolicyAgentResponse {
-        #if canImport(FoundationModels)
-        guard #available(iOS 26.0, macOS 26.0, *), isAvailable else {
-            throw AppleIntelligenceError.unavailable(availabilityLabel)
-        }
-
         let latestUser = history.last(where: { $0.role == .user })?.text.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
         let priorMessages = Array(history.dropLast()).suffix(6)
         let isFollowUpTurn = priorMessages.contains { $0.role == .user }
         let normalizedUser = fixCommonBlockTypos(latestUser)
 
-        // Native Hebrew fast path (Apple's on-device FM currently rejects Hebrew with unsupportedLanguageOrLocale).
+        // Native Hebrew fast path (100% offline — works with or without Apple Intelligence,
+        // since Apple's on-device FM currently rejects Hebrew with unsupportedLanguageOrLocale).
         if containsHebrew(normalizedUser) {
             return buildHebrewTurn(
                 rawUser: normalizedUser,
                 existingMarkdown: pack.effectivePolicyMarkdown,
                 isFollowUp: isFollowUpTurn
             )
+        }
+
+        #if canImport(FoundationModels)
+        guard #available(iOS 26.0, macOS 26.0, *), isAvailable else {
+            throw AppleIntelligenceError.unavailable(availabilityLabel)
         }
 
         let model = SystemLanguageModel(
@@ -255,29 +256,18 @@ public enum AppleIntelligenceBridge {
         #endif
     }
 
-    /// Compiles a proposed policy into deterministic regex keyword rules + a locally trained
-    /// 16 KB FNV-1a hashed n-gram linear classifier layered over StarterPack baseline anchors.
+    /// Compiles a proposed policy into deterministic bilingual (EN+HE) regex rules + a locally trained
+    /// 16 KB FNV-1a hashed n-gram linear classifier layered over StarterPack baseline anchors,
+    /// preserving prior custom rules and enriching with on-device Apple Intelligence when available.
     public static func compilePack(
         prompt: String,
         policyMarkdown: String? = nil,
         existingPack: CompiledPack
     ) async throws -> (CompiledPack, CompileSummary) {
-        #if canImport(FoundationModels)
-        guard #available(iOS 26.0, macOS 26.0, *), isAvailable else {
-            throw AppleIntelligenceError.unavailable(availabilityLabel)
-        }
-
         let start = CFAbsoluteTimeGetCurrent()
-        let model = SystemLanguageModel(
-            useCase: .general,
-            guardrails: .permissiveContentTransformations
-        )
+        let effectiveMarkdown = policyMarkdown ?? existingPack.policyMarkdown ?? StarterPack.defaultPolicyMarkdown
 
-        let instructions = """
-        You organize an iPhone inbox by listing specific multi-word search phrases for commercial categories.
-        Each phrase should be 2 to 4 words long and specific to that category (never generic single words like "hours", "item", "amount", or "payment").
-        """
-
+        // 1. Start from baseline safety + starter rules, preserving any prior custom rules.
         var rules: [PackBuilder.RuleInput] = StarterPack.baselineRules().map {
             PackBuilder.RuleInput(
                 label: $0.label,
@@ -287,81 +277,107 @@ public enum AppleIntelligenceBridge {
             )
         }
         var existingLabels = Set(rules.map { $0.label.lowercased() })
+        var existingPatterns = Set(rules.map(\.pattern))
         var examples: [LabeledExample] = []
 
-        // Guarantee strong bilingual English+Hebrew loan-suggestion coverage when loan offers are emphasized.
-        let lowerPrompt = prompt.lowercased()
-        if lowerPrompt.contains("loan") || lowerPrompt.contains("credit") || prompt.contains("הלווא") {
-            let label = "Loan suggestions"
-            if !existingLabels.contains(label.lowercased()) {
-                existingLabels.insert(label.lowercased())
-                rules.append(
-                    PackBuilder.RuleInput(
-                        label: label,
-                        pattern: #"(?:loan suggestion|personal loan|pre[- ]?approved (?:personal )?loan|instant (?:loan|credit|approval)|credit line offer|הלווא[הת] (?:מיידית|לכל מטרה|באישור|בריבית)|אישור עקרוני להלווא)"#,
-                        action: .junk,
-                        matchSenderOnly: false
-                    )
-                )
-                examples.append(
-                    LabeledExample(
-                        sender: "CreditOffer",
-                        body: "Loan suggestion: pre-approved personal loan up to $20,000 with instant approval today.",
-                        action: .junk,
-                        weight: 1.8
-                    )
-                )
-            }
+        func appendRuleIfNew(_ input: PackBuilder.RuleInput) {
+            let key = input.label.lowercased()
+            guard !existingLabels.contains(key), !existingPatterns.contains(input.pattern) else { return }
+            existingLabels.insert(key)
+            existingPatterns.insert(input.pattern)
+            rules.append(input)
         }
 
-        let safePolicy = sanitizeForAppleSafety(String(prompt.prefix(700)))
-        if let generated = try? await LanguageModelSession(model: model, instructions: instructions)
-            .respond(
-                to: "List specific 2-4 word phrases for these inbox categories:\n\(safePolicy)",
-                generating: GuidedKeywordPack.self
-            ).content
+        for prior in PackBuilder.preservedCustomRules(from: existingPack) {
+            appendRuleIfNew(prior)
+        }
+
+        // 2. Layer deterministic bilingual EN+HE catalog rules + examples for every matched category.
+        let combinedPolicyText = "\(prompt)\n\(effectiveMarkdown)"
+        let matchedTopics = BilingualTopicCatalog.matchingTopics(in: combinedPolicyText)
+        for topic in matchedTopics {
+            appendRuleIfNew(
+                PackBuilder.RuleInput(
+                    label: topic.label,
+                    pattern: topic.regexPattern,
+                    action: .junk,
+                    matchSenderOnly: false
+                )
+            )
+            examples.append(contentsOf: topic.syntheticExamples)
+        }
+
+        // 3. Layer custom Hebrew phrase rules for topics outside the built-in catalog.
+        let promptMatchedTopics = BilingualTopicCatalog.matchingTopics(in: prompt)
+        if containsHebrew(prompt), promptMatchedTopics.isEmpty,
+           let customHebrew = BilingualTopicCatalog.extractCustomHebrewRule(from: prompt)
         {
-            for topic in generated.topics.prefix(8) {
-                let label = String(restoreUserTerms(topic.label.trimmingCharacters(in: .whitespacesAndNewlines)).prefix(36))
-                let phrases = topic.phrases
-                    .map { $0.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() }
-                    .filter { $0.contains(" ") || $0.count >= 8 }
-                    .prefix(8)
+            appendRuleIfNew(customHebrew.rule)
+            examples.append(customHebrew.example)
+        }
 
-                guard !label.isEmpty, !phrases.isEmpty, !existingLabels.contains(label.lowercased()) else { continue }
-                let escaped = phrases.map { NSRegularExpression.escapedPattern(for: $0) }
-                let pattern = "(?:" + escaped.joined(separator: "|") + ")"
-                guard pattern.count <= 250,
-                      (try? NSRegularExpression(pattern: pattern, options: [.caseInsensitive])) != nil
-                else { continue }
+        // 4. Enrich with on-device Apple Intelligence 3B phrase rules when available (English niches).
+        var usedModelID = "bilingual-offline"
+        #if canImport(FoundationModels)
+        if #available(iOS 26.0, macOS 26.0, *), isAvailable {
+            usedModelID = modelID
+            let model = SystemLanguageModel(
+                useCase: .general,
+                guardrails: .permissiveContentTransformations
+            )
+            let instructions = """
+            You organize an iPhone inbox by listing specific multi-word search phrases for commercial categories.
+            Each phrase should be 2 to 4 words long and specific to that category (never generic single words like "hours", "item", "amount", or "payment").
+            """
+            let safePolicy = sanitizeForAppleSafety(String(prompt.prefix(700)))
+            if let generated = try? await LanguageModelSession(model: model, instructions: instructions)
+                .respond(
+                    to: "List specific 2-4 word phrases for these inbox categories:\n\(safePolicy)",
+                    generating: GuidedKeywordPack.self
+                ).content
+            {
+                for topic in generated.topics.prefix(8) {
+                    let label = String(restoreUserTerms(topic.label.trimmingCharacters(in: .whitespacesAndNewlines)).prefix(36))
+                    let phrases = topic.phrases
+                        .map { $0.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() }
+                        .filter { $0.contains(" ") || $0.count >= 8 }
+                        .prefix(8)
 
-                existingLabels.insert(label.lowercased())
-                rules.append(
-                    PackBuilder.RuleInput(
-                        label: label,
-                        pattern: pattern,
-                        action: .junk,
-                        matchSenderOnly: false
+                    guard !label.isEmpty, !phrases.isEmpty, !existingLabels.contains(label.lowercased()) else { continue }
+                    let escaped = phrases.map { NSRegularExpression.escapedPattern(for: $0) }
+                    let pattern = "(?:" + escaped.joined(separator: "|") + ")"
+                    guard pattern.count <= 250,
+                          (try? NSRegularExpression(pattern: pattern, options: [.caseInsensitive])) != nil
+                    else { continue }
+
+                    appendRuleIfNew(
+                        PackBuilder.RuleInput(
+                            label: label,
+                            pattern: pattern,
+                            action: .junk,
+                            matchSenderOnly: false
+                        )
                     )
-                )
-                let joined = phrases.prefix(3).joined(separator: " - ")
-                examples.append(
-                    LabeledExample(
-                        sender: "PromoAlert",
-                        body: "Special offer: \(joined). Reply STOP to opt out.",
-                        action: .junk,
-                        weight: 1.5
+                    let joined = phrases.prefix(3).joined(separator: " - ")
+                    examples.append(
+                        LabeledExample(
+                            sender: "PromoAlert",
+                            body: "Special offer: \(joined). Reply STOP to opt out.",
+                            action: .junk,
+                            weight: 1.5
+                        )
                     )
-                )
+                }
             }
         }
+        #endif
 
         let compiled = PackBuilder.build(
             rules: rules,
             examples: examples,
             prompt: prompt,
             policyMarkdown: policyMarkdown ?? existingPack.policyMarkdown,
-            modelID: modelID,
+            modelID: usedModelID,
             existingPack: existingPack
         )
         let elapsedMs = (CFAbsoluteTimeGetCurrent() - start) * 1000.0
@@ -369,13 +385,10 @@ public enum AppleIntelligenceBridge {
             compiledRuleCount: compiled.rules.count,
             syntheticExampleCount: examples.count,
             validationAccuracy: compiled.classifier.validationAccuracy,
-            modelID: modelID,
+            modelID: usedModelID,
             totalMs: elapsedMs
         )
         return (compiled, summary)
-        #else
-        throw AppleIntelligenceError.unavailable(availabilityLabel)
-        #endif
     }
 
     // MARK: - Deterministic Intent Gates, Continuity & Hebrew Support
@@ -417,50 +430,78 @@ public enum AppleIntelligenceBridge {
             )
         }
 
-        let topicMap: [(keywords: [String], bullet: String, enTopic: String)] = [
-            (["הלווא", "אשראי", "מימון"], "Loans & credit promos — הלוואות מיידיות והצעות אשראי", "loan offers and credit promos"),
-            (["ביטוח"], "Insurance promos — הצעות ביטוח רכב ובריאות", "car and health insurance quote offers"),
-            (["פוליטיק", "בחירות", "מפלג", "קלפי"], "Politics & elections — קמפיינים והודעות בחירות", "political campaigns and election blasts"),
-            (["החזר", "מס"], "Tax refund promos — החזרי מס ובדיקות זכאות", "tax refund promos"),
-            (["נדלן", "נדל\"ן", "דיר", "השקע"], "Real estate & investment promos — השקעות נדל״ן", "real estate and investment promos"),
-            (["מבצע", "הנחה", "קופון", "מועדון"], "Retail & club promos — מבצעים והנחות", "retail sales and club discounts"),
-            (["קזינו", "הימור"], "Gambling promos — הימורים וקזינו", "gambling promos"),
-            (["קריפטו", "ביטקוין"], "Crypto promos — הצעות קריפטו", "crypto trading promos"),
+        let hebrewRescueCues = [
+            "אל תחסום הודעות מ", "אל תחסום מ", "אל תחסום ", "לא לחסום ",
+            "תמיד תאשר ", "תמיד אשר ", "אשר הודעות מ", "התר הודעות מ",
         ]
+        let isHebrewRescue = hebrewRescueCues.contains { trimmed.contains($0) }
+        let allowSenders = isHebrewRescue
+            ? extractNamedSendersAfterCue(in: trimmed, cues: hebrewRescueCues)
+            : []
+        let blockSenders = isHebrewRescue
+            ? []
+            : extractNamedSendersAfterCue(
+                in: trimmed,
+                cues: ["חסום שולח ", "תחסום שולח ", "חסום את השולח ", "תחסום את השולח "]
+            )
 
-        var matchedBullets: [String] = []
-        var matchedEnglish: [String] = []
-        for entry in topicMap where entry.keywords.contains(where: { trimmed.contains($0) }) {
-            matchedBullets.append(entry.bullet)
-            matchedEnglish.append(entry.enTopic)
-        }
-
+        let matchedTopics = isHebrewRescue ? [] : BilingualTopicCatalog.matchingTopics(in: trimmed)
         let existing = extractPolicyBullets(from: existingMarkdown)
         var merged = existing
-        for b in matchedBullets {
+
+        for topic in matchedTopics {
+            let b = topic.hebrewBullet
             if !merged.contains(where: { $0.lowercased().prefix(10) == b.lowercased().prefix(10) }) {
                 merged.append(b)
             }
         }
-        if matchedBullets.isEmpty {
-            merged.append(trimmed)
-        }
-        merged = Array(merged.prefix(6))
 
-        let md = formatPolicyMarkdown(bullets: merged, exceptions: [])
-        let summary = matchedBullets.isEmpty ? "עדכון חוקי סינון" : "הידוק חסימה (\(matchedBullets.count) קטגוריות)"
-        let prompt = matchedEnglish.isEmpty
-            ? "Categories to sort: \(merged.joined(separator: ", "))."
-            : "Categories to sort: \(matchedEnglish.joined(separator: ", ")), \(existing.joined(separator: ", "))."
+        var customHebrewPrompt: String?
+        if !isHebrewRescue, matchedTopics.isEmpty, blockSenders.isEmpty {
+            if let custom = BilingualTopicCatalog.extractCustomHebrewRule(from: trimmed) {
+                merged.append(custom.bullet)
+                customHebrewPrompt = trimmed
+            } else {
+                merged.append(trimmed)
+            }
+        }
+        merged = Array(deduplicateBullets(merged).prefix(6))
+
+        let md = formatPolicyMarkdown(bullets: merged, exceptions: allowSenders)
+        let summary: String
+        let reply: String
+        if isHebrewRescue && !allowSenders.isEmpty {
+            summary = "החרגת שולח (\(allowSenders.joined(separator: ", ")))"
+            reply = "אוסיף את \(allowSenders.joined(separator: ", ")) לרשימת השולחים המאושרים. לחץ על Apply to Shield כדי להפעיל."
+        } else if !matchedTopics.isEmpty {
+            summary = "הידוק חסימה (\(matchedTopics.count) קטגוריות)"
+            reply = "הכנתי עדכון דו-לשוני למסנן (עברית + אנגלית) כדי לחסום את הקטגוריות האלו. לחץ על Apply to Shield כדי להפעיל."
+        } else if customHebrewPrompt != nil {
+            summary = "חוק חסימה מותאם בעברית"
+            reply = "הכנתי חוק סינון מותאם בעברית להודעות האלו. לחץ על Apply to Shield כדי להפעיל."
+        } else {
+            summary = "עדכון חוקי סינון"
+            reply = "הכנתי עדכון למסנן כדי לחסום את ההודעות האלו. לחץ על Apply to Shield למטה כדי להפעיל."
+        }
+
+        let prompt: String
+        if let customHebrewPrompt {
+            prompt = customHebrewPrompt
+        } else if !matchedTopics.isEmpty {
+            let topicDescriptions = matchedTopics.map(\.englishBullet)
+            prompt = "Categories to sort: \(topicDescriptions.joined(separator: ", "))."
+        } else {
+            prompt = "Categories to sort: \(merged.joined(separator: ", "))."
+        }
 
         return PolicyAgentResponse(
-            reply: "הכנתי עדכון למסנן כדי לחסום את ההודעות האלו. לחץ על Apply to Shield למטה כדי להפעיל.",
+            reply: reply,
             proposal: PolicyProposal(
                 summary: summary,
                 policyMarkdown: md,
                 compilerPrompt: prompt,
-                addBlockSenders: [],
-                addAllowSenders: [],
+                addBlockSenders: blockSenders,
+                addAllowSenders: allowSenders,
                 applied: false
             )
         )

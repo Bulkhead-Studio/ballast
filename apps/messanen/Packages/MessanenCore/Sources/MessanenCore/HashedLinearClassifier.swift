@@ -89,12 +89,15 @@ public enum FeatureExtractor {
             accum[idx, default: 0] += sign * weight
         }
 
-        // 1. Word unigrams and bigrams (handles English + Hebrew words cleanly).
+        // 1. Word unigrams, Hebrew prefix-stripped stems, and word bigrams.
         let tokens = signals.tokens
         for i in tokens.indices {
             let tok = tokens[i]
             if tok.count >= 2 {
                 add("w:\(tok)", weight: 1.3)
+            }
+            if let heStem = TextNormalizer.stripHebrewProclitic(tok) {
+                add("hs:\(heStem)", weight: 1.1)
             }
             if i + 1 < tokens.count {
                 add("b:\(tok)_\(tokens[i + 1])", weight: 1.5)

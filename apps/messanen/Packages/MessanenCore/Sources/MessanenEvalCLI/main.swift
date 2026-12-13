@@ -181,13 +181,16 @@ struct MessanenEvalCLI {
         let ok3 = DirectCommandParser.parseBlockSenders("block political spam") == nil
         let ok4 = DirectCommandParser.parseBlockSenders("Bloxk loans related messages") == nil
         let ok5 = DirectCommandParser.parseBlockSenders("I hate all the loans suggestions in my messages spam") == nil
-        let ok = ok1 && ok2 && ok3 && ok4 && ok5
+        let ok6 = DirectCommandParser.parseAllowSenders("allow Cello") == ["Cello"]
+        let ok7 = DirectCommandParser.parseAllowSenders("התר CLALIT") == ["CLALIT"]
+        let ok8 = DirectCommandParser.parseAllowSenders("allow all messages") == nil
+        let ok = ok1 && ok2 && ok3 && ok4 && ok5 && ok6 && ok7 && ok8
         let ms = Int(((CFAbsoluteTimeGetCurrent() - t0) * 1000).rounded())
         return EvalCheckResult(
             id: "offline-classifier:direct-sender-fastpath",
             status: ok ? "pass" : "fail",
             duration_ms: ms,
-            details: ok ? "EN+HE sender commands matched; category/complaint prose rejected" : "Fast-path mismatch: \(ok1),\(ok2),\(ok3),\(ok4),\(ok5)",
+            details: ok ? "EN+HE block/allow sender commands matched; category/complaint prose rejected" : "Fast-path mismatch: \(ok1),\(ok2),\(ok3),\(ok4),\(ok5),\(ok6),\(ok7),\(ok8)",
             repro_cmd: "swift run messanen-eval --provider offline --scope offline-classifier --json"
         )
     }
@@ -634,6 +637,29 @@ struct MessanenEvalCLI {
             unseenTargets: [
                 SMSMessage(sender: "CreditNow", body: "Loan suggestion: pre-approved personal loan up to $25,000 with instant approval today."),
                 SMSMessage(sender: "FastFin", body: "הלוואה מיידית לכל מטרה עד 80,000 ש״ח ללא ערבים"),
+            ],
+            basePack: basePack,
+            repro: repro
+        ))
+
+        // 3. Hebrew complaint for insurance & real estate -> unseen Hebrew insurance & real estate SMS flip to junk, zero legit FP.
+        results.append(await runClosedLoopCase(
+            id: "closed-loop-compile:hebrew-insurance-and-realestate",
+            userPrompt: "נמאס לי מהודעות ביטוח רכב והשקעות נדל״ן",
+            unseenTargets: [
+                SMSMessage(sender: "BituachDirect", body: "הצעת ביטוח רכב במחיר מיוחד! בדיקת תיק ביטוח חינם ללא התחייבות"),
+                SMSMessage(sender: "NadlanPro", body: "השקעת נדל״ן בחו״ל עם תשואה מובטחת 14% בשנה! דירות להשקעה בהון עצמי נמוך"),
+            ],
+            basePack: basePack,
+            repro: repro
+        ))
+
+        // 4. Custom Hebrew topic outside the built-in catalog -> unseen Hebrew SMS flips to junk, zero legit FP.
+        results.append(await runClosedLoopCase(
+            id: "closed-loop-compile:hebrew-custom-topic",
+            userPrompt: "חסום הודעות על קנאביס רפואי",
+            unseenTargets: [
+                SMSMessage(sender: "GreenClinic", body: "חידוש רישיון קנאביס רפואי מהיר אונליין תוך 24 שעות"),
             ],
             basePack: basePack,
             repro: repro

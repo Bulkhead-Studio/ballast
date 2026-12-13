@@ -79,23 +79,33 @@ public enum TextNormalizer {
     ]
 
     private static let unsubscribeCues: [String] = [
-        "להסרה", "להסיר", "הסרה מרשימת", "השב הסר", "השב 0", "שלח הסר",
+        "להסרה", "להסיר", "הסרה מרשימת", "הסר מרשימת", "השב הסר", "השיבו הסר", "השב 0", "שלח הסר",
+        "להסרה:", "להסרה לחץ", "להסרה לחצו",
         "unsubscribe", "reply stop", "text stop", "opt out", "opt-out", "stop to end",
     ]
 
     private static let promoCues: [String] = [
         "הנחה", "מבצע", "מבצעים", "קופון", "בלאק פריידי", "סייל", "חינם",
-        "הלוואה", "הלוואת", "החזרי מס", "החזר מס", "ריבית בנקאית", "הכסף בחשבון",
+        "הלוואה", "הלוואת", "איחוד הלוואות", "מחיקת חובות", "ללא ערבים", "אישור עקרוני",
+        "החזרי מס", "החזר מס", "בדיקת זכאות", "ריבית בנקאית", "הכסף בחשבון",
+        "ביטוח רכב", "ביטוח בריאות", "ביטוח משכנתא", "ביטוח דירה", "הצעת ביטוח", "חוסכים בביטוח",
+        "נדלן", "נדל\"ן", "תשואה מובטחת", "השקעת נדלן", "דירות להשקעה", "קרקע להשקעה",
+        "קריפטו", "ביטקוין", "פורקס", "קזינו", "הימורים", "לוטו", "בונוס הפקדה", "הגרלה",
+        "בוטוקס", "הסרת שיער", "השתלת שיער", "מנוי חדר כושר",
+        "חבילתך נעצרה", "שחרור ממכס", "כתובת חסרה", "חשבונך נחסם",
         "discount", "sale", "% off", "promo", "coupon", "free spin", "casino",
-        "loan approved", "tax refund", "limited time", "black friday", "special offer",
+        "loan approved", "personal loan", "tax refund", "limited time", "black friday", "special offer",
+        "car insurance", "gym membership", "real estate", "crypto signal", "forex",
         "קלפיות", "מתנדבים", "בחירות", "הצביע", "אזעקת אמת", "מפלגה",
     ]
 
     private static let transactionalCues: [String] = [
-        "הזמנתך", "צפויה להגיע", "משלוח", "חבילה", "שליח", "נקודת איסוף",
-        "הקבלה שלך", "קבלה דיגיטלית", "חשבונית", "בוטל לך התור", "תזכורת לתור",
-        "תור ל", "נקבע תור", "מרפאה", "בדיקת", "חניה", "לחנות", "עמדת התשלום",
-        "נחתת בשלום", "טיסה", "כרטיס עלייה", "חיוב בכרטיס", "העברה בנקאית",
+        "הזמנתך", "צפויה להגיע", "משלוח", "חבילה", "שליח", "נקודת איסוף", "קוד איסוף", "מוכנה לאיסוף",
+        "ממתינה לאיסוף", "יצאה למשלוח", "הגיעה לנקודת", "אישור הזמנה",
+        "הקבלה שלך", "קבלה דיגיטלית", "קבלה על תשלום", "חשבונית", "אישור תשלום", "תשלום התקבל", "חיוב חודשי",
+        "בוטל לך התור", "תזכורת לתור", "תור ל", "נקבע תור", "הוזמן תור", "מרפאה", "בדיקת", "תוצאות בדיקה", "מרשם", "הפניה",
+        "חניה", "לחנות", "עמדת התשלום", "חברת החשמל", "ארנונה", "רב קו",
+        "נחתת בשלום", "טיסה", "הטיסה שלך", "כרטיס עלייה", "בורדינג", "חיוב בכרטיס", "העברה בנקאית",
         "your order", "out for delivery", "delivered", "tracking", "appointment",
         "receipt", "invoice", "parking", "boarding pass", "flight", "reservation",
         "bank alert", "transaction", "statement",
@@ -173,6 +183,68 @@ public enum TextNormalizer {
         }.joined(separator: " ")
     }
 
+    /// Collapses spaced-out letter evasion (e.g. "ה ל ו ו א ה" -> "הלוואה", "s p a m" -> "spam")
+    /// only for runs of >= 3 consecutive single-letter tokens from the same script.
+    public static func collapseSpacedLetters(_ input: String) -> String {
+        enum Script { case hebrew, latin, other }
+        func singleLetterScript(_ s: Substring) -> Script {
+            guard s.count == 1, let scalar = s.unicodeScalars.first, s.unicodeScalars.count == 1 else {
+                return .other
+            }
+            let v = scalar.value
+            if v >= 0x05D0 && v <= 0x05EA { return .hebrew }
+            if (v >= 0x0061 && v <= 0x007A) || (v >= 0x0041 && v <= 0x005A) { return .latin }
+            return .other
+        }
+
+        let parts = input.split(separator: " ", omittingEmptySubsequences: true)
+        guard parts.count >= 3 else { return input }
+
+        var out: [String] = []
+        out.reserveCapacity(parts.count)
+        var i = 0
+        while i < parts.count {
+            let script = singleLetterScript(parts[i])
+            if script != .other {
+                var j = i + 1
+                while j < parts.count && singleLetterScript(parts[j]) == script {
+                    j += 1
+                }
+                if j - i >= 3 {
+                    out.append(parts[i..<j].joined())
+                    i = j
+                    continue
+                }
+            }
+            out.append(String(parts[i]))
+            i += 1
+        }
+        return out.joined(separator: " ")
+    }
+
+    /// Strips common 1-2 character Hebrew proclitic prefixes (ב/ה/ו/כ/ל/מ/ש and combos like ו/ש/מ + ה/ב/ל)
+    /// when the remaining stem is >= 3 Hebrew letters, letting inflected forms share feature buckets.
+    public static func stripHebrewProclitic(_ token: String) -> String? {
+        guard token.count >= 4,
+              token.unicodeScalars.allSatisfy({ (0x05D0...0x05EA).contains($0.value) })
+        else { return nil }
+
+        let twoCharPrefixes: Set<String> = [
+            "וב", "וה", "ול", "ומ", "וש", "שב", "שה", "של", "שמ", "מה", "לה", "בה", "כה",
+        ]
+        if token.count >= 5 {
+            let prefix2 = String(token.prefix(2))
+            if twoCharPrefixes.contains(prefix2) {
+                return String(token.dropFirst(2))
+            }
+        }
+        let oneCharPrefixes: Set<Character> = ["ב", "ה", "ו", "כ", "ל", "מ", "ש"]
+        if let first = token.first, oneCharPrefixes.contains(first) {
+            return String(token.dropFirst(1))
+        }
+        return nil
+    }
+
     public static func classifySenderKind(_ rawSender: String) -> SenderKind {
         let s = normalizeSender(rawSender)
         if s.isEmpty { return .empty }
@@ -188,7 +260,7 @@ public enum TextNormalizer {
         let deLeetedSender = foldLeetspeak(normSender)
         let senderKind = classifySenderKind(message.sender)
         let normBody = clean(message.body)
-        let deLeetedBody = foldLeetspeak(normBody)
+        let deLeetedBody = collapseSpacedLetters(foldLeetspeak(normBody))
 
         let tokens = tokenize(deLeetedBody)
         let hosts = extractURLHosts(from: normBody)

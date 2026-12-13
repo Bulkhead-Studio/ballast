@@ -43,11 +43,27 @@ public struct SMSMessage: Codable, Sendable, Equatable {
     }
 }
 
+public enum FilterReasonCategory: String, Codable, Sendable, Equatable {
+    case emptyPayload = "empty_payload"
+    case userBlockedSender = "user_blocked_sender"
+    case userAllowedSender = "user_allowed_sender"
+    case otpRescue = "otp_rescue"
+    case compiledBlockedSender = "compiled_blocked_sender"
+    case compiledAllowedSender = "compiled_allowed_sender"
+    case ruleAllow = "rule_allow"
+    case ruleJunk = "rule_junk"
+    case classifierJunk = "classifier_junk"
+    case classifierAllow = "classifier_allow"
+    case vaultAllow = "vault_allow"
+    case vaultJunk = "vault_junk"
+}
+
 public struct FilterDecision: Sendable, Equatable {
     public var action: FilterAction
     public var subAction: FilterSubAction
     public var spamProbability: Double
     public var reason: String
+    public var reasonCategory: FilterReasonCategory
     public var matchedRuleID: String?
     public var latencyMs: Double
 
@@ -56,6 +72,7 @@ public struct FilterDecision: Sendable, Equatable {
         subAction: FilterSubAction = .none,
         spamProbability: Double,
         reason: String,
+        reasonCategory: FilterReasonCategory = .classifierAllow,
         matchedRuleID: String? = nil,
         latencyMs: Double = 0
     ) {
@@ -63,8 +80,32 @@ public struct FilterDecision: Sendable, Equatable {
         self.subAction = subAction
         self.spamProbability = spamProbability
         self.reason = reason
+        self.reasonCategory = reasonCategory
         self.matchedRuleID = matchedRuleID
         self.latencyMs = latencyMs
+    }
+
+    /// Privacy-safe diagnostic summary for `os.Logger` (`.public`).
+    /// INVARIANT: Never embeds sender IDs, phone numbers, SMS body text, or raw `reason` strings.
+    public var privacySafeLogSummary: String {
+        let safeRuleID = Self.sanitizeRuleID(matchedRuleID)
+        let scorePercent = Int((spamProbability * 100.0).rounded())
+        let latency = String(format: "%.2f", latencyMs)
+        return "action=\(action.rawValue) sub=\(subAction.rawValue) category=\(reasonCategory.rawValue) rule=\(safeRuleID) score=\(scorePercent)% latencyMs=\(latency)"
+    }
+
+    private static func sanitizeRuleID(_ rawID: String?) -> String {
+        guard let rawID, !rawID.isEmpty, rawID.count <= 32 else { return "-" }
+        var hasLetter = false
+        for scalar in rawID.unicodeScalars {
+            let v = scalar.value
+            let isLetter = (v >= 0x41 && v <= 0x5A) || (v >= 0x61 && v <= 0x7A)
+            let isDigit = (v >= 0x30 && v <= 0x39)
+            let isPunct = (scalar == "-" || scalar == "_")
+            if isLetter { hasLetter = true }
+            if !isLetter && !isDigit && !isPunct { return "-" }
+        }
+        return hasLetter ? rawID : "-"
     }
 }
 

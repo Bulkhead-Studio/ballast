@@ -36,13 +36,21 @@ public struct FilterEvaluator: Sendable {
 
     public func evaluate(_ message: SMSMessage) -> FilterDecision {
         let start = CFAbsoluteTimeGetCurrent()
-        func finish(_ action: FilterAction, sub: FilterSubAction = .none, prob: Double, reason: String, ruleID: String? = nil) -> FilterDecision {
+        func finish(
+            _ action: FilterAction,
+            sub: FilterSubAction = .none,
+            prob: Double,
+            reason: String,
+            category: FilterReasonCategory,
+            ruleID: String? = nil
+        ) -> FilterDecision {
             let elapsedMs = (CFAbsoluteTimeGetCurrent() - start) * 1000.0
             return FilterDecision(
                 action: action,
                 subAction: sub,
                 spamProbability: prob,
                 reason: reason,
+                reasonCategory: category,
                 matchedRuleID: ruleID,
                 latencyMs: elapsedMs
             )
@@ -50,38 +58,38 @@ public struct FilterEvaluator: Sendable {
 
         let signals = TextNormalizer.extractSignals(for: message)
         if signals.normalizedBody.isEmpty && signals.normalizedSender.isEmpty {
-            return finish(.allow, prob: 0.0, reason: "Empty payload (fail-open)")
+            return finish(.allow, prob: 0.0, reason: "Empty payload (fail-open)", category: .emptyPayload)
         }
 
         // 1. User explicit sender overrides ALWAYS win (instant 1-tap learning).
         if userBlockedSet.contains(signals.normalizedSender) || userBlockedSet.contains(signals.deLeetedSender) {
-            return finish(.junk, prob: 0.99, reason: "Blocked sender: \(message.sender)")
+            return finish(.junk, prob: 0.99, reason: "Blocked sender: \(message.sender)", category: .userBlockedSender)
         }
         if userAllowedSet.contains(signals.normalizedSender) || userAllowedSet.contains(signals.deLeetedSender) {
-            return finish(.allow, prob: 0.01, reason: "Trusted sender: \(message.sender)")
+            return finish(.allow, prob: 0.01, reason: "Trusted sender: \(message.sender)", category: .userAllowedSender)
         }
 
         // 2. Deterministic OTP / 2FA safety floor (never bury login codes in Spam).
         if pack.protectOTPs && signals.hasOTPCode {
-            return finish(.allow, prob: 0.02, reason: "2FA / OTP safety lock")
+            return finish(.allow, prob: 0.02, reason: "2FA / OTP safety lock", category: .otpRescue)
         }
 
         // 3. Compiled exact sender allow/block lists.
         if compiledBlockSet.contains(signals.normalizedSender) || compiledBlockSet.contains(signals.deLeetedSender) {
-            return finish(.junk, prob: 0.96, reason: "Compiled spam sender: \(message.sender)")
+            return finish(.junk, prob: 0.96, reason: "Compiled spam sender: \(message.sender)", category: .compiledBlockedSender)
         }
         if compiledAllowSet.contains(signals.normalizedSender) || compiledAllowSet.contains(signals.deLeetedSender) {
-            return finish(.allow, prob: 0.04, reason: "Compiled trusted sender: \(message.sender)")
+            return finish(.allow, prob: 0.04, reason: "Compiled trusted sender: \(message.sender)", category: .compiledAllowedSender)
         }
 
         // 4. Compiled high-precision pattern rules (allow rules checked first to prevent false positives).
         if let allowHit = firstMatchingRule(in: signals, filter: { $0.action == .allow || $0.action == .transaction }) {
             let act: FilterAction = allowHit.action == .transaction ? .allow : allowHit.action
-            return finish(act, sub: allowHit.subAction, prob: 0.08, reason: "Rule: \(allowHit.label)", ruleID: allowHit.id)
+            return finish(act, sub: allowHit.subAction, prob: 0.08, reason: "Rule: \(allowHit.label)", category: .ruleAllow, ruleID: allowHit.id)
         }
         if let junkHit = firstMatchingRule(in: signals, filter: { $0.action == .junk || $0.action == .promotion }) {
             // Route promotional spam straight to .junk so iOS sends zero notifications.
-            return finish(.junk, sub: junkHit.subAction, prob: 0.93, reason: "Rule: \(junkHit.label)", ruleID: junkHit.id)
+            return finish(.junk, sub: junkHit.subAction, prob: 0.93, reason: "Rule: \(junkHit.label)", category: .ruleJunk, ruleID: junkHit.id)
         }
 
         // 5. Pure-Swift distilled char+word n-gram linear classifier.
@@ -89,16 +97,17 @@ public struct FilterEvaluator: Sendable {
         switch pack.gateMode {
         case .standard:
             if prob >= pack.junkThreshold {
-                return finish(.junk, prob: prob, reason: String(format: "Classifier spam (%.0f%%)", prob * 100))
+                return finish(.junk, prob: prob, reason: String(format: "Classifier spam (%.0f%%)", prob * 100), category: .classifierJunk)
             }
-            return finish(.allow, prob: prob, reason: String(format: "Classifier legit (%.0f%% spam)", prob * 100))
+            return finish(.allow, prob: prob, reason: String(format: "Classifier legit (%.0f%% spam)", prob * 100), category: .classifierAllow)
 
         case .strictVault:
-            // Strict Vault holds EVERY unknown SMS in Spam (0 notification) unless strongly approved.
-            if prob <= pack.strictAllowThreshold {
-                return finish(.allow, prob: prob, reason: String(format: "Vault approved (%.0f%% spam)", prob * 100))
+            // Strict Vault holds EVERY unknown SMS in Spam (0 notification) unless explicitly
+            // trusted/OTP/allow-rule (stages 1-4) or strongly approved with a transactional signal.
+            if signals.hasTransactionalCue && prob <= pack.strictAllowThreshold {
+                return finish(.allow, prob: prob, reason: String(format: "Vault approved (%.0f%% spam)", prob * 100), category: .vaultAllow)
             }
-            return finish(.junk, prob: prob, reason: String(format: "Vault gated (%.0f%% spam)", prob * 100))
+            return finish(.junk, prob: prob, reason: String(format: "Vault gated (%.0f%% spam)", prob * 100), category: .vaultJunk)
         }
     }
 

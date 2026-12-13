@@ -37,13 +37,38 @@ public struct CompileSummary: Sendable, Equatable {
 }
 
 public enum DirectCommandParser {
+    private static let categoryKeywords: Set<String> = [
+        "all", "any", "every", "spam", "messages", "sms", "texts", "political", "politics",
+        "election", "elections", "loan", "loans", "tax", "promo", "promos", "sales",
+        "retail", "offers", "marketing", "ads", "crypto", "gambling", "phishing", "insurance",
+        "הודעות", "ספאם", "פוליטיקה", "בחירות", "הלוואות", "מבצעים", "הנחות", "ביטוח", "החזרי", "מס",
+    ]
+
     /// Instant zero-LLM shortcut when the user types an explicit sender-block command
     /// such as "block MoadonHot", "block +972546485701", or "חסום EhzreyMa4s".
     public static func parseBlockSenders(_ rawInput: String) -> [String]? {
+        parseSenders(
+            rawInput,
+            prefixes: ["block sender ", "block ", "חסום שולח ", "חסום ", "תחסום "]
+        )
+    }
+
+    /// Instant zero-LLM shortcut when the user types an explicit sender-rescue/allow command
+    /// such as "allow Cello", "rescue MyDentist", "התר CLALIT", or "אל תחסום +972501112233".
+    public static func parseAllowSenders(_ rawInput: String) -> [String]? {
+        parseSenders(
+            rawInput,
+            prefixes: [
+                "allow sender ", "allow ", "rescue sender ", "rescue ", "trust sender ", "trust ",
+                "התר שולח ", "התר ", "אשר שולח ", "אשר ", "אל תחסום ",
+            ]
+        )
+    }
+
+    private static func parseSenders(_ rawInput: String, prefixes: [String]) -> [String]? {
         let trimmed = rawInput.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty, trimmed.count <= 120, !trimmed.contains("\n") else { return nil }
 
-        let prefixes = ["block sender ", "block ", "חסום שולח ", "חסום ", "תחסום "]
         let lowered = trimmed.lowercased()
         var remainder: String?
         for prefix in prefixes {
@@ -55,13 +80,6 @@ public enum DirectCommandParser {
         }
         guard let rest = remainder, !rest.isEmpty else { return nil }
 
-        // Reject general category sentences ("block political spam", "block all loan offers").
-        let categoryKeywords: Set<String> = [
-            "all", "any", "every", "spam", "messages", "sms", "texts", "political", "politics",
-            "election", "elections", "loan", "loans", "tax", "promo", "promos", "sales",
-            "retail", "offers", "marketing", "ads", "crypto", "gambling", "phishing", "insurance",
-            "הודעות", "ספאם", "פוליטיקה", "בחירות", "הלוואות", "מבצעים", "הנחות", "ביטוח", "החזרי", "מס",
-        ]
         let tokens = rest
             .replacingOccurrences(of: " and ", with: ",")
             .components(separatedBy: CharacterSet(charactersIn: ",;"))
@@ -91,6 +109,24 @@ public enum PackBuilder {
             self.pattern = pattern
             self.action = action
             self.matchSenderOnly = matchSenderOnly
+        }
+    }
+
+    /// Retains previously compiled custom rules from `existingPack` that are NOT already in
+    /// `StarterPack.baselineRules()` so tuning a new topic never silently drops prior custom rules.
+    public static func preservedCustomRules(from existingPack: CompiledPack) -> [RuleInput] {
+        let baselineLabels = Set(StarterPack.baselineRules().map { $0.label.lowercased() })
+        let baselinePatterns = Set(StarterPack.baselineRules().map(\.pattern))
+        return existingPack.rules.compactMap { rule in
+            guard !baselineLabels.contains(rule.label.lowercased()),
+                  !baselinePatterns.contains(rule.pattern)
+            else { return nil }
+            return RuleInput(
+                label: rule.label,
+                pattern: rule.pattern,
+                action: rule.action,
+                matchSenderOnly: rule.matchSenderOnly
+            )
         }
     }
 
