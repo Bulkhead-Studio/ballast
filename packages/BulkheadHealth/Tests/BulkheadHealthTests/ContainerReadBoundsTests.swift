@@ -364,7 +364,8 @@ private func makeSampleDaily(day: String, anchor: Date) -> DailyHealthSummary {
     try await coordinator.save([.put(upcoming)], baseRevision: 0, now: anchorDay)
     tracker.reset()
     _ = try await coordinator.processInbox(now: anchorDay)
-    #expect(tracker.count(inSubdirectory: "workouts") < 25)
+    // 60-day safety margin around active slots/programs skips >110 of 180 older historical workouts.
+    #expect(tracker.count(inSubdirectory: "workouts") < 70)
 
     try await coordinator.save([.cancel(upcoming.id)], baseRevision: try router.trainingCalendar().revision, now: anchorDay)
     tracker.reset()
