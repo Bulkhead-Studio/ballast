@@ -387,8 +387,9 @@ public actor WorkoutInboxProcessor {
         var workouts: [WorkoutDeltaRecord] = []
         var seen = Set<UUID>()
         if hasAutoLinkCandidate {
-            let anchor = min(earliestAutoLinkSlot ?? now, now)
-            let since = anchor.addingTimeInterval(-14 * 86_400)
+            let earliestProgram = calendar.programs.compactMap { TrainingDay.date($0.startDay) }.min()
+            let anchor = [earliestAutoLinkSlot, earliestProgram, now].compactMap { $0 }.min() ?? now
+            let since = anchor.addingTimeInterval(-60 * 86_400)
             for workout in try router.store.loadWorkouts(since: since, activityType: nil, limit: nil)
             where seen.insert(workout.id).inserted {
                 workouts.append(workout)

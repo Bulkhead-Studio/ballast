@@ -513,7 +513,9 @@ public actor HealthDeltaSyncEngine {
         } else if background {
             lookback = Self.defaultIncrementalBackgroundDays
         } else {
-            let count = (try? containerStore.countDailySummaries()) ?? 0
+            // Decode up to the backfill threshold directly so orphaned marker-less legacy sample dailies
+            // can never silently skip the initial 60-day Apple Health backfill.
+            let count = (try? containerStore.loadDailySummaries(days: Self.backfillThresholdDays, exactDay: nil).count) ?? 0
             lookback = count < Self.backfillThresholdDays ? Self.defaultInitialBackfillDays : Self.defaultIncrementalForegroundDays
         }
 

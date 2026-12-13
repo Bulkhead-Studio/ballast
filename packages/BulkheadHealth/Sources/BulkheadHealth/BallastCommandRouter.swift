@@ -583,20 +583,24 @@ public struct BallastCommandRouter: Sendable {
 
     // MARK: - Private Helpers
 
-    // 48h UTC margin before the earliest loaded civil day covers every timezone (UTC-12..UTC+14) and DST.
+    // 48h UTC margin before the earlier of the loaded daily span or fallbackLookbackDays covers
+    // every timezone (UTC-12..UTC+14), DST, and sparse daily histories without scanning multi-year archives.
     private static func workoutWindowStart(
         for dailies: [DailyHealthSummary],
         fallbackDay: String,
         fallbackLookbackDays: Int
     ) -> Date? {
-        if let earliestDay = dailies.map(\.day).min(),
-           let earliestDate = BulkheadHealthCodec.date(fromDayString: earliestDay, timeZone: .gmt) {
-            return earliestDate.addingTimeInterval(-48 * 3600)
+        let earliestDailyBound = dailies.map(\.day).min()
+            .flatMap { BulkheadHealthCodec.date(fromDayString: $0, timeZone: .gmt) }
+            .map { $0.addingTimeInterval(-48 * 3600) }
+        let fallbackBound = BulkheadHealthCodec.date(fromDayString: fallbackDay, timeZone: .gmt)
+            .map { $0.addingTimeInterval(-Double(fallbackLookbackDays + 2) * 86_400) }
+        switch (earliestDailyBound, fallbackBound) {
+        case let (a?, b?): return min(a, b)
+        case let (a?, nil): return a
+        case let (nil, b?): return b
+        case (nil, nil): return nil
         }
-        guard let targetDate = BulkheadHealthCodec.date(fromDayString: fallbackDay, timeZone: .gmt) else {
-            return nil
-        }
-        return targetDate.addingTimeInterval(-Double(fallbackLookbackDays + 2) * 86_400)
     }
 
     private static func workoutWindowEnd(throughDay day: String) -> Date? {

@@ -262,8 +262,10 @@ public final class CoordinatedContainerFileStore: HealthContainerStore, @uncheck
 
         // WHY: 48h UTC margin absorbs any writer/reader timezone offset across UTC-12..UTC+14 and DST,
         // while skipping multi-year historical workout files without coordinating them over iCloud Drive.
-        let sinceCutoffDay = since.map {
-            BulkheadHealthCodec.dayString(from: $0.addingTimeInterval(-48 * 3600), timeZone: .gmt)
+        // Guard against Date.distantPast wrapping below year 1 CE into BCE.
+        let sinceCutoffDay: String? = since.flatMap { date in
+            guard date.timeIntervalSince1970 > -62_000_000_000 else { return nil }
+            return BulkheadHealthCodec.dayString(from: date.addingTimeInterval(-48 * 3600), timeZone: .gmt)
         }
         let untilCutoffDay = until.map {
             BulkheadHealthCodec.dayString(from: $0.addingTimeInterval(48 * 3600), timeZone: .gmt)
@@ -275,7 +277,7 @@ public final class CoordinatedContainerFileStore: HealthContainerStore, @uncheck
         var readError: Error?
         var records: [WorkoutDeltaRecord] = []
         var topStarts: [Date] = []
-        if let boundedLimit { topStarts.reserveCapacity(boundedLimit) }
+        if let boundedLimit { topStarts.reserveCapacity(min(boundedLimit, files.count)) }
         var limitStopDay: String?
 
         coordinator.prepare(forReadingItemsAt: [dir], options: [], writingItemsAt: [], options: [],
@@ -340,7 +342,7 @@ public final class CoordinatedContainerFileStore: HealthContainerStore, @uncheck
             }
         }
 
-        let candidates = exactCandidates + nonStandardFiles
+        let candidates = Self.orderedNewestFirst(exactCandidates, dayPrefix: Self.workoutDayPrefix).map(\.url) + nonStandardFiles
         guard !candidates.isEmpty else { return nil }
 
         let coordinator = NSFileCoordinator()
@@ -378,8 +380,7 @@ public final class CoordinatedContainerFileStore: HealthContainerStore, @uncheck
         var fastCount = 0
         var toInspect: [URL] = []
         for file in files {
-            let isRegular = (try? file.resourceValues(forKeys: [.isRegularFileKey]))?.isRegularFile == true
-            if isRegular,
+            if Self.isFastCountCandidate(file),
                Self.workoutDayPrefix(for: file) != nil,
                let id = Self.workoutUUID(for: file),
                !Self.isSampleCandidateWorkoutID(id) {
@@ -458,8 +459,7 @@ public final class CoordinatedContainerFileStore: HealthContainerStore, @uncheck
         var fastCount = 0
         var toInspect: [URL] = []
         for file in files {
-            let isRegular = (try? file.resourceValues(forKeys: [.isRegularFileKey]))?.isRegularFile == true
-            if isRegular,
+            if Self.isFastCountCandidate(file),
                let day = Self.exactDayStem(for: file),
                !candidateSampleDays.contains(day) {
                 fastCount += 1
@@ -498,7 +498,7 @@ public final class CoordinatedContainerFileStore: HealthContainerStore, @uncheck
         var readError: Error?
         var rows: [Row] = []
         var topDays: [String] = []
-        if let boundedDays { topDays.reserveCapacity(boundedDays) }
+        if let boundedDays { topDays.reserveCapacity(min(boundedDays, files.count)) }
 
         coordinator.prepare(forReadingItemsAt: [dir], options: [], writingItemsAt: [], options: [],
                             error: &coordinatorError) { finish in
@@ -691,8 +691,7 @@ public final class CoordinatedContainerFileStore: HealthContainerStore, @uncheck
         var fastCount = 0
         var toInspect: [URL] = []
         for file in files {
-            let isRegular = (try? file.resourceValues(forKeys: [.isRegularFileKey]))?.isRegularFile == true
-            if isRegular,
+            if Self.isFastCountCandidate(file),
                let day = Self.exactDayStem(for: file),
                !candidateSampleDays.contains(day) {
                 fastCount += 1
@@ -998,6 +997,15 @@ public final class CoordinatedContainerFileStore: HealthContainerStore, @uncheck
         let stem = file.deletingPathExtension().lastPathComponent
         guard isValidDayString(stem[...]) else { return nil }
         return stem
+    }
+
+    private static func isFastCountCandidate(_ file: URL) -> Bool {
+        guard let values = try? file.resourceValues(forKeys: [.isRegularFileKey, .fileSizeKey]),
+              values.isRegularFile == true,
+              (values.fileSize ?? 0) > 2 else {
+            return false
+        }
+        return true
     }
 
     private static func orderedNewestFirst(

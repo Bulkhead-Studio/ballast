@@ -471,3 +471,50 @@ private func makeSampleDaily(day: String, anchor: Date) -> DailyHealthSummary {
     #expect(bounded == Array(all.filter { $0.start >= since14d }.prefix(10)))
     #expect(fullElapsed >= .zero)
 }
+
+@Test func reviewFixesClampLimitsHandleDistantPastCorruptFilesSparseDailiesAndDuplicateUUIDs() throws {
+    let root = FileManager.default.temporaryDirectory.appendingPathComponent("ballast-review-fixes-\(UUID().uuidString)")
+    defer { try? FileManager.default.removeItem(at: root) }
+
+    let store = CoordinatedContainerFileStore(rootURL: root)
+    let router = BallastCommandRouter(store: store, timeZone: .gmt)
+    let workoutsDir = root.appendingPathComponent(BulkheadContainerLayout.workoutsDirectory, isDirectory: true)
+    let dailyDir = root.appendingPathComponent(BulkheadContainerLayout.dailyMetricsDirectory, isDirectory: true)
+    try FileManager.default.createDirectory(at: workoutsDir, withIntermediateDirectories: true)
+    try FileManager.default.createDirectory(at: dailyDir, withIntermediateDirectories: true)
+
+    let encoder = BulkheadHealthCodec.makeEncoder()
+    let now = try #require(BulkheadHealthCodec.date(fromDayString: "2026-12-13", timeZone: .gmt)).addingTimeInterval(9 * 3600)
+
+    // 1. Duplicate-UUID workout across shifted day filenames -> newest-dated file wins.
+    let dupID = UUID()
+    let olderDup = makeWorkout(id: dupID, activityType: "running", start: now.addingTimeInterval(-48 * 3600))
+    let newerDup = makeWorkout(id: dupID, activityType: "cycling", start: now.addingTimeInterval(-24 * 3600))
+    try encoder.encode(olderDup).write(to: workoutsDir.appendingPathComponent("2026-12-11_\(dupID.uuidString.lowercased()).json"))
+    try encoder.encode(newerDup).write(to: workoutsDir.appendingPathComponent("2026-12-12_\(dupID.uuidString.lowercased()).json"))
+
+    let matched = try store.loadWorkout(matchingID: dupID)
+    #expect(matched?.activityType == "cycling")
+
+    // 2. Date.distantPast must not wrap into BCE and drop records; Int.max limit/days must not over-allocate or crash.
+    let allViaDistantPast = try store.loadWorkouts(since: .distantPast, activityType: nil, limit: Int.max)
+    #expect(allViaDistantPast.count == 2)
+    let allDailiesMax = try store.loadDailySummaries(days: Int.max, exactDay: nil)
+    #expect(allDailiesMax.isEmpty)
+
+    // 3. 1-byte corrupt JSON ("{") must not inflate fast counts.
+    try Data("{".utf8).write(to: workoutsDir.appendingPathComponent("2026-12-13_\(UUID().uuidString.lowercased()).json"))
+    try Data("{".utf8).write(to: dailyDir.appendingPathComponent("2026-12-13.json"))
+    #expect(try store.countWorkouts() == 2)
+    #expect(try store.countDailySummaries() == 0)
+
+    // 4. Sparse dailies (3 days) still preserve the full 90-day workout lookback window in todayData/trends.
+    for offset in 0..<3 {
+        let day = BulkheadHealthCodec.dayString(from: now.addingTimeInterval(-Double(offset) * 86_400), timeZone: .gmt)
+        try store.saveDailySummary(DailyHealthSummary(day: day, recovery: .init(restingHeartRateBPM: 52, hrvSDNNMillis: 68)))
+    }
+    let oldRun = makeWorkout(id: UUID(), activityType: "running", start: now.addingTimeInterval(-45 * 86_400))
+    try store.saveWorkout(oldRun)
+    let today = try router.todayData(day: "2026-12-13", referenceDate: now)
+    #expect(today.recent.contains { $0.externalUUID == oldRun.externalUUID })
+}
