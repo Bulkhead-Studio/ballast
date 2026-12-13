@@ -182,6 +182,7 @@ final class LiftLink: NSObject, WCSessionDelegate {
     private var received: ((Data?) -> Void)?
     private var onLivePacket: ((LiftMirrorPacket) -> Void)?
     private var onWatchStateChange: (() -> Void)?
+    private var onReachable: (() -> Void)?
     private var activationWaiters: [(id: UUID, continuation: CheckedContinuation<Void, Never>)] = []
     private var activationTimeoutTasks: [UUID: Task<Void, Never>] = [:]
     private let key = "ballast.lift.v1"
@@ -199,12 +200,14 @@ final class LiftLink: NSObject, WCSessionDelegate {
     func activate(
         _ handler: @escaping (Data?) -> Void,
         livePacket: ((LiftMirrorPacket) -> Void)? = nil,
-        watchStateChange: (() -> Void)? = nil
+        watchStateChange: (() -> Void)? = nil,
+        reachable: (() -> Void)? = nil
     ) {
         guard WCSession.isSupported() else { return }
         received = handler
         onLivePacket = livePacket
         onWatchStateChange = watchStateChange
+        onReachable = reachable
         WCSession.default.delegate = self
         WCSession.default.activate()
     }
@@ -277,9 +280,11 @@ final class LiftLink: NSObject, WCSessionDelegate {
 
     nonisolated func session(_ session: WCSession, activationDidCompleteWith state: WCSessionActivationState,
                              error: (any Error)?) {
+        let reachable = session.isReachable
         Task { @MainActor in
             self.resumeActivationWaiters()
             self.onWatchStateChange?()
+            if reachable { self.onReachable?() }
             self.refresh()
         }
     }
@@ -295,7 +300,11 @@ final class LiftLink: NSObject, WCSessionDelegate {
     }
 
     nonisolated func sessionReachabilityDidChange(_ session: WCSession) {
-        Task { @MainActor in self.refresh() }
+        let reachable = session.isReachable
+        Task { @MainActor in
+            if reachable { self.onReachable?() }
+            self.refresh()
+        }
     }
 
     #if os(iOS)

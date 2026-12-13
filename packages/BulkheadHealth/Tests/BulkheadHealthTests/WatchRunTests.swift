@@ -238,6 +238,18 @@ import HealthKit
     )
     #expect(pacerSlow?.guidance == .speedUp)
 
+    // Fast cycling pacer (< 65 s/km) never inverts bounds or produces NaN gaugePosition.
+    let fastCycleStep = PlannedWorkoutStep(
+        displayName: "Fast TT", goalKind: .distanceMeters, goalValue: 10_000,
+        alertKind: .paceRangeSecondsPerKm, alertMin: 50, alertMax: 50
+    )
+    let fastCycleEval = coach.evaluate(
+        step: fastCycleStep, stepIndex: 2, elapsedSeconds: 150, stepElapsedSeconds: 30,
+        speedMetersPerSecond: 1000.0 / 50.0, bpm: 170, powerWatts: nil, cadenceSPM: nil
+    )
+    let fastCycle = try #require(fastCycleEval)
+    #expect(fastCycle.guidance == .inZone && fastCycle.gaugePosition.isFinite)
+
     // Spoken pace rounds consistently at :59.6 -> "5 flat" (never "4 0").
     #expect(TargetZoneCoach.spokenPace(299.6) == "5 flat")
     #expect(TargetZoneCoach.spokenPace(292.4) == "4 52")

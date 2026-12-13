@@ -308,7 +308,7 @@ public struct TargetZoneCoach: Sendable {
             let fastPace = min(a, b)
             let slowPace = max(a, b)
             // Exact pacer targets (fast == slow) get a +/- 5 s/km tolerance so GPS noise does not fire nonstop alerts.
-            let effectiveFast = fastPace == slowPace ? max(60.0, fastPace - 5.0) : fastPace
+            let effectiveFast = fastPace == slowPace ? max(1.0, fastPace - 5.0) : fastPace
             let effectiveSlow = fastPace == slowPace ? slowPace + 5.0 : slowPace
             let currentPace = 1000.0 / speed
             // Higher seconds/km = slower pace -> need to speed up; lower seconds/km = faster -> slow down.

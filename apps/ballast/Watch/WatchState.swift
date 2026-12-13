@@ -194,6 +194,14 @@ final class WatchState {
         }
     }
 
+    private func acceptCardioLaunch(_ launch: WatchCardioLaunch) {
+        guard !consumedCardioLaunchIDs.contains(launch.id),
+              abs(launch.createdAt.timeIntervalSinceNow) <= 120 else { return }
+        if let existing = lastCardioLaunch, launch.createdAt < existing.createdAt { return }
+        lastCardioLaunch = launch
+        notifyCardioLaunchArrived(launch)
+    }
+
     private func notifyCardioLaunchArrived(_ launch: WatchCardioLaunch) {
         let matching = cardioLaunchWaiters.filter { Self.matchesActivity(launch.activity, $0.activity) }.map(\.id)
         for id in matching { resumeCardioLaunchWaiter(id: id) }
@@ -223,10 +231,7 @@ final class WatchState {
             if let exec, lastPhoneLiveLift?.execution == exec { lastPhoneLiveLift = nil }
             Task { await companion.discardFromPhone(execution: exec) }
         case .cardioLaunch(let launch):
-            if !consumedCardioLaunchIDs.contains(launch.id) {
-                lastCardioLaunch = launch
-                notifyCardioLaunchArrived(launch)
-            }
+            acceptCardioLaunch(launch)
         default:
             break
         }
@@ -258,9 +263,8 @@ final class WatchState {
 
                 let outcomes = reply.endedCompanions ?? []
                 let incomingLive = reply.liveLift
-                if let launch = reply.cardioLaunch, !consumedCardioLaunchIDs.contains(launch.id) {
-                    lastCardioLaunch = launch
-                    notifyCardioLaunchArrived(launch)
+                if let launch = reply.cardioLaunch {
+                    acceptCardioLaunch(launch)
                 }
                 if !outcomes.isEmpty || incomingLive != nil {
                     Task { @MainActor [weak self] in

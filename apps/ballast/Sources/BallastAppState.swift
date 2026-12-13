@@ -327,6 +327,12 @@ final class BallastAppState {
                 guard let self else { return }
                 let available = self.liftLink.isWatchAppAvailable
                 if self.isWatchAppAvailable != available { self.isWatchAppAvailable = available }
+                if available && self.hasLoadedTraining { try? self.publishWatch() }
+            },
+            reachable: { [weak self] in
+                guard let self, let launch = self.pendingCardioLaunch,
+                      abs(launch.createdAt.timeIntervalSinceNow) <= 120 else { return }
+                self.liftLink.sendPacket(.cardioLaunch(launch))
             }
         )
         isWatchAppAvailable = liftLink.isWatchAppAvailable
@@ -822,6 +828,7 @@ final class BallastAppState {
         try? publishWatch()
         liftLink.sendPacket(.cardioLaunch(launch))
         try await LiftHealthRecorder.shared.startCardioOnWatch(activity: activity, indoor: indoor)
+        liftLink.sendPacket(.cardioLaunch(launch))
     }
 
     func notifyCompanionLiftEnded(execution: UUID, finishedAt: Date?, discarded: Bool) {
