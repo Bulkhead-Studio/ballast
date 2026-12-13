@@ -221,7 +221,7 @@ public enum MuscleVolumeEngine: Sendable {
 
     private static func isHardEffort(_ effort: SetEffort?, setKind: LiftSetKind = .normal) -> Bool {
         if setKind == .failure { return true }
-        switch effort {
+        return switch effort {
         case .rpe(let value): value >= 7.0
         case .rir(let value): value <= 3.0
         case nil: false

@@ -102,7 +102,7 @@ final class LiftHealthRecorder: NSObject, HKWorkoutSessionDelegate {
         watchLaunchTask = Task { [weak self] in
             guard let self else { return }
             do {
-                try await self.store.startWatchApp(with: config)
+                try await self.store.startWatchApp(toHandle: config)
             } catch {
                 guard !Task.isCancelled else { return }
                 await self.fallbackToPhoneIfConnecting(execution: log.id)
