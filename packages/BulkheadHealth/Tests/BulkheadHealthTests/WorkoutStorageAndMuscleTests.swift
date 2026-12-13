@@ -290,12 +290,15 @@ private actor SpyWebhookTransport: WebhookTransport {
 
     let runOnly = BallastFeatures(recovery: false, strength: false, running: true)
     #expect(runOnly.includes(record("running")))
-    #expect(!runOnly.includes(record("cycling")))
+    #expect(runOnly.includes(record("cycling")))
+    #expect(runOnly.includes(record("swimming")))
+    #expect(!runOnly.includes(record("climbing")))
     #expect(!runOnly.includes(record("strength_training")))
 
     let recoveryOnly = BallastFeatures(recovery: true, strength: false, running: false)
     #expect(recoveryOnly.includes(record("cycling")))
     #expect(recoveryOnly.includes(record("swimming")))
+    #expect(recoveryOnly.includes(record("climbing")))
     #expect(!recoveryOnly.includes(record("strength_training")))
     #expect(!recoveryOnly.includes(record("running")))
 

@@ -42,7 +42,8 @@ public struct BallastFeatures: Codable, Equatable, Sendable {
 
     public func includes(_ workout: WorkoutDeltaRecord) -> Bool {
         if WorkoutActivityCatalog.isStrength(workout.activityType) { return strength }
-        if Self.isSupportedCardio(workout.activityType) { return running }
+        if WorkoutActivityCatalog.isRunning(workout.activityType) { return running }
+        if Self.isSupportedCardio(workout.activityType) { return running || recovery }
         return recovery
     }
 
