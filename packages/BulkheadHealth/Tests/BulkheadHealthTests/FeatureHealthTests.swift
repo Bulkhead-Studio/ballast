@@ -283,8 +283,8 @@ private struct FeatureFixture {
             end: start.addingTimeInterval(2400),
             durationSeconds: 2400,
             distanceMeters: 7500,
-            averageHeartRateBPM: 152,
-            activeEnergyKcal: 480
+            activeEnergyKcal: 480,
+            averageHeartRateBPM: 152
         )
     }
     let cockpit = engine.evaluateCockpit(

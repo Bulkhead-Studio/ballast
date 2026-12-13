@@ -753,9 +753,9 @@ public final class CoordinatedContainerFileStore: HealthContainerStore, @uncheck
         try writeJSON(snapshot, to: fileURL, immutable: previous == nil) { path in
             guard let previous else { return }
             let stub = Self.placeholderURL(for: path)
-            if !fileManager.fileExists(atPath: path.path) {
-                if fileManager.fileExists(atPath: stub.path) {
-                    try? fileManager.startDownloadingUbiquitousItem(at: stub)
+            if !self.fileManager.fileExists(atPath: path.path) {
+                if self.fileManager.fileExists(atPath: stub.path) {
+                    try? self.fileManager.startDownloadingUbiquitousItem(at: stub)
                     throw TrainingError.conflict("id", "Waiting for conditions to download from iCloud.")
                 }
                 guard previous == .empty else {

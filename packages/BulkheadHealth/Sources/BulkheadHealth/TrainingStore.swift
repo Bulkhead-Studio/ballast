@@ -74,7 +74,7 @@ extension BallastCommandRouter {
     func calendarData() throws -> Data? {
         let data = try trainingFiles.readData(from: calendarURL)
         if data == nil, FileManager.default.fileExists(atPath: calendarPlaceholder.path) {
-            try FileManager.default.startDownloadingUbiquitousItem(at: calendarURL)
+            try? FileManager.default.startDownloadingUbiquitousItem(at: calendarURL)
             throw TrainingError.conflict("calendar", "Waiting for the calendar to download.")
         }
         return data

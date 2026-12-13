@@ -713,7 +713,7 @@ extension LiftRecord {
         switch undo {
         case .removeLast, .removeLastWithKind: return !rows.isEmpty && finishedAt == nil
         case .correct(let i, _): return rows.indices.contains(i)
-        case .swap(let i, _): return indices.contains(i) && finishedAt == nil
+        case .swap(let i, _), .swapWithKinds(let i, _, _): return indices.contains(i) && finishedAt == nil
         case .restoreKind: return finishedAt == nil
         case nil: return true
         }
