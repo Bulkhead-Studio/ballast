@@ -1,11 +1,12 @@
 // ChatGPTSettingsSection — Explicit sign-in, disclosure, model selection and disconnection.
-// INVARIANT: Without approved client settings no handshake can be started.
+// INVARIANT: Invalid custom client settings fail closed; default builds use OpenAI's OSS sign-in flow.
 // WHY: The user authorizes account usage separately from permissions to run Ballast tools.
 import SwiftUI
 
 struct ChatGPTSettingsSection: View {
     let client: ChatGPTClient
     @State private var consent = false
+    @State private var freshSignIn = false
     @State private var welcome = false
     @State private var message: String?
     @AppStorage("ballast.chatgpt.welcome") private var welcomed = false
@@ -28,7 +29,16 @@ struct ChatGPTSettingsSection: View {
                 Link("Manage usage", destination: URL(string: "https://chatgpt.com/settings/usage")!)
                 Button("Disconnect ChatGPT", role: .destructive) { perform { try await client.disconnect() } }
             } else {
-                Button("Continue with ChatGPT") { consent = true }.disabled(client.busy)
+                Button("Continue with ChatGPT") {
+                    freshSignIn = false
+                    consent = true
+                }.disabled(client.busy)
+                if client.hasSavedRegistration {
+                    Button("Use a different ChatGPT account") {
+                        freshSignIn = true
+                        consent = true
+                    }.disabled(client.busy)
+                }
             }
             if client.busy {
                 Button("Cancel", role: .cancel) { client.cancel() }
@@ -46,8 +56,9 @@ struct ChatGPTSettingsSection: View {
         .alert("Use your ChatGPT plan?", isPresented: $consent) {
             Button("Cancel", role: .cancel) {}
             Button("Continue with ChatGPT") {
+                let fresh = freshSignIn
                 perform {
-                    try await client.signIn()
+                    try await client.signIn(freshRegistration: fresh)
                     if !welcomed { welcome = true }
                 }
             }

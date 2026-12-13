@@ -110,6 +110,7 @@ struct BallastSettingsView: View {
 
 private struct IntelligenceSettings: View {
     let state: BallastAppState
+    @State private var disconnectMessage: String?
     var body: some View {
         Section {
             Toggle("AI", isOn: Binding(get: { state.config.aiEnabled }, set: { on in
@@ -157,10 +158,22 @@ private struct IntelligenceSettings: View {
         }
         if state.config.aiMode == .chatGPT {
             ChatGPTSettingsSection(client: state.chatGPT)
-        } else if state.chatGPT.isSignedIn {
-            Section { Button("Disconnect ChatGPT", role: .destructive) {
-                do { try state.chatGPT.signOut() } catch { state.statusMessage = error.localizedDescription }
-            } }
+        } else if state.chatGPT.isSignedIn || disconnectMessage != nil {
+            Section {
+                if state.chatGPT.isSignedIn {
+                    Button("Disconnect ChatGPT", role: .destructive) {
+                        disconnectMessage = nil
+                        Task {
+                            do { try await state.chatGPT.disconnect() }
+                            catch is CancellationError { return }
+                            catch { disconnectMessage = error.localizedDescription }
+                        }
+                    }
+                }
+                if let disconnectMessage {
+                    Text(disconnectMessage).font(.footnote).foregroundStyle(.secondary)
+                }
+            }
         }
     }
 }
