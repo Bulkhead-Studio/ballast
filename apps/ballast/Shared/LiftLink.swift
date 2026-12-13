@@ -1,6 +1,6 @@
 // LiftLink — Exchange reservations, bounded unacknowledged prefixes, and live phone-to-Watch lift packets.
 // INVARIANT: WatchConnectivity delivery is never a commit. Only the persisted journal is.
-// WHY: The latest context must be enough to resume after either process is suspended, while live packets keep wrist UX instant.
+// WHY: Context carries durable state across suspensions while live packets keep wrist controls responsive.
 
 import Foundation
 import WatchConnectivity
@@ -26,15 +26,7 @@ struct PhoneLiveLift: Codable, Equatable, Sendable {
         let logged = log.rows.count { $0.performance != nil }
         let remaining = log.remaining
         let next = remaining.first
-        let kind = next.map { log.pendingSetKind(for: $0) }
-        let setLabel: String? = next.map { target in
-            switch kind ?? .normal {
-            case .warmup: target.isWarmup ? "Warm-up \(target.round)" : "Warm-up"
-            case .failure: "Failure · Set \(target.round)/\(target.exercise.sets)"
-            case .dropSet: "Drop Set · Set \(target.round)/\(target.exercise.sets)"
-            case .normal: "Set \(target.round) of \(target.exercise.sets)"
-            }
-        }
+        let display = next.map { log.display(for: $0) }
         let setDetail: String? = next.map { target in
             let e = target.exercise
             let variant = library.variant(e.variantID)
@@ -53,32 +45,55 @@ struct PhoneLiveLift: Codable, Equatable, Sendable {
             loggedSets: logged,
             totalSets: logged + remaining.count,
             exerciseName: next?.exercise.name,
-            setLabel: setLabel,
+            setLabel: display?.label,
             setDetail: setDetail,
-            setKind: kind,
+            setKind: display?.kind,
             targetID: next?.id,
             restUntil: log.restUntil
         )
     }
 }
 
+struct CompanionOutcome: Codable, Equatable, Sendable {
+    let execution: UUID
+    let finishedAt: Date?
+    let discarded: Bool
+}
+
 enum LiftMirrorPacket: Codable, Equatable, Sendable {
     // Watch -> iPhone
     case metrics(execution: UUID?, bpm: Double?, activeKcal: Double?, state: String)
-    case logCurrentSet(execution: UUID, targetID: LiftSetID)
-    case skipCurrentSet(execution: UUID, targetID: LiftSetID)
-    case endRest(execution: UUID)
+    case logCurrentSet(execution: UUID, targetID: LiftSetID, commandID: UUID)
+    case skipCurrentSet(execution: UUID, targetID: LiftSetID, commandID: UUID)
+    case endRest(execution: UUID, commandID: UUID, restUntil: Date?)
     case healthUnavailable(execution: UUID?)
+    case watchEndedLocally(execution: UUID?)
     // iPhone -> Watch
     case snapshot(PhoneLiveLift)
-    case finish(execution: UUID, at: Date)
-    case discard(execution: UUID)
+    case finish(execution: UUID?, at: Date)
+    case discard(execution: UUID?)
 }
 
 struct WatchReport: Codable, Sendable {
     let device: UUID
     let active: UUID?
     let batch: WatchBatch?
+    let companionUnavailable: UUID?
+    let watchEndedLocally: UUID?
+
+    init(
+        device: UUID,
+        active: UUID?,
+        batch: WatchBatch?,
+        companionUnavailable: UUID? = nil,
+        watchEndedLocally: UUID? = nil
+    ) {
+        self.device = device
+        self.active = active
+        self.batch = batch
+        self.companionUnavailable = companionUnavailable
+        self.watchEndedLocally = watchEndedLocally
+    }
 }
 
 struct PhoneReport: Codable, Sendable {
@@ -88,9 +103,7 @@ struct PhoneReport: Codable, Sendable {
     let strength: Bool?
     let runs: [WatchRunPlan]?
     let liveLift: PhoneLiveLift?
-    let endedCompanion: UUID?
-    let endedCompanionAt: Date?
-    let discardedCompanion: UUID?
+    let endedCompanions: [CompanionOutcome]?
 
     init(
         offer: WatchOffer?,
@@ -98,9 +111,7 @@ struct PhoneReport: Codable, Sendable {
         features: BallastFeatures = .init(running: false),
         training: TrainingCalendar = .init(),
         liveLift: PhoneLiveLift? = nil,
-        endedCompanion: UUID? = nil,
-        endedCompanionAt: Date? = nil,
-        discardedCompanion: UUID? = nil
+        endedCompanions: [CompanionOutcome]? = nil
     ) {
         self.offer = offer
         self.released = released
@@ -108,9 +119,7 @@ struct PhoneReport: Codable, Sendable {
         strength = features.strength
         runs = features.running ? WatchRunPlan.upcoming(in: training) : []
         self.liveLift = liveLift
-        self.endedCompanion = endedCompanion
-        self.endedCompanionAt = endedCompanionAt
-        self.discardedCompanion = discardedCompanion
+        self.endedCompanions = (endedCompanions?.isEmpty == false) ? Array(endedCompanions!.suffix(8)) : nil
     }
 }
 
@@ -118,6 +127,7 @@ struct PhoneReport: Codable, Sendable {
 final class LiftLink: NSObject, WCSessionDelegate {
     private var received: ((Data?) -> Void)?
     private var onLivePacket: ((LiftMirrorPacket) -> Void)?
+    private var activationWaiters: [CheckedContinuation<Void, Never>] = []
     private let key = "ballast.lift.v1"
 
     #if os(iOS)
@@ -136,6 +146,28 @@ final class LiftLink: NSObject, WCSessionDelegate {
         onLivePacket = livePacket
         WCSession.default.delegate = self
         WCSession.default.activate()
+    }
+
+    func awaitActivation(timeoutSeconds: Double = 1.0) async {
+        guard WCSession.isSupported() else { return }
+        if WCSession.default.activationState == .activated { return }
+        if WCSession.default.delegate == nil {
+            WCSession.default.delegate = self
+        }
+        WCSession.default.activate()
+        await withCheckedContinuation { continuation in
+            activationWaiters.append(continuation)
+            Task { @MainActor [weak self] in
+                try? await Task.sleep(for: .seconds(timeoutSeconds))
+                self?.resumeActivationWaiters()
+            }
+        }
+    }
+
+    private func resumeActivationWaiters() {
+        let waiters = activationWaiters
+        activationWaiters.removeAll()
+        for waiter in waiters { waiter.resume() }
     }
 
     func refresh() {
@@ -172,7 +204,10 @@ final class LiftLink: NSObject, WCSessionDelegate {
 
     nonisolated func session(_ session: WCSession, activationDidCompleteWith state: WCSessionActivationState,
                              error: (any Error)?) {
-        Task { @MainActor in self.refresh() }
+        Task { @MainActor in
+            self.resumeActivationWaiters()
+            self.refresh()
+        }
     }
 
     nonisolated func session(_ session: WCSession, didReceiveApplicationContext applicationContext: [String: Any]) {

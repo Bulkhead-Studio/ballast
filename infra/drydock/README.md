@@ -14,19 +14,15 @@
 
 `--release` uses an optimized build signed for development. Omit it for Debug. Drydock reads the bundle ID from the built app. It rejects fallback IDs and conflicting app names by default. If it reports a conflict, check the signing configuration before proceeding.
 
-The default build uses OpenAI’s [open-source ChatGPT sign-in flow](https://developers.openai.com/siwc/token-sharing-open-source/sign-in) with no bundled credentials. To use a pre-registered commercial OAuth client instead, set `BALLAST_CHATGPT_CLIENT_ID` and `BALLAST_CHATGPT_CALLBACK` (escaping `//` as `/$()/` in `.xcconfig`) for [Ballast’s plist](../../apps/ballast/Resources/Info.plist).
+## External AI access
 
-## Optional model access
-
-- **ChatGPT** — Works out of the box via OpenAI’s open-source plan-usage registration (`dynamic_agent_client` + local `127.0.0.1` loopback callback). For a pre-registered Universal Link build per [OpenAI’s native mobile guide](https://developers.openai.com/siwc/native-mobile), set both plist inputs above, add `applinks:` and `webcredentials:` for the host to Associated Domains, and serve the matching Apple App Site Association file. Keep client secrets out of the app.
-- **Apple Private Cloud Compute** — Request [Apple’s managed entitlement](https://developer.apple.com/private-cloud-compute/) if eligible. Sign an approved build with `com.apple.developer.private-cloud-compute`. The framework controls model availability. Ballast has no model tier selector for this provider.
-- **External agents** — Use [Ballast MCP](../../tools/ballast-mcp/README.md) from a client you control. No ChatGPT app registration or Apple cloud model entitlement is required for this path.
+- **External agents (default)** — Use [Ballast MCP](../../tools/ballast-mcp/README.md) from a client you control (stdio or Tailscale Streamable HTTP). No ChatGPT app registration or Apple cloud model entitlement is required. In-app ChatGPT sign-in is hidden in the UI; optional build-time `BALLAST_CHATGPT_CLIENT_ID` / `BALLAST_CHATGPT_CALLBACK` keys remain documented in [Info.plist](../../apps/ballast/Resources/Info.plist).
 
 ## Verify the upgrade
 
 Keep existing apps installed and stop using their widgets or Shortcuts during the transition. Follow the [migration steps](../../apps/ballast/README.md#moving-to-ballast).
 
-- Open Ballast and check your programme, recent sets and Health access. **Settings → Automations and diagnostics** shows whether the app found its private iCloud container.
+- Open Ballast and check your program, recent sets and Health access. **Settings → Diagnostics & webhooks** shows whether the app found its private iCloud container.
 - Select **Nutrition → Points**. Check a known meal, targets and reminders before resuming food logging. If the log is empty or unavailable, keep the old app and verify the App Group and signing prefix.
 - Resolve held readings and disconnect the scale in the previous app. Pair it in Ballast, restore your settings and check that one new weigh-in produces one Health entry.
 - Check selected Watch features and replace any previous food widget with the Ballast widget. Test one entry and confirm it appears once.

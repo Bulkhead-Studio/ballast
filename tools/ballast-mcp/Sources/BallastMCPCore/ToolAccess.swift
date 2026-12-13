@@ -26,7 +26,9 @@ extension BallastMCPServer {
         case "get_body_trends": return caps.contains(.bodyRead)
         case "get_medications": return caps.contains(.medicationsRead)
         case "get_health_conditions": return caps.contains(.recoveryRead)
-        case "log_condition_episode": return caps.isSuperset(of: [.recoveryRead, .journalWrite])
+        case "log_condition_episode":
+            return caps.contains(.recoveryRead) &&
+                (caps.contains(.journalWrite) || caps.contains(.trainingWrite) || caps.contains(.settingsWrite))
         case "get_ballast_config", "get_sync_status": return caps.contains(.settingsRead)
         case "request_ballast_sync": return caps.contains(.sync)
         case "set_ballast_config": return caps.isSuperset(of: [.settingsRead, .settingsWrite])

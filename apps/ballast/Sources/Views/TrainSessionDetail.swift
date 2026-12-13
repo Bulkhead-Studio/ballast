@@ -209,6 +209,22 @@ struct TrainSessionDetail: View {
 
     @ViewBuilder private func watchSection(_ entry: TrainingEntry) -> some View {
         Section("Apple Watch") {
+            if state.isWatchAppAvailable {
+                Button("Start on Apple Watch", systemImage: "applewatch.radiowaves.left.and.right") {
+                    busy = true
+                    Task {
+                        defer { busy = false }
+                        do {
+                            try await LiftHealthRecorder.shared.startCardioOnWatch(
+                                activity: entry.slot.activity,
+                                indoor: entry.slot.indoor
+                            )
+                        } catch {
+                            failure = error.localizedDescription
+                        }
+                    }
+                }
+            }
             if entry.slot.time == nil {
                 Button("Set Time for Watch", systemImage: "clock") { editing = entry.slot }
             } else if entry.delivery == .scheduled {

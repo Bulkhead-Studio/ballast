@@ -126,7 +126,7 @@ struct BallastApp: App {
     var body: some Scene {
         WindowGroup {
             Group {
-                if let state {
+                if let state, state.ready {
                     BallastRootView(state: state)
                         .onChange(of: scenePhase) { _, phase in
                             switch phase {
@@ -192,9 +192,7 @@ struct BallastRootView: View {
 
     var body: some View {
         Group {
-            if !state.ready {
-                BallastLoadingView(title: "Opening Ballast")
-            } else if state.tabs.count == 1, let tab = state.tabs.first {
+            if state.tabs.count == 1, let tab = state.tabs.first {
                 tabContent(tab)
             } else {
                 TabView(selection: $state.selectedTab) {
@@ -207,7 +205,6 @@ struct BallastRootView: View {
                 .tabBarMinimizeBehavior(.onScrollDown)
             }
         }
-        .safeAreaInset(edge: .bottom, spacing: 0) { if state.features.running { RunMirrorView() } }
         .sheet(item: $state.presentedLift) { target in
             LiftLogger(state: state, sessionID: target.id)
         }
@@ -249,8 +246,11 @@ struct BallastRootView: View {
 
     @ViewBuilder private func tabContent(_ tab: BallastTab) -> some View {
         screen(tab)
-            .overlay(alignment: .bottomTrailing) {
-                ActiveLiftBubble(state: state)
+            .safeAreaInset(edge: .bottom, spacing: 0) {
+                VStack(spacing: 6) {
+                    if state.features.running { RunMirrorView() }
+                    ActiveLiftBubble(state: state)
+                }
             }
     }
 

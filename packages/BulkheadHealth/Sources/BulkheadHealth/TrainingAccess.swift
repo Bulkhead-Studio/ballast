@@ -44,8 +44,7 @@ extension TrainingCalendar {
         if agentID != AgentGrant.builtInID,
            Self.validAgentID(agentID),
            config.scopes.ballastMCP,
-           config.scopes.openMCPAccess,
-           agentGrants?[agentID] == nil {
+           config.scopes.openMCPAccess {
             return AgentGrant.openMCP(agentID: agentID).limited(to: config)
         }
         return nil

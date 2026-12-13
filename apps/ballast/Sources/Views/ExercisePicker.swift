@@ -154,7 +154,9 @@ struct ExercisePicker: View {
                 NewVariant(name: query) { variant in
                     library.custom.append(variant)
                     if isMultiSelect {
-                        selectedIDs.append(variant.id)
+                        if selectedIDs.count < (multiSelectLimit ?? 64) {
+                            selectedIDs.append(variant.id)
+                        }
                         commitSelected()
                     } else {
                         pickSingle(variant)
@@ -228,8 +230,9 @@ struct ExercisePicker: View {
                         Button { inspecting = variant } label: {
                             Image(systemName: "info.circle.fill")
                                 .font(.callout)
-                                .foregroundStyle(.white.opacity(0.88))
-                                .padding(8)
+                                .foregroundStyle(.white.opacity(0.90))
+                                .frame(width: 44, height: 44)
+                                .contentShape(Rectangle())
                         }
                         .accessibilityLabel("About \(variant.name)")
                     }
@@ -299,7 +302,7 @@ struct ExercisePicker: View {
                         Image(systemName: "info.circle")
                             .font(.body)
                             .foregroundStyle(.secondary)
-                            .frame(width: 34, height: 44)
+                            .frame(width: 44, height: 44)
                             .contentShape(Rectangle())
                     }
                     .buttonStyle(.plain)

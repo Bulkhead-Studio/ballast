@@ -179,11 +179,58 @@ import WorkoutKit
         try reloaded.performLift(.init(sessionID: slot.id, revision: reloaded.revision, action: .undo), now: now)
         #expect(reloaded.entries[0].lift?.rows[1].setKind == .failure)
 
-        // Legacy SetPerformance JSON without a "kind" key still decodes cleanly.
+        // Legacy SetPerformance JSON without a "kind" key still decodes cleanly, and warm-up JSON omits "kind" for Build 14 wire compatibility.
         let legacyWarmup = try JSONDecoder().decode(SetPerformance.self, from: Data(#"{"segments":[{"count":10,"partials":0,"misses":0}],"warmup":true}"#.utf8))
         #expect(legacyWarmup.setKind == .warmup && legacyWarmup.warmup)
+        let encodedWarmup = String(decoding: try JSONEncoder().encode(SetPerformance(segments: [.init(load: 40, count: 10)], kind: .warmup)), as: UTF8.self)
+        #expect(!encodedWarmup.contains("\"kind\""))
         let legacyNormal = try JSONDecoder().decode(SetPerformance.self, from: Data(#"{"segments":[{"count":8,"partials":0,"misses":0}],"warmup":false}"#.utf8))
         #expect(legacyNormal.setKind == .normal && !legacyNormal.warmup && legacyNormal.kind == nil)
+    }
+
+    @Test func setKindUndoDisplayOrdinalsAndSwapWarmupAddSetAreConsistent() throws {
+        let now = Date(timeIntervalSince1970: 1_800_001_000)
+        var calendar = TrainingCalendar()
+        var press = try #require(calendar.strengthLibrary.variant("bench.db")?.prescription())
+        press.sets = 3
+        press.warmups = [.init(count: 10, load: 12)]
+        let alt = try #require(calendar.strengthLibrary.variant("pushup")?.prescription())
+        let slot = TrainingSlot(day: "2026-12-13", title: "Upper", activity: "strength_training", exercises: [press])
+        try calendar.apply(.init(actions: [.put(slot)]), now: now)
+        func perform(_ action: LiftAction) throws {
+            try calendar.performLift(.init(sessionID: slot.id, revision: calendar.revision, action: action), now: now)
+        }
+        try perform(.start)
+
+        // Marking set 1 as Failure and undoing restores Normal.
+        let firstWork = try #require(calendar.entries[0].lift?.remaining.first { !$0.isWarmup })
+        try perform(.setKind(firstWork.id, .failure))
+        #expect(calendar.entries[0].lift?.pendingSetKind(for: firstWork) == .failure)
+        try perform(.undo)
+        #expect(calendar.entries[0].lift?.pendingSetKind(for: firstWork) == .normal)
+
+        // Marking set 1 as Warm-up renumbers working sets consistently via display(for:).
+        try perform(.setKind(firstWork.id, .warmup))
+        let liftBefore = try #require(calendar.entries[0].lift)
+        let remaining = liftBefore.remaining
+        #expect(liftBefore.display(for: remaining[0]).label == "Warm-up 1")
+        #expect(liftBefore.display(for: remaining[1]).label == "Warm-up 2")
+        #expect(liftBefore.display(for: remaining[2]).label == "Set 1")
+        #expect(liftBefore.display(for: remaining[2]).totalWorking == 2)
+
+        // Logging a tagged Failure set and undoing restores the Failure badge on that slot.
+        try perform(.setKind(remaining[2].id, .failure))
+        try perform(.recordSet(remaining[2].id, .init(segments: [.init(load: 20, count: 8)], kind: .failure)))
+        try perform(.undo)
+        #expect(calendar.entries[0].lift?.pendingSetKind(for: remaining[2]) == .failure)
+
+        // Skipping planned warm-up, swapping exercise, then adding a set must succeed cleanly.
+        try perform(.skipSet(remaining[0].id))
+        try perform(.swap(alt))
+        var expanded = try #require(calendar.entries[0].lift?.orderedExercises.first)
+        expanded.sets += 1
+        try perform(.exercise(index: 0, target: expanded, library: nil))
+        #expect(calendar.entries[0].lift?.orderedExercises.first?.sets == 4)
     }
 }
 

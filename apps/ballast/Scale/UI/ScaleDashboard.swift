@@ -67,6 +67,21 @@ struct ScaleDashboard: View {
     @State private var cachedPill: OutlierPillSnapshot?
     @State private var cachedGoalProgress: GoalProgressSummary?
     @State private var cachedSparklineValues: [Double] = []
+    @State private var hasLoadedSummary = false
+
+    private var activeWeightAnalysis: MetricTrendAnalysis {
+        hasLoadedSummary ? cachedWeightAnalysis : engine.trendAnalysis(for: .weight)
+    }
+
+    private var activeGoalProgress: GoalProgressSummary? {
+        hasLoadedSummary ? cachedGoalProgress : WeightGoalEngine.evaluate(goal: engine.weightGoal, analysis: activeWeightAnalysis)
+    }
+
+    private var activeSparklineValues: [Double] {
+        if hasLoadedSummary { return cachedSparklineValues }
+        let analysis = activeWeightAnalysis
+        return analysis.eligibleDayCount >= 2 ? analysis.window(for: .thirtyDays).points.map(\.rollingAverage) : []
+    }
 
     private func refreshWeightSummary() {
         let analysis = engine.trendAnalysis(for: .weight)
@@ -75,6 +90,7 @@ struct ScaleDashboard: View {
         cachedGoalProgress = WeightGoalEngine.evaluate(goal: engine.weightGoal, analysis: analysis)
         cachedSparklineValues = analysis.eligibleDayCount >= 2
             ? analysis.window(for: .thirtyDays).points.map(\.rollingAverage) : []
+        hasLoadedSummary = true
     }
 
     private var displayedWeight: Double? {
@@ -167,19 +183,17 @@ struct ScaleDashboard: View {
         Group {
             if embedded {
                 // Full Tare experience embedded inside Ballast's Weight tab.
-                ZStack(alignment: .top) {
-                    page(navigation.selectedTab)
-                        .safeAreaPadding(.top, 46)
-
-                    Picker("Weight view", selection: $navigation.selectedTab) {
-                        Text("Scale").tag(ScaleTab.scale)
-                        Text("Trends").tag(ScaleTab.trends)
-                        Text("History").tag(ScaleTab.history)
+                page(navigation.selectedTab)
+                    .safeAreaInset(edge: .top, spacing: 0) {
+                        Picker("Weight view", selection: $navigation.selectedTab) {
+                            Text("Scale").tag(ScaleTab.scale)
+                            Text("Trends").tag(ScaleTab.trends)
+                            Text("History").tag(ScaleTab.history)
+                        }
+                        .pickerStyle(.segmented)
+                        .padding(.horizontal, 16)
+                        .padding(.vertical, 6)
                     }
-                    .pickerStyle(.segmented)
-                    .padding(.horizontal, 16)
-                    .padding(.top, 6)
-                }
             } else {
                 TabView(selection: $navigation.selectedTab) {
                     Tab("Scale", systemImage: "scalemass.fill", value: ScaleTab.scale) { page(.scale) }
@@ -386,8 +400,9 @@ struct ScaleDashboard: View {
     // MARK: - Iconic Hero Liquid Glass Weight Dial
 
     private var heroDial: some View {
-        let trendKg = cachedWeightAnalysis.eligibleDayCount >= 2 ? cachedWeightAnalysis.latestEligiblePoint?.rollingAverage : nil
-        let direction = cachedWeightAnalysis.overallDirection
+        let weightAnalysis = activeWeightAnalysis
+        let trendKg = weightAnalysis.eligibleDayCount >= 2 ? weightAnalysis.latestEligiblePoint?.rollingAverage : nil
+        let direction = weightAnalysis.overallDirection
 
         return ZStack {
             Circle()
@@ -475,7 +490,7 @@ struct ScaleDashboard: View {
     }
 
     private func heroDeltaColor(for delta: Double) -> Color {
-        if let gp = cachedGoalProgress,
+        if let gp = activeGoalProgress,
            let aligned = gp.goal.isAligned(deltaKg: delta, resolvedPhase: gp.resolvedPhase, deadband: 0.05) {
             return aligned ? BulkheadPalette.gaugeEmerald : .secondary
         }
@@ -486,13 +501,15 @@ struct ScaleDashboard: View {
 
     private var glanceStrip: some View {
         let trendTint = ChartMetric.weight.trendLineColor(for: colorScheme)
+        let weightAnalysis = activeWeightAnalysis
+        let sparklineValues = activeSparklineValues
 
         return Button {
             navigation.showTrends(.weight)
         } label: {
             HStack(spacing: 12) {
                 // Left: Goal Progress or 30D Change
-                if let gp = cachedGoalProgress {
+                if let gp = activeGoalProgress {
                     let phaseColor: Color = switch gp.resolvedPhase {
                     case .cutting: BulkheadPalette.gaugeEmerald
                     case .bulking: Color(red: 0.28, green: 0.56, blue: 0.94)
@@ -538,7 +555,7 @@ struct ScaleDashboard: View {
                         }
                     }
                     .frame(maxWidth: .infinity, alignment: .leading)
-                } else if let delta30 = cachedWeightAnalysis.thirtyDayDelta?.delta {
+                } else if let delta30 = weightAnalysis.thirtyDayDelta?.delta {
                     VStack(alignment: .leading, spacing: 2) {
                         Text("30D")
                             .font(.system(size: 10.5, weight: .bold, design: .rounded))
@@ -557,7 +574,7 @@ struct ScaleDashboard: View {
 
                 // Right: Smoothed Weekly Pace + Mini 30D Canvas Sparkline
                 HStack(spacing: 10) {
-                    if let mom = cachedWeightAnalysis.momentum {
+                    if let mom = weightAnalysis.momentum {
                         VStack(alignment: .trailing, spacing: 1) {
                             Text(ChartMetric.weight.formattedWeeklyRate(mom.ratePerWeek))
                                 .font(.system(size: 13.5, weight: .bold, design: .rounded))
@@ -573,8 +590,8 @@ struct ScaleDashboard: View {
                         }
                     }
 
-                    if cachedSparklineValues.count >= 2 {
-                        GlanceMiniSparkline(values: cachedSparklineValues, tint: trendTint)
+                    if sparklineValues.count >= 2 {
+                        GlanceMiniSparkline(values: sparklineValues, tint: trendTint)
                             .equatable()
                             .frame(width: 48, height: 24)
                     }

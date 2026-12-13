@@ -23,7 +23,7 @@ final class LiftTests: XCTestCase {
     }
 
     private func newLift(_ app: XCUIApplication, suffix: String) throws -> XCUIElement {
-        app.launchArguments = ["-ballast.hasSeenWelcome", "YES"]
+        app.launchArguments = ["-ballast.hasSeenWelcome", "YES", "-ballast.lift.includeHealth", "NO"]
         app.launch()
         try tap(app.tabBars.buttons["Train"])
         try tap(app.buttons["Add"])
@@ -32,7 +32,7 @@ final class LiftTests: XCTestCase {
         try tap(field)
         field.typeText(suffix)
         try tap(app.buttons["Add Exercise"])
-        return app.buttons.matching(NSPredicate(format: "label CONTAINS %@", suffix)).firstMatch
+        return app.buttons.matching(NSPredicate(format: "label CONTAINS %@ AND NOT (label BEGINSWITH 'Start ')", suffix)).firstMatch
     }
 
     func testOpenLiftStartsWithoutTemplateAndFinishesOnce() throws {
@@ -45,6 +45,9 @@ final class LiftTests: XCTestCase {
         XCTAssertTrue(app.staticTexts["Ready to lift"].waitForExistence(timeout: 5))
         try tap(app.buttons["Add Exercise"])
         try tap(app.buttons["Pull-up"])
+        // Exercise Hevy-style set type menu on the badge before logging.
+        try tap(app.buttons["Set type for Set 1, Pull-up"])
+        try tap(app.buttons["Failure (F)"])
         try tap(app.buttons["Log Set"])
         try tap(app.buttons["Add Set, Pull-up"])
         XCTAssertTrue(app.staticTexts["Set 2 of 4"].waitForExistence(timeout: 5))
@@ -55,8 +58,8 @@ final class LiftTests: XCTestCase {
         app.terminate()
         app.launch()
         XCTAssertTrue(app.staticTexts["Set 2 of 4"].waitForExistence(timeout: 12))
-        try tap(app.buttons["Close"])
-        let resume = app.buttons.matching(NSPredicate(format: "label BEGINSWITH 'Resume · Open Lift'")).firstMatch
+        try tap(app.buttons["Minimize Lift"])
+        let resume = app.buttons["Resume Open Lift"]
         try tap(resume)
         XCTAssertTrue(app.staticTexts["Set 2 of 4"].waitForExistence(timeout: 5))
         try tap(app.buttons["Lift Options"])
@@ -131,7 +134,7 @@ final class LiftTests: XCTestCase {
         if !session.waitForExistence(timeout: 2) { app.swipeUp() }
         try tap(session)
         try tap(app.buttons["Start Lift"])
-        XCTAssertTrue(app.buttons["Options for Warm-up 1, Push-up"].waitForExistence(timeout: 5))
+        XCTAssertTrue(app.buttons["Set type for Warm-up 1, Push-up"].waitForExistence(timeout: 5))
         try tap(app.buttons["Exercise Options"])
         try tap(app.buttons["Skip Set"])
         XCTAssertTrue(app.staticTexts["Set 1 of 3"].waitForExistence(timeout: 5))
@@ -140,10 +143,10 @@ final class LiftTests: XCTestCase {
         XCTAssertTrue(app.buttons["Log Set"].waitForExistence(timeout: 12))
         let skipped = app.buttons.matching(NSPredicate(format: "label CONTAINS 'Warm-up 1' AND label CONTAINS 'Skipped'")).firstMatch
         try tap(skipped)
-        XCTAssertTrue(app.buttons["Options for Warm-up 1, Push-up"].waitForExistence(timeout: 5))
+        XCTAssertTrue(app.buttons["Set type for Warm-up 1, Push-up"].waitForExistence(timeout: 5))
         try tap(app.buttons["Exercise Options"])
         try tap(app.buttons["Skip Set"])
-        try tap(app.buttons["Options for Set 2, Push-up"])
+        try tap(app.buttons["Set type for Set 2, Push-up"])
         try tap(app.buttons["Skip Set"])
         XCTAssertTrue(app.staticTexts["Set 1 of 3"].exists)
         try tap(app.buttons["Log Set"])
@@ -188,7 +191,7 @@ final class LiftTests: XCTestCase {
         XCTAssertTrue(app.staticTexts.matching(NSPredicate(format: "label CONTAINS '8–10 reps'")).firstMatch.exists)
         let log = app.buttons["Log Set"]
         let adjust = app.buttons["Adjust Set 2, Dumbbell bench press"]
-        let skip = app.buttons["Options for Set 2, Dumbbell bench press"]
+        let skip = app.buttons["Set type for Set 2, Dumbbell bench press"]
         let third = app.buttons["Log Set 3, Dumbbell bench press"]
         for action in [log, adjust, skip, third] {
             XCTAssertTrue(action.isHittable)

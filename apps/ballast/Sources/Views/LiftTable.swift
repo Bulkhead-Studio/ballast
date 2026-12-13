@@ -165,7 +165,7 @@ struct LiftTable: View {
 
             VStack(spacing: 4) {
                 ForEach(block.lines) { line in
-                    let prior = line.warmup ? nil : previous.last { $0.round == line.round }
+                    let prior = line.warmup ? nil : (previous.indices.contains(line.displayNumber - 1) ? previous[line.displayNumber - 1] : nil)
                     let active = line.target != nil && line.target?.id == next?.id
                     VStack(spacing: 0) {
                         values(line, prior: prior, active: active)
@@ -361,31 +361,21 @@ struct LiftTable: View {
         return HStack(spacing: 8) {
             let badge = setBadge(for: line, active: active, logged: actual != nil, dark: dark)
 
-            if let target = line.target, !readOnly {
+            // Single structural Menu branch across pending -> logged transitions prevents SwiftUI row-badge flashing.
+            if !readOnly && !line.skipped && (line.target != nil || line.row?.performance != nil) {
                 Menu {
                     Section("Set Type") {
                         ForEach(LiftSetKind.allCases, id: \.self) { kind in
-                            Button {
-                                commit(.setKind(target.id, kind))
-                            } label: {
-                                Label(
-                                    setTypeMenuTitle(kind),
-                                    systemImage: line.setKind == kind ? "checkmark" : setTypeMenuIcon(kind)
-                                )
-                            }
-                        }
-                    }
-                    Divider()
-                    Button("Adjust Load / Reps", systemImage: "slider.horizontal.3") { edit(line) }
-                    Button("Skip Set", systemImage: "forward.end", role: .destructive) { commit(.skipSet(target.id)) }
-                } label: { badge }
-                    .accessibilityLabel("Set type for \(line.title), \(exercise.name)")
-                    .accessibilityValue(line.setKind.displayName)
-            } else if let row = line.row, let perf = row.performance, !readOnly {
-                Menu {
-                    Section("Set Type") {
-                        ForEach(LiftSetKind.allCases, id: \.self) { kind in
-                            if row.slotID != nil || kind == .warmup {
+                            if let target = line.target {
+                                Button {
+                                    commit(.setKind(target.id, kind))
+                                } label: {
+                                    Label(
+                                        setTypeMenuTitle(kind),
+                                        systemImage: line.setKind == kind ? "checkmark" : setTypeMenuIcon(kind)
+                                    )
+                                }
+                            } else if let row = line.row, let perf = row.performance, (row.slotID != nil || kind == .warmup) {
                                 Button {
                                     var updated = perf
                                     updated.setKind = kind
@@ -400,7 +390,10 @@ struct LiftTable: View {
                         }
                     }
                     Divider()
-                    Button("Edit Set", systemImage: "slider.horizontal.3") { edit(line) }
+                    Button(line.target != nil ? "Adjust Load / Reps" : "Edit Set", systemImage: "slider.horizontal.3") { edit(line) }
+                    if let target = line.target {
+                        Button("Skip Set", systemImage: "forward.end", role: .destructive) { commit(.skipSet(target.id)) }
+                    }
                 } label: { badge }
                     .accessibilityLabel("Set type for \(line.title), \(exercise.name)")
                     .accessibilityValue(line.setKind.displayName)
@@ -528,7 +521,8 @@ struct LiftTable: View {
             .foregroundStyle(logged ? .primary : (active ? .primary : .secondary))
             .lineLimit(1)
             .minimumScaleFactor(0.75)
-            .frame(width: width, height: 34, alignment: .center)
+            .frame(minWidth: width, minHeight: 34, alignment: .center)
+            .padding(.horizontal, 4)
             .background(
                 logged
                     ? ink.opacity(dark ? 0.18 : 0.12)

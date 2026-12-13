@@ -23,6 +23,7 @@ struct ScaleHistorySheet: View {
 
     @State private var selectedFilter: Filter = .all
     @State private var cachedFilteredWeighIns: [Row] = []
+    @State private var hasLoaded = false
     @State private var readOnlyNotice: String?
     @State private var attachTarget: HealthWeighIn?
     @State private var showLogSheet = false
@@ -51,14 +52,23 @@ struct ScaleHistorySheet: View {
         }
     }
 
-    private func refreshFilteredWeighIns() {
+    private func computeFilteredWeighIns() -> [Row] {
         let entries = switch selectedFilter {
         case .all: engine.weighIns
         case .ballast: engine.weighIns.filter(\.isOwnedByBallast)
         case .waist: engine.weighIns.filter { $0.waistCm != nil }
         }
         let points = engine.outlierSettings.isEnabled ? engine.trendAnalysis(for: .weight).dailyPoints : []
-        cachedFilteredWeighIns = Self.rows(for: entries, points: points)
+        return Self.rows(for: entries, points: points)
+    }
+
+    private var displayedWeighIns: [Row] {
+        hasLoaded ? cachedFilteredWeighIns : computeFilteredWeighIns()
+    }
+
+    private func refreshFilteredWeighIns() {
+        cachedFilteredWeighIns = computeFilteredWeighIns()
+        hasLoaded = true
     }
 
     var body: some View {
@@ -180,7 +190,8 @@ struct ScaleHistorySheet: View {
                 }
 
                 Section {
-                    if cachedFilteredWeighIns.isEmpty {
+                    let rows = displayedWeighIns
+                    if rows.isEmpty {
                         ContentUnavailableView(
                             selectedFilter == .all ? "No Weigh-Ins Yet" : "No \(selectedFilter.rawValue) Entries",
                             systemImage: selectedFilter == .waist ? "ruler" : "scalemass",
@@ -192,7 +203,7 @@ struct ScaleHistorySheet: View {
                         )
                         .listRowBackground(Color.clear)
                     } else {
-                        ForEach(cachedFilteredWeighIns) { row in
+                        ForEach(rows) { row in
                             let item = row.item
                             let info = row.info
                             Button {
@@ -295,7 +306,7 @@ struct ScaleHistorySheet: View {
                     }
                 } header: {
                     HStack {
-                        Text("\(cachedFilteredWeighIns.count) Entries")
+                        Text("\(displayedWeighIns.count) Entries")
                         Spacer()
                         Text("Tap to attach Waist")
                             .textCase(nil)
@@ -307,7 +318,7 @@ struct ScaleHistorySheet: View {
             .onChange(of: engine.archiveVersion) { _, _ in refreshFilteredWeighIns() }
             .onChange(of: selectedFilter) { _, _ in refreshFilteredWeighIns() }
             .navigationTitle("History")
-            .navigationBarTitleDisplayMode(isEmbeddedTab ? .large : .inline)
+            .navigationBarTitleDisplayMode(.inline)
             .refreshable {
                 await engine.reloadFromHealth()
             }

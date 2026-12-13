@@ -169,7 +169,7 @@ extension TrainingCalendar {
                   !program.name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty, program.name.count <= 120,
                   (1...52).contains(program.weeks), TrainingDay.date(program.startDay) != nil,
                   TimeZone(identifier: program.timeZone) != nil else {
-                throw TrainingError.invalid("program", "Check the programme name, date, time zone and length (1–52 weeks).")
+                throw TrainingError.invalid("program", "Check the program name, date, time zone and length (1–52 weeks).")
             }
             authorized = false
             if let i = next.programs.firstIndex(where: { $0.id == program.id }) {
@@ -187,7 +187,7 @@ extension TrainingCalendar {
             let index = next.entries.firstIndex { $0.id == id }
             let prior = index.map { next.entries[$0] }
             guard prior != nil || action.kind == .put else {
-                throw TrainingError.invalid(field, "Unknown session. Refresh the programme.")
+                throw TrainingError.invalid(field, "Unknown session. Refresh the program.")
             }
             if let prior {
                 guard prior.lift == nil || (prior.lift?.finishedAt != nil && (action.kind == .link || action.kind == .unlink)),
@@ -262,7 +262,7 @@ extension TrainingCalendar {
             guard let program = next.programs.first(where: { $0.id == id }), let start = TrainingDay.date(program.startDay),
                   program.timeZone == entry.slot.timeZone, entry.slot.day >= program.startDay,
                   entry.slot.day < TrainingDay.shift(start, by: program.weeks * 7) else {
-                throw TrainingError.invalid("programID", "\(entry.slot.title) must fall within its programme dates and time zone.")
+                throw TrainingError.invalid("programID", "\(entry.slot.title) must fall within its program dates and time zone.")
             }
         }
         let previous = watchTargets(now: now)

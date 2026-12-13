@@ -285,7 +285,7 @@ public actor WorkoutInboxProcessor {
                       !grant.agentID.isEmpty, grant.agentID.count <= 80, TrainingDay.date(grant.throughDay) != nil,
                       calendar.visiblePrograms(for: features).contains(where: { $0.id == grant.programID }),
                       !grant.actions.isEmpty, grant.actions.allSatisfy(TrainingCalendar.delegableActions.contains) else {
-                    throw TrainingError.invalid("grant", "Choose an agent, programme, end date and actions.")
+                    throw TrainingError.invalid("grant", "Choose an agent, program, end date and actions.")
                 }
             }
             calendar.grant = grant
@@ -335,7 +335,7 @@ public actor WorkoutInboxProcessor {
                 if selected && !denied { reviewFailure = error }
             }
             let status = failure != nil ? "rejected" : appliedDigest == nil ? "accepted" : "revised"
-            let note = appliedDigest == nil ? failure : "Applied with edits in Train. Refresh the programme."
+            let note = appliedDigest == nil ? failure : "Applied with edits in Train. Refresh the program."
             calendar.receipts.append(TrainingReceipt(id: request.id, status: status,
                 revision: calendar.revision, message: note, digest: request.digest, agentID: request.agentID,
                 appliedDigest: appliedDigest))

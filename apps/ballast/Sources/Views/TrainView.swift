@@ -11,11 +11,12 @@ struct TrainView: View {
     @State private var path: [UUID] = []
     @State private var programID: UUID?
     @State private var overview = false
-    @State private var initialScopeChosen = false
+    @State private var userSelectedProgram = false
     @State private var undoRevision: Int?
     @Environment(\.dynamicTypeSize) private var textSize
+    @Environment(\.colorScheme) private var scheme
     @AppStorage("ballast.lift.includeHealth") private var includeHealth = true
-    @AppStorage("ballast.train.dismissedReceiptRevision") private var dismissedReceiptRevision = -1
+    @AppStorage("ballast.train.dismissedReceiptID") private var dismissedReceiptID = ""
     @State private var showUpdateToast = false
     @State private var selectedDay: String?
     @State private var newSlot: TrainingSlot?
@@ -92,19 +93,19 @@ struct TrainView: View {
         return min(remaining, 512 / max(1, copyable.count))
     }
 
-    private var freshReceiptRevision: Int? {
+    private var freshAcceptedReceipt: TrainingReceipt? {
         guard state.training.canUndo(for: state.features),
               let last = state.training.receipts.last,
               last.revision == state.training.revision,
               ["accepted", "revised"].contains(last.status),
-              last.revision != dismissedReceiptRevision else { return nil }
-        return last.revision
+              last.id.uuidString != dismissedReceiptID else { return nil }
+        return last
     }
 
     private var latestRejectedReceipt: TrainingReceipt? {
         guard let last = state.training.receipts.last,
               last.status == "rejected",
-              last.revision != dismissedReceiptRevision else { return nil }
+              last.id.uuidString != dismissedReceiptID else { return nil }
         return last
     }
 
@@ -150,7 +151,7 @@ struct TrainView: View {
                                 }
                                 Spacer()
                                 Button("Dismiss", systemImage: "xmark") {
-                                    dismissedReceiptRevision = rejected.revision
+                                    dismissedReceiptID = rejected.id.uuidString
                                 }
                                 .labelStyle(.iconOnly)
                                 .font(.caption)
@@ -170,7 +171,7 @@ struct TrainView: View {
                                 state: state,
                                 program: resolvedProgram,
                                 week: week.number ?? 1,
-                                select: { programID = $0.id; selectedDay = nil },
+                                select: { programID = $0.id; userSelectedProgram = true; selectedDay = nil },
                                 focus: { selectedDay = $0 },
                                 openWeek: { overview = false },
                                 openSlot: { slot in
@@ -227,8 +228,8 @@ struct TrainView: View {
                 .contentMargins(.bottom, 86, for: .scrollContent)
 
                 VStack(alignment: .trailing, spacing: 10) {
-                    if showUpdateToast, let rev = freshReceiptRevision {
-                        updateToast(revision: rev)
+                    if showUpdateToast, let receipt = freshAcceptedReceipt {
+                        updateToast(receipt: receipt)
                             .transition(.move(edge: .bottom).combined(with: .opacity))
                     }
                     if state.ownsCalendar && activeLiftEntry == nil && (nextPlannedEntry != nil || state.features.strength) {
@@ -236,7 +237,7 @@ struct TrainView: View {
                     }
                 }
                 .padding(.trailing, 18)
-                .padding(.bottom, activeLiftEntry != nil ? 76 : 16)
+                .padding(.bottom, 16)
             }
             .confirmationDialog("Undo the last edit and update the Watch schedule?", isPresented: Binding(
                 get: { undoRevision != nil }, set: { if !$0 { undoRevision = nil } }
@@ -308,24 +309,21 @@ struct TrainView: View {
             } message: { Text(state.trainingError ?? "") }
         }
         .onAppear { focusFromToday() }
-        .task(id: freshReceiptRevision) {
-            guard let rev = freshReceiptRevision else {
+        .task(id: freshAcceptedReceipt?.id) {
+            guard let receipt = freshAcceptedReceipt else {
                 withAnimation(.snappy) { showUpdateToast = false }
                 return
             }
             withAnimation(.snappy) { showUpdateToast = true }
             try? await Task.sleep(for: .seconds(6))
-            if !Task.isCancelled && freshReceiptRevision == rev {
-                dismissedReceiptRevision = rev
+            if !Task.isCancelled && freshAcceptedReceipt?.id == receipt.id {
+                dismissedReceiptID = receipt.id.uuidString
                 withAnimation(.snappy) { showUpdateToast = false }
             }
         }
-        .onChange(of: state.training.visiblePrograms(for: state.features), initial: true) { _, programs in
-            if !initialScopeChosen && !programs.isEmpty {
-                initialScopeChosen = true
-                if programID == nil, selectedDay == nil {
-                    chooseDefaultProgram(onlyIfSingleOrPopulated: true)
-                }
+        .onChange(of: state.training.revision, initial: true) { _, _ in
+            if !userSelectedProgram, selectedDay == nil {
+                chooseDefaultProgram(onlyIfSingleOrPopulated: true)
             }
             if program == nil {
                 programID = nil
@@ -338,53 +336,79 @@ struct TrainView: View {
     // MARK: - Floating Bottom-Right Play FAB (#10)
 
     private var floatingPlayButton: some View {
-        let active = activeLiftEntry
-        let target = active ?? nextPlannedEntry
-        let isResume = active != nil
+        let target = nextPlannedEntry
+        let pillFill = scheme == .dark ? Color(red: 0.07, green: 0.48, blue: 0.33) : Color(red: 0.04, green: 0.43, blue: 0.29)
 
         return Button {
-            launchPrimaryWorkout(active: active, next: nextPlannedEntry)
+            launchPrimaryWorkout(next: target)
         } label: {
             HStack(spacing: 8) {
-                Image(systemName: isResume ? "play.fill" : (target?.slot.isStrength == false ? trainingIcon(for: target?.slot.activity ?? "running") : "play.fill"))
+                Image(systemName: target?.slot.isStrength == false ? trainingIcon(for: target?.slot.activity ?? "running") : "play.fill")
                     .font(.headline.weight(.bold))
-                Text(isResume ? "Resume" : (target != nil ? "Start" : "Start Lift"))
+                Text(target != nil ? "Start" : "Start Lift")
                     .font(.headline.weight(.bold))
             }
             .foregroundStyle(.white)
             .padding(.horizontal, 20)
-            .frame(height: 54)
-            .background(BulkheadPalette.gaugeEmerald, in: Capsule())
-            .shadow(color: BulkheadPalette.gaugeEmerald.opacity(0.38), radius: 14, x: 0, y: 6)
+            .padding(.vertical, 14)
+            .frame(minHeight: 54)
+            .background(pillFill, in: Capsule())
+            .glassEffect(.regular.tint(pillFill.opacity(0.45)).interactive(), in: .capsule)
+            .shadow(color: pillFill.opacity(0.34), radius: 12, x: 0, y: 5)
         }
         .buttonStyle(.plain)
         .disabled(startingQuick)
-        .accessibilityLabel(isResume ? "Resume · \(active?.slot.title ?? "Lift")" : (target.map { "Start \($0.slot.title)" } ?? "Start Empty Lift"))
+        .accessibilityLabel(target.map { "Start \($0.slot.title)" } ?? "Start Empty Lift")
         .contextMenu {
             if state.features.strength {
                 Button("Start Empty Lift", systemImage: "dumbbell.fill") { startEmptyLift() }
             }
             if state.features.running {
-                Button("Quick Run", systemImage: "figure.run") { addCardio(activity: "running", title: "Run") }
-                Button("Quick Cycling", systemImage: "bicycle") { addCardio(activity: "cycling", title: "Ride") }
-                Button("Quick Walk", systemImage: "figure.walk") { addCardio(activity: "walking", title: "Walk") }
+                Button("Quick Run", systemImage: "figure.run") { startQuickCardio(activity: "running", title: "Open Run") }
+                Button("Quick Cycling", systemImage: "bicycle") { startQuickCardio(activity: "cycling", title: "Open Ride") }
+                Button("Quick Walk", systemImage: "figure.walk") { startQuickCardio(activity: "walking", title: "Open Walk") }
             }
         }
     }
 
-    private func launchPrimaryWorkout(active: TrainingEntry?, next: TrainingEntry?) {
-        if let active {
-            state.openActiveLift(active.id)
-            return
-        }
+    private func launchPrimaryWorkout(next: TrainingEntry?) {
         guard let next else {
             if state.features.strength { startEmptyLift() }
             return
         }
         if next.slot.isStrength {
             startPlannedLift(next)
+        } else if state.isWatchAppAvailable {
+            startCardioOnWatch(activity: next.slot.activity, indoor: next.slot.indoor, fallbackEntryID: next.id)
         } else {
             path.append(next.id)
+        }
+    }
+
+    private func startCardioOnWatch(activity: String, indoor: Bool, fallbackEntryID: UUID? = nil, fallbackTitle: String? = nil) {
+        guard !startingQuick else { return }
+        startingQuick = true
+        Task {
+            defer { startingQuick = false }
+            do {
+                try await LiftHealthRecorder.shared.startCardioOnWatch(activity: activity, indoor: indoor)
+            } catch {
+                if let fallbackEntryID {
+                    path.append(fallbackEntryID)
+                } else if let fallbackTitle {
+                    addCardio(activity: activity, title: fallbackTitle)
+                } else {
+                    state.trainingError = error.localizedDescription
+                }
+            }
+        }
+    }
+
+    private func startQuickCardio(activity: String, title: String) {
+        if state.isWatchAppAvailable {
+            startCardioOnWatch(activity: activity, indoor: false, fallbackTitle: title)
+        } else {
+            addCardio(activity: activity, title: title)
         }
     }
 
@@ -432,19 +456,19 @@ struct TrainView: View {
 
     // MARK: - Dismissible Program Updated Toast (#11)
 
-    private func updateToast(revision: Int) -> some View {
+    private func updateToast(receipt: TrainingReceipt) -> some View {
         HStack(spacing: 10) {
             Image(systemName: "checkmark.circle.fill")
-                .foregroundStyle(BulkheadPalette.gaugeEmerald)
+                .foregroundStyle(BallastInk.emerald(for: scheme))
             Text("Program updated")
                 .font(.footnote.weight(.semibold))
-            Button("Undo") { undoRevision = revision }
+            Button("Undo") { undoRevision = receipt.revision }
                 .font(.footnote.weight(.bold))
-                .foregroundStyle(BulkheadPalette.gaugeEmerald)
+                .foregroundStyle(BallastInk.emerald(for: scheme))
                 .buttonStyle(.borderless)
             Button {
-                dismissedReceiptRevision = revision
-                showUpdateToast = false
+                dismissedReceiptID = receipt.id.uuidString
+                withAnimation(.snappy) { showUpdateToast = false }
             } label: {
                 Image(systemName: "xmark")
                     .font(.caption.bold())
@@ -463,9 +487,10 @@ struct TrainView: View {
     private func upNextHeroCard(_ entry: TrainingEntry) -> some View {
         let slot = entry.slot
         let isActive = entry.lift?.active == true
+        let exerciseCount = entry.lift?.orderedExercises.count ?? slot.exercises.count
         let setsCount = entry.lift?.rows.filter { $0.performance != nil }.count ?? slot.exercises.reduce(0) { $0 + $1.sets }
         let meta = slot.isStrength
-            ? "\(slot.exercises.count) exercises · \(setsCount) sets"
+            ? "\(exerciseCount) \(exerciseCount == 1 ? "exercise" : "exercises") · \(setsCount) \(setsCount == 1 ? "set" : "sets")"
             : slot.trainSummary
 
         return Button {
@@ -513,8 +538,10 @@ struct TrainView: View {
     // MARK: - Fitness Metrics Section (Training Load + Cardio PRs separated from Biology, #8)
 
     @ViewBuilder private var fitnessMetricsSection: some View {
-        let acwr = state.cockpit?.strain.acwr ?? state.trendsReport?.latestACWR
-        let prs = state.cockpit?.personalRecords ?? state.trendsReport?.personalRecords ?? []
+        let acwr = state.trainACWR ?? state.cockpit?.strain.acwr ?? state.trendsReport?.latestACWR
+        let prs = !state.trainPersonalRecords.isEmpty
+            ? state.trainPersonalRecords
+            : (state.cockpit?.personalRecords ?? state.trendsReport?.personalRecords ?? [])
         let weekRange = week.days
         let weekVolume = state.features.strength
             ? MuscleVolumeEngine.weeklyVolume(
@@ -524,8 +551,8 @@ struct TrainView: View {
                 programID: program?.id
             )
             : nil
-        let doneSets = Int((weekVolume?.performed.reduce(0.0) { $0 + $1.effectiveSets } ?? 0).rounded())
-        let plannedSets = Int((weekVolume?.planned.reduce(0.0) { $0 + $1.effectiveSets } ?? 0).rounded())
+        let doneSets = weekVolume?.totalPerformedSets ?? 0
+        let plannedSets = weekVolume?.totalPlannedSets ?? 0
 
         if acwr != nil || plannedSets > 0 || doneSets > 0 {
             Section("Training Load") {
@@ -533,9 +560,9 @@ struct TrainView: View {
                     if let acwr {
                         let progress = min(1.0, max(0.0, acwr.ratio / 2.0))
                         let color: Color = switch acwr.status {
-                        case .sweetSpot: BulkheadPalette.gaugeEmerald
+                        case .sweetSpot: BallastInk.emerald(for: scheme)
                         case .taper, .calibrating: .blue
-                        case .overreaching: BulkheadPalette.marineBrass
+                        case .overreaching: BallastInk.amber(for: scheme)
                         case .spike: .red
                         }
                         NavigationLink {
@@ -574,8 +601,8 @@ struct TrainView: View {
                                 optimalEnd: 1.0,
                                 rangeMinLabel: "0",
                                 rangeMaxLabel: "\(max(doneSets, plannedSets))",
-                                optimalCaption: plannedSets > 0 ? "Plan: \(plannedSets) sets" : "Effective sets",
-                                tint: BulkheadPalette.marineBrass
+                                optimalCaption: plannedSets > 0 ? "Plan: \(plannedSets) sets" : "Working sets",
+                                tint: BallastInk.amber(for: scheme)
                             )
                         }
                         .buttonStyle(.plain)
@@ -701,7 +728,7 @@ struct TrainView: View {
                 Button("This Week", systemImage: "calendar") { selectedDay = nil }
                 Picker("Program", selection: Binding(
                     get: { programID },
-                    set: { programID = $0; selectedDay = nil }
+                    set: { programID = $0; userSelectedProgram = true; selectedDay = nil }
                 )) {
                     Text("All Sessions").tag(UUID?.none)
                     ForEach(state.training.visiblePrograms(for: state.features)) { block in
@@ -881,10 +908,10 @@ struct TrainView: View {
                 Button("Strength Lift", systemImage: "dumbbell.fill") { startEmptyLift() }
             }
             if state.features.running {
-                Button("Run", systemImage: "figure.run") { addCardio(activity: "running", title: "Open Run") }
-                Button("Cycling", systemImage: "bicycle") { addCardio(activity: "cycling", title: "Open Ride") }
-                Button("Walk", systemImage: "figure.walk") { addCardio(activity: "walking", title: "Open Walk") }
-                Button("Swim", systemImage: "figure.pool.swim") { addCardio(activity: "swimming", title: "Open Swim") }
+                Button("Run", systemImage: "figure.run") { startQuickCardio(activity: "running", title: "Open Run") }
+                Button("Cycling", systemImage: "bicycle") { startQuickCardio(activity: "cycling", title: "Open Ride") }
+                Button("Walk", systemImage: "figure.walk") { startQuickCardio(activity: "walking", title: "Open Walk") }
+                Button("Swim", systemImage: "figure.pool.swim") { startQuickCardio(activity: "swimming", title: "Open Swim") }
             }
         }
     }

@@ -271,14 +271,5 @@ struct BallastAppShortcuts: AppShortcutsProvider {
             shortTitle: "Explain Recovery",
             systemImageName: "waveform.path.ecg"
         )
-        AppShortcut(
-            intent: LogBallastJournalIntent(),
-            phrases: [
-                "Log journal in \(.applicationName)",
-                "Add a habit in \(.applicationName)"
-            ],
-            shortTitle: "Log Journal",
-            systemImageName: "book.closed.fill"
-        )
     }
 }

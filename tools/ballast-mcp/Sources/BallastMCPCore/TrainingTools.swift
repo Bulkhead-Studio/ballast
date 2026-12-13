@@ -313,7 +313,7 @@ extension BallastMCPServer {
         let revision = args["base_revision"]?.intValue
         if let current = calendar.entries.first(where: { $0.id == sessionID && features.allows($0.slot) }) {
             guard current.slot.programID == nil, current.slot.watchPlan != nil else {
-                throw ToolIssue("id", "Use preview_training_change for programme sessions or strength")
+                throw ToolIssue("id", "Use preview_training_change for program sessions or strength")
             }
             guard revision != nil else { throw ToolIssue("base_revision", "Read the calendar revision before changing a workout") }
         } else if plan == nil {

@@ -33,7 +33,7 @@ Keep the previous apps installed while you [verify the upgrade](../../infra/dryd
 
 ## External AI (MCP) and automations
 
-In [Settings](Sources/Views/BallastSettingsView.swift), **Sync Apple Health** handles all Health permissions (including Medications) in one flow, and **Ballast MCP** enables [external MCP clients](../../tools/ballast-mcp/README.md) with one switch. Turn on **Require approval for changes** only if you want to manually approve agent edits before they apply. In-app ChatGPT sign-in is hidden while external MCP is stabilized. Review [data boundaries](../../SECURITY.md#assistant-providers).
+In [Settings](Sources/Views/BallastSettingsView.swift), **Sync Apple Health** handles all Health permissions (including Medications) in one flow, and **Ballast MCP** enables [external MCP clients](../../tools/ballast-mcp/README.md) with one switch. Turn on **Require approval for changes** only if you want to manually approve agent edits before they apply. In-app ChatGPT sign-in is hidden while external MCP is stabilized. Review [data boundaries](../../SECURITY.md#external-ai-and-ballast-mcp).
 
 - Under **Settings → Advanced & Diagnostics**, rebuild the local Health cache without touching programs or sets, or enable **Workout-finished webhook** independently of MCP. Enter your private HTTPS URL, choose authentication, store any secret in Keychain, and turn on **Delivery enabled**. Tap **Save Endpoint**, then **Test Ping**. [Delivery and retries](../../SECURITY.md#webhooks).
 

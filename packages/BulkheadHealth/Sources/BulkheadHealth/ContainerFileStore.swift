@@ -65,6 +65,7 @@ public protocol HealthContainerStore: Sendable {
     func saveMedicationsSnapshot(_ snapshot: MedicationsSnapshot) throws
     func loadMedicationsSnapshot() throws -> MedicationsSnapshot?
     func saveHealthConditions(_ snapshot: HealthConditionsSnapshot) throws
+    func saveHealthConditions(_ snapshot: HealthConditionsSnapshot, replacing previous: HealthConditionsSnapshot?) throws
     func loadHealthConditions() throws -> HealthConditionsSnapshot?
     func saveWorkoutSupplement(_ supplement: WorkoutSupplement) throws
     func saveWorkoutSupplement(_ supplement: WorkoutSupplement, replacing previous: WorkoutSupplement?) throws
@@ -123,6 +124,9 @@ public extension HealthContainerStore {
     func saveMedicationsSnapshot(_ snapshot: MedicationsSnapshot) throws {}
     func loadMedicationsSnapshot() throws -> MedicationsSnapshot? { nil }
     func saveHealthConditions(_ snapshot: HealthConditionsSnapshot) throws {}
+    func saveHealthConditions(_ snapshot: HealthConditionsSnapshot, replacing previous: HealthConditionsSnapshot?) throws {
+        try saveHealthConditions(snapshot)
+    }
     func loadHealthConditions() throws -> HealthConditionsSnapshot? { nil }
     func saveWorkoutSupplement(_ supplement: WorkoutSupplement) throws {}
     func saveWorkoutSupplement(_ supplement: WorkoutSupplement, replacing previous: WorkoutSupplement?) throws {
@@ -743,6 +747,12 @@ public final class CoordinatedContainerFileStore: HealthContainerStore, @uncheck
         try writeJSON(snapshot, to: fileURL)
     }
 
+    public func saveHealthConditions(_ snapshot: HealthConditionsSnapshot, replacing previous: HealthConditionsSnapshot?) throws {
+        let fileURL = directoryURL(BulkheadContainerLayout.conditionsDirectory)
+            .appendingPathComponent(BulkheadContainerLayout.conditionsFilename)
+        try replaceJSON(snapshot, at: fileURL, replacing: previous)
+    }
+
     public func loadHealthConditions() throws -> HealthConditionsSnapshot? {
         let fileURL = directoryURL(BulkheadContainerLayout.conditionsDirectory)
             .appendingPathComponent(BulkheadContainerLayout.conditionsFilename)
@@ -1097,7 +1107,12 @@ public final class CoordinatedContainerFileStore: HealthContainerStore, @uncheck
     }
 
     func readData(from fileURL: URL, coordinator: NSFileCoordinator = NSFileCoordinator()) throws -> Data? {
-        guard fileManager.fileExists(atPath: fileURL.path) else { return nil }
+        if !fileManager.fileExists(atPath: fileURL.path) {
+            let stubURL = fileURL.deletingLastPathComponent()
+                .appendingPathComponent(".\(fileURL.lastPathComponent).icloud")
+            guard fileManager.fileExists(atPath: stubURL.path) else { return nil }
+            try? fileManager.startDownloadingUbiquitousItem(at: fileURL)
+        }
         onCoordinatedRead?(fileURL)
         var coordinatorError: NSError?
         var readError: Error?

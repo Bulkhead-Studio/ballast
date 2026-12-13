@@ -187,8 +187,8 @@ struct TrendsView: View {
 
     private func pillarRow(_ pillar: HealthspanPillar) -> some View {
         let color: Color = switch pillar.direction {
-        case .positive: BulkheadPalette.gaugeEmerald
-        case .negative: BulkheadPalette.marineBrass
+        case .positive: BallastInk.emerald(for: scheme)
+        case .negative: BallastInk.amber(for: scheme)
         case .neutral: .secondary
         }
         let ringProgress: Double = switch pillar.direction {
@@ -522,8 +522,8 @@ struct TrendsView: View {
     }
 
     private func paceColor(_ pace: Double) -> Color {
-        if pace <= -0.25 { return BulkheadPalette.gaugeEmerald }
-        if pace >= 0.25 { return BulkheadPalette.marineBrass }
+        if pace <= -0.25 { return BallastInk.emerald(for: scheme) }
+        if pace >= 0.25 { return BallastInk.amber(for: scheme) }
         return .secondary
     }
 

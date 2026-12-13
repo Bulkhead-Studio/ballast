@@ -4,14 +4,14 @@
 
 ## Pair a Mac agent
 
-1. On the managing iPhone, open **Settings** and turn on **Ballast MCP**. By default, program changes (including custom exercises) auto-apply with Undo; toggle **Require approval for changes** only if you want manual review. Turning **Ballast MCP** off immediately revokes access and purges mirrored Health snapshots.
+1. On the managing iPhone, open **Settings** and turn on **Ballast MCP**. By default, program changes (including custom exercises) auto-apply with Undo; toggle **Require approval for changes** only if you want manual review. Turning **Ballast MCP** off purges mirrored Health snapshots and blocks new requests once synced via iCloud.
 2. From this directory run `swift build -c release`. Set your stdio client’s command to the absolute path of `.build/release/ballast-mcp` and its arguments to `["--agent-id", "coach"]` (or any valid agent ID). To select the container explicitly, add `--container <Documents-directory>` or set `BALLAST_MCP_CONTAINER_DIR`.
-3. Refresh the client’s tool list. Use `get_health_conditions` and `log_condition_episode` for medical condition/episode context. [Check where your client processes data](../../SECURITY.md#ballast-mcp).
-4. Stop the Mac worker or switch **Ballast MCP** off on iPhone for immediate cutoff.
+3. Refresh the client’s tool list. Use `get_health_conditions` and `log_condition_episode` for medical condition/episode context. [Check where your client processes data](../../SECURITY.md#external-ai-and-ballast-mcp).
+4. Stop the Mac worker for immediate cutoff, or switch **Ballast MCP** off on iPhone (propagates via iCloud sync).
 
 ## Private Streamable HTTP
 
-Enable **Private HTTP** for this client. Use a private directory outside Git and iCloud. For a private Tailscale endpoint, set `MAC_DNS` to the Mac’s full tailnet DNS name. Issue the token once at an unused path.
+With **Ballast MCP** enabled, the worker can serve private Streamable HTTP over loopback and Tailscale Serve. Use a private directory outside Git and iCloud. For a private Tailscale endpoint, set `MAC_DNS` to the Mac’s full tailnet DNS name. Issue the token once at an unused path.
 
 ```sh
 bin=.build/release/ballast-mcp
@@ -46,7 +46,7 @@ For [workout automations](../../apps/ballast/README.md#connect-a-workout-automat
 
 ## Strength
 
-- Enable **Share Strength Log & Gyms** in Settings, then grant **Training calendar** and **Strength log and gyms** to the client. This grants access to gym inventory and actual sets. Agents with **Manage training** can prescribe work but cannot log a performed set.
+- With **Ballast MCP** and **Strength** enabled, clients can inspect gym inventory and actual sets (`get_strength_context`) and prescribe work (`preview_training_change`, `apply_training_change`), but cannot fabricate a performed set.
 - Search `get_strength_context` by name, muscle group or gym; pass `from_day` and `through_day` for planned vs performed weekly muscle volume (`1.0` primary, `0.5` secondary). Use the returned variant and station IDs in a preview. Supply a session or variant ID for history and follow the next offset. A skipped set has no performance.
 - For new movements, put `custom_exercises` beside `actions` with a fresh UUID `id`, `name`, `family`, equipment `kind`, `measure`, `aliases`, and optional `primary_muscles`/`secondary_muscles`. Use that ID as `variant_id` in the same batch. Changes auto-apply unless **Require approval for changes** is enabled. Definitions exclude URLs and attachments.
 - `sets` counts work only. Optional `warmups` include a `count` in reps or seconds and optional `load` and `rest_seconds`. For supersets, `transition_seconds` overrides rest within a round. A zero duration turns that rest off.

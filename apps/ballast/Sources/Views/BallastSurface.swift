@@ -6,6 +6,18 @@ import SwiftUI
 import BulkheadUI
 import BulkheadHealth
 
+// MARK: - Scheme-Adaptive Accessible Ink Colors (WCAG AA in Light & Dark Mode)
+
+enum BallastInk {
+    static func amber(for scheme: ColorScheme) -> Color {
+        scheme == .dark ? BulkheadPalette.marineBrass : Color(red: 0.56, green: 0.37, blue: 0.05)
+    }
+
+    static func emerald(for scheme: ColorScheme) -> Color {
+        scheme == .dark ? BulkheadPalette.gaugeEmerald : Color(red: 0.04, green: 0.45, blue: 0.30)
+    }
+}
+
 // MARK: - Adaptive Card Surface (Crisp in Both Light & Dark Mode)
 
 struct BallastCardSurface: ViewModifier {
@@ -48,6 +60,7 @@ struct BallastLoadingView: View {
     var subtitle: String? = nil
     @Environment(\.colorScheme) private var scheme
     @State private var breathing = false
+    @State private var spinning = false
 
     var body: some View {
         let dark = scheme == .dark
@@ -70,10 +83,10 @@ struct BallastLoadingView: View {
             VStack(spacing: 22) {
                 ZStack {
                     Circle()
-                        .strokeBorder(BulkheadPalette.gaugeEmerald.opacity(0.20), lineWidth: 2)
+                        .strokeBorder(BulkheadPalette.gaugeEmerald.opacity(0.22), lineWidth: 2)
                         .frame(width: 96, height: 96)
-                        .scaleEffect(breathing ? 1.12 : 0.94)
-                        .opacity(breathing ? 0.35 : 0.85)
+                        .scaleEffect(breathing ? 0.98 : 0.88)
+                        .opacity(breathing ? 0.38 : 0.85)
 
                     Circle()
                         .strokeBorder(
@@ -89,11 +102,11 @@ struct BallastLoadingView: View {
                             lineWidth: 4
                         )
                         .frame(width: 72, height: 72)
-                        .rotationEffect(.degrees(breathing ? 360 : 0))
+                        .rotationEffect(.degrees(spinning ? 360 : 0))
 
                     Image(systemName: "waveform.path.ecg")
                         .font(.system(size: 24, weight: .semibold))
-                        .foregroundStyle(BulkheadPalette.gaugeEmerald)
+                        .foregroundStyle(BallastInk.emerald(for: scheme))
                         .symbolEffect(.pulse, isActive: true)
                 }
                 .glassEffect(.regular.tint(BulkheadPalette.gaugeEmerald.opacity(0.08)), in: .circle)
@@ -114,6 +127,9 @@ struct BallastLoadingView: View {
         .onAppear {
             withAnimation(.easeInOut(duration: 2.2).repeatForever(autoreverses: true)) {
                 breathing = true
+            }
+            withAnimation(.linear(duration: 2.0).repeatForever(autoreverses: false)) {
+                spinning = true
             }
         }
     }
@@ -145,6 +161,7 @@ struct SyncStatusPill: View {
 
 struct ActiveLiftBubble: View {
     let state: BallastAppState
+    @Environment(\.colorScheme) private var scheme
 
     var body: some View {
         if let entry = state.activeLiftEntry,
@@ -154,46 +171,53 @@ struct ActiveLiftBubble: View {
             let remaining = lift.remaining.count
             let total = logged + remaining
             let recorder = LiftHealthRecorder.shared
+            let pillFill = scheme == .dark ? Color(red: 0.07, green: 0.48, blue: 0.33) : Color(red: 0.04, green: 0.43, blue: 0.29)
 
-            Button {
-                state.openActiveLift(entry.id)
-            } label: {
-                HStack(spacing: 8) {
-                    Circle()
-                        .fill(Color.white)
-                        .frame(width: 7, height: 7)
-                    Image(systemName: lift.owner == .watch ? "applewatch" : "play.fill")
-                        .font(.caption.weight(.bold))
-                    Text(lift.startedAt, style: .timer)
-                        .font(.system(.subheadline, design: .rounded, weight: .bold))
-                        .monospacedDigit()
-                    if let bpm = recorder.liveHeartRateBPM, recorder.isWatchConnected(execution: lift.id) {
-                        Text("·").opacity(0.75)
-                        HStack(spacing: 3) {
-                            Image(systemName: "heart.fill")
-                                .font(.caption2)
-                            Text("\(Int(bpm.rounded()))")
+            HStack {
+                Spacer(minLength: 0)
+                Button {
+                    state.openActiveLift(entry.id)
+                } label: {
+                    HStack(spacing: 8) {
+                        Circle()
+                            .fill(Color.white)
+                            .frame(width: 7, height: 7)
+                        Image(systemName: lift.owner == .watch ? "applewatch" : "play.fill")
+                            .font(.caption.weight(.bold))
+                        Text(lift.startedAt, style: .timer)
+                            .font(.system(.subheadline, design: .rounded, weight: .bold))
+                            .monospacedDigit()
+                        if let bpm = recorder.liveHeartRateBPM, recorder.isWatchConnected(execution: lift.id) {
+                            Text("·").opacity(0.8)
+                            HStack(spacing: 3) {
+                                Image(systemName: "heart.fill")
+                                    .font(.caption2)
+                                Text("\(Int(bpm.rounded()))")
+                                    .font(.system(.caption, design: .rounded, weight: .bold))
+                                    .monospacedDigit()
+                            }
+                        } else if total > 0 {
+                            Text("·").opacity(0.8)
+                            Text("\(logged)/\(total)")
                                 .font(.system(.caption, design: .rounded, weight: .bold))
                                 .monospacedDigit()
                         }
-                    } else if total > 0 {
-                        Text("·").opacity(0.75)
-                        Text("\(logged)/\(total)")
-                            .font(.system(.caption, design: .rounded, weight: .bold))
-                            .monospacedDigit()
                     }
+                    .foregroundStyle(.white)
+                    .padding(.horizontal, 16)
+                    .padding(.vertical, 12)
+                    .frame(minHeight: 48)
+                    .background(pillFill, in: Capsule())
+                    .glassEffect(.regular.tint(pillFill.opacity(0.45)).interactive(), in: .capsule)
+                    .shadow(color: pillFill.opacity(0.32), radius: 10, x: 0, y: 4)
                 }
-                .foregroundStyle(.white)
-                .padding(.horizontal, 16)
-                .frame(height: 48)
-                .background(BulkheadPalette.gaugeEmerald, in: Capsule())
-                .shadow(color: BulkheadPalette.gaugeEmerald.opacity(0.38), radius: 12, x: 0, y: 5)
+                .buttonStyle(.plain)
+                .accessibilityLabel("Resume \(entry.slot.title)")
+                .accessibilityHint("Reopens your active workout session")
             }
-            .buttonStyle(.plain)
-            .padding(.trailing, 18)
-            .padding(.bottom, 16)
-            .accessibilityLabel("Resume \(entry.slot.title)")
-            .accessibilityHint("Reopens your active workout session")
+            .padding(.horizontal, 18)
+            .padding(.top, 6)
+            .padding(.bottom, 10)
         }
     }
 }
@@ -251,16 +275,24 @@ struct VerticalRangeGauge: View {
         }
     }
 
-    /// Normalized position in 0...1 where 0.25...0.75 represents the typical normal range.
+    /// Normalized position in 0...1 aligned with the shaded normal band (0.24...0.76) so classification and visual band always agree.
     private var normalizedPosition: Double {
-        if let z = zScore {
-            let clamped = max(-2.6, min(2.6, z))
-            return 0.5 + (clamped / 5.2)
+        let raw: Double = if let z = zScore {
+            0.5 + (max(-2.6, min(2.6, z)) / 5.2)
+        } else {
+            switch status {
+            case .elevated: 0.86
+            case .depressed: 0.14
+            case .inRange, .cycleExpected: 0.52
+            }
         }
         switch status {
-        case .elevated: return 0.86
-        case .depressed: return 0.14
-        case .inRange, .cycleExpected: return 0.52
+        case .inRange, .cycleExpected:
+            return min(0.72, max(0.28, raw))
+        case .elevated:
+            return max(0.80, min(0.92, raw))
+        case .depressed:
+            return min(0.20, max(0.08, raw))
         }
     }
 

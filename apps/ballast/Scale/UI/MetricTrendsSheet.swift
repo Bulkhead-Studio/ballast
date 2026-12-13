@@ -50,6 +50,7 @@ struct MetricTrendsSheet: View {
     @State private var showLogSheet = false
     @State private var showGoalEditor = false
     @State private var snapshot = MetricTrendsSnapshot.empty
+    @State private var hasLoadedSnapshot = false
 
     private struct MetricLogItem {
         let entry: HealthWeighIn
@@ -104,12 +105,13 @@ struct MetricTrendsSheet: View {
         }
     }
 
-    private var analysis: MetricTrendAnalysis { snapshot.analysis }
-    private var currentWindow: MetricTrendWindow { snapshot.window }
-    private var goalProgress: GoalProgressSummary? { snapshot.goalProgress }
-    private var yDomain: ClosedRange<Double> { snapshot.yDomain }
-    private var monthBuckets: [(key: Int, label: String)] { snapshot.monthBuckets }
-    private var filteredLogs: [MetricLogItem] { snapshot.filteredLogs }
+    private var activeSnapshot: MetricTrendsSnapshot { hasLoadedSnapshot ? snapshot : computeSnapshot() }
+    private var analysis: MetricTrendAnalysis { activeSnapshot.analysis }
+    private var currentWindow: MetricTrendWindow { activeSnapshot.window }
+    private var goalProgress: GoalProgressSummary? { activeSnapshot.goalProgress }
+    private var yDomain: ClosedRange<Double> { activeSnapshot.yDomain }
+    private var monthBuckets: [(key: Int, label: String)] { activeSnapshot.monthBuckets }
+    private var filteredLogs: [MetricLogItem] { activeSnapshot.filteredLogs }
 
     private var visibleRanges: [TrendWindowRange] {
         TrendWindowRange.visibleCases(hasGoal: engine.weightGoal.isEnabled)
@@ -212,7 +214,7 @@ struct MetricTrendsSheet: View {
         return (computedWindow, domain)
     }
 
-    private func rebuildForMetricOrArchive() {
+    private func computeSnapshot() -> MetricTrendsSnapshot {
         let computedAnalysis = engine.trendAnalysis(for: selectedMetric)
         let computedGoalProgress: GoalProgressSummary? = selectedMetric == .weight
             ? WeightGoalEngine.evaluate(goal: engine.weightGoal, analysis: computedAnalysis)
@@ -254,7 +256,7 @@ struct MetricTrendsSheet: View {
             filtered = entries
         }
 
-        snapshot = MetricTrendsSnapshot(
+        return MetricTrendsSnapshot(
             analysis: computedAnalysis,
             window: computedWindow,
             goalProgress: computedGoalProgress,
@@ -263,6 +265,11 @@ struct MetricTrendsSheet: View {
             monthBuckets: buckets,
             filteredLogs: filtered
         )
+    }
+
+    private func rebuildForMetricOrArchive() {
+        snapshot = computeSnapshot()
+        hasLoadedSnapshot = true
     }
 
     private func rebuildWindowAndDomain(refreshGoal: Bool = false) {

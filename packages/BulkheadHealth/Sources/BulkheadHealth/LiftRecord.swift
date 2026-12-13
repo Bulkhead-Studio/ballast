@@ -71,7 +71,7 @@ public struct SetPerformance: Codable, Equatable, Sendable {
         }
         set {
             warmup = (newValue == .warmup)
-            kind = (newValue == .normal ? nil : newValue)
+            kind = (newValue == .normal || newValue == .warmup) ? nil : newValue
         }
     }
 
@@ -80,7 +80,7 @@ public struct SetPerformance: Codable, Equatable, Sendable {
         self.effort = effort
         let resolved: LiftSetKind = kind ?? (warmup ? .warmup : .normal)
         self.warmup = (resolved == .warmup)
-        self.kind = (resolved == .normal ? nil : resolved)
+        self.kind = (resolved == .normal || resolved == .warmup) ? nil : resolved
     }
 
     private enum CodingKeys: String, CodingKey {
@@ -95,7 +95,7 @@ public struct SetPerformance: Codable, Equatable, Sendable {
         let decodedKind = try c.decodeIfPresent(LiftSetKind.self, forKey: .kind)
         let resolved: LiftSetKind = decodedKind ?? (decodedWarmup ? .warmup : .normal)
         warmup = (resolved == .warmup)
-        kind = (resolved == .normal ? nil : resolved)
+        kind = (resolved == .normal || resolved == .warmup) ? nil : resolved
     }
 
     public func encode(to encoder: any Encoder) throws {
@@ -253,11 +253,85 @@ public struct LiftRecord: Codable, Equatable, Identifiable, Sendable {
     private var pendingKinds: [String: LiftSetKind]?
     var receipts: [String: String] = [:]
 
+    public struct SetDisplay: Equatable, Sendable {
+        public let kind: LiftSetKind
+        public let workingNumber: Int
+        public let workingTotal: Int
+        public let warmupNumber: Int
+        public let warmupTotal: Int
+
+        public var label: String {
+            switch kind {
+            case .warmup:
+                return warmupTotal > 1 ? "Warm-up \(warmupNumber) of \(warmupTotal)" : "Warm-up"
+            case .failure:
+                return "Failure · Set \(workingNumber) of \(workingTotal)"
+            case .dropSet:
+                return "Drop Set · Set \(workingNumber) of \(workingTotal)"
+            case .normal:
+                return "Set \(workingNumber) of \(workingTotal)"
+            }
+        }
+    }
+
     public func pendingSetKind(for target: LiftTarget) -> LiftSetKind {
         pendingKinds?[target.id.storageKey] ?? (target.isWarmup ? .warmup : .normal)
     }
+
+    /// Single source of truth for working-set and warm-up ordinals across LiftTable, LiftLogger, and Apple Watch.
+    public func display(for target: LiftTarget) -> SetDisplay {
+        let kind = pendingSetKind(for: target)
+        let exercise = target.exercise
+        func sameIdentity(_ a: StrengthExercise, _ b: StrengthExercise) -> Bool {
+            a.variantID == b.variantID && a.name == b.name && a.stationID == b.stationID &&
+                a.unit == b.unit && (a.pairTotal == true) == (b.pairTotal == true)
+        }
+        struct SlotItem {
+            let order: Int
+            let isTarget: Bool
+            let kind: LiftSetKind
+        }
+        var items: [SlotItem] = []
+        for row in rows where row.index == target.index && sameIdentity(row.exercise, exercise) {
+            let order: Int
+            if row.plannedWarmup == true { order = row.round }
+            else if row.slotID == nil && row.isWarmup { order = 1000 + row.round * 2 }
+            else { order = 1000 + row.round * 2 + 1 }
+            items.append(.init(order: order, isTarget: false, kind: row.setKind))
+        }
+        for pendingItem in remaining where pendingItem.index == target.index && sameIdentity(pendingItem.exercise, exercise) {
+            let order = pendingItem.isWarmup ? pendingItem.round : 1000 + pendingItem.round * 2 + 1
+            items.append(.init(order: order, isTarget: pendingItem.id == target.id, kind: pendingSetKind(for: pendingItem)))
+        }
+        items.sort { $0.order < $1.order }
+        var workingTotal = 0
+        var warmupTotal = 0
+        var workingNumber = 1
+        var warmupNumber = 1
+        for item in items {
+            if item.kind == .warmup {
+                warmupTotal += 1
+                if item.isTarget { warmupNumber = warmupTotal }
+            } else {
+                workingTotal += 1
+                if item.isTarget { workingNumber = workingTotal }
+            }
+        }
+        return SetDisplay(
+            kind: kind,
+            workingNumber: workingNumber,
+            workingTotal: max(1, workingTotal),
+            warmupNumber: warmupNumber,
+            warmupTotal: max(1, warmupTotal)
+        )
+    }
+
     private enum Undo: Codable, Equatable {
-        case removeLast(Date?, Bool?), correct(Int, SetPerformance), swap(Int, StrengthExercise?)
+        case removeLast(Date?, Bool?)
+        case removeLastWithKind(Date?, Bool?, LiftSetID, LiftSetKind?)
+        case correct(Int, SetPerformance)
+        case swap(Int, StrengthExercise?)
+        case restoreKind(LiftSetID, LiftSetKind?)
     }
     private var undo: Undo?
     public var canUndo: Bool { undo != nil }
@@ -364,14 +438,30 @@ public struct LiftRecord: Codable, Equatable, Identifiable, Sendable {
             try library.validate(target)
             if let index {
                 guard executionOrder.contains(index) else { throw invalid }
+                let priorActive = liveExercises[index]
+                let sameExercise = priorActive.variantID == target.variantID && priorActive.name == target.name &&
+                    priorActive.stationID == target.stationID && priorActive.unit == target.unit &&
+                    (priorActive.pairTotal == true) == (target.pairTotal == true)
                 for row in rows where row.index == index {
                     guard let position = row.position else { continue }
-                    let count = position.warmup ? (target.warmups?.count ?? 0) : target.sets
-                    guard position.round <= count else {
-                        throw TrainingError.invalid("sets", "Keep all logged and skipped sets in this workout.")
+                    if position.warmup {
+                        // Rows from a pre-swap exercise are validated against row.exercise.warmups, not the replacement.
+                        let rowMatchesCurrent = row.exercise.variantID == priorActive.variantID &&
+                            row.exercise.name == priorActive.name &&
+                            row.exercise.stationID == priorActive.stationID &&
+                            row.exercise.unit == priorActive.unit &&
+                            (row.exercise.pairTotal == true) == (priorActive.pairTotal == true)
+                        guard !rowMatchesCurrent || !sameExercise || position.round <= (target.warmups?.count ?? 0) else {
+                            throw TrainingError.invalid("sets", "Keep all logged and skipped sets in this workout.")
+                        }
+                    } else {
+                        guard position.round <= target.sets else {
+                            throw TrainingError.invalid("sets", "Keep all logged and skipped sets in this workout.")
+                        }
                     }
                 }
                 replacements[index] = target
+                prunePendingKinds()
             } else {
                 let index = liveExercises.count
                 guard index < 64 else { throw TrainingError.invalid("exercises", "Use up to 64 exercises.") }
@@ -387,10 +477,12 @@ public struct LiftRecord: Codable, Equatable, Identifiable, Sendable {
                 throw TrainingError.invalid("order", "Keep exercises with logged or skipped sets.")
             }
             order = indices
+            prunePendingKinds()
             undo = nil
             updateRest()
         case .setKind(let id, let kind):
             guard active, owner == .phone, let target = remaining.first(where: { $0.id == id }) else { throw invalid }
+            let previousOverride = pendingKinds?[id.storageKey]
             let baseline: LiftSetKind = target.isWarmup ? .warmup : .normal
             var map = pendingKinds ?? [:]
             if kind == baseline {
@@ -399,6 +491,7 @@ public struct LiftRecord: Codable, Equatable, Identifiable, Sendable {
                 map[id.storageKey] = kind
             }
             pendingKinds = map.isEmpty ? nil : map
+            undo = .restoreKind(id, previousOverride)
         case .record, .recordSet, .skip, .skipSet:
             let pending: LiftTarget?
             switch op.action {
@@ -406,7 +499,8 @@ public struct LiftRecord: Codable, Equatable, Identifiable, Sendable {
             default: pending = next
             }
             guard let target = pending else { throw invalid }
-            let wasTaggedPending = pendingKinds?[target.id.storageKey] != nil
+            let previousOverride = pendingKinds?[target.id.storageKey]
+            let wasTaggedPending = previousOverride != nil
             var performance: SetPerformance?
             switch op.action {
             case .record(let result), .recordSet(_, let result):
@@ -419,7 +513,9 @@ public struct LiftRecord: Codable, Equatable, Identifiable, Sendable {
                 pendingKinds = map.isEmpty ? nil : map
             }
             let prior = next?.id
-            undo = .removeLast(restUntil, restEnded)
+            undo = previousOverride == nil
+                ? .removeLast(restUntil, restEnded)
+                : .removeLastWithKind(restUntil, restEnded, target.id, previousOverride)
             let isExplicitSlot: Bool
             switch op.action {
             case .recordSet, .skipSet: isExplicitSlot = true
@@ -448,6 +544,7 @@ public struct LiftRecord: Codable, Equatable, Identifiable, Sendable {
             try library.validate(exercise)
             undo = .swap(target.index, replacements[target.index])
             replacements[target.index] = exercise
+            prunePendingKinds()
         case .correct(let id, let result):
             guard let i = rows.firstIndex(where: { $0.id == id }), let old = rows[i].performance else { throw invalid }
             if rows[i].position == nil && !result.warmup { throw invalid }
@@ -464,8 +561,22 @@ public struct LiftRecord: Codable, Equatable, Identifiable, Sendable {
                 rows.removeLast()
                 restUntil = deadline
                 restEnded = priorRestEnded
+            case .removeLastWithKind(let deadline, let priorRestEnded, let slotID, let priorKind):
+                rows.removeLast()
+                restUntil = deadline
+                restEnded = priorRestEnded
+                if let priorKind {
+                    var map = pendingKinds ?? [:]
+                    map[slotID.storageKey] = priorKind
+                    pendingKinds = map
+                }
             case .correct(let index, let prior): rows[index].performance = prior
             case .swap(let index, let prior): replacements[index] = prior
+            case .restoreKind(let slotID, let priorKind):
+                var map = pendingKinds ?? [:]
+                if let priorKind { map[slotID.storageKey] = priorKind }
+                else { map.removeValue(forKey: slotID.storageKey) }
+                pendingKinds = map.isEmpty ? nil : map
             }
             self.undo = nil
         case .endRest:
@@ -592,10 +703,18 @@ extension LiftRecord {
               }),
               replacements.keys.allSatisfy(exercises.indices.contains) else { return false }
         switch undo {
-        case .removeLast: return !rows.isEmpty && finishedAt == nil
+        case .removeLast, .removeLastWithKind: return !rows.isEmpty && finishedAt == nil
         case .correct(let i, _): return rows.indices.contains(i)
         case .swap(let i, _): return indices.contains(i) && finishedAt == nil
+        case .restoreKind: return finishedAt == nil
         case nil: return true
         }
+    }
+
+    private mutating func prunePendingKinds() {
+        guard var map = pendingKinds else { return }
+        let validKeys = Set(remaining.map(\.id.storageKey))
+        map = map.filter { validKeys.contains($0.key) }
+        pendingKinds = map.isEmpty ? nil : map
     }
 }

@@ -14,14 +14,19 @@ private actor FeatureReader: HealthKitDataSource {
     let workouts: [WorkoutDeltaRecord]
     let days: [DailyHealthSummary]
     let locked: Bool
+    let medications: MedicationsSnapshot?
+    let medicationsLocked: Bool
     var calls = [String]()
 
     init(workouts: [WorkoutDeltaRecord] = [], days: [DailyHealthSummary] = [], locked: Bool = false,
+         medications: MedicationsSnapshot? = nil, medicationsLocked: Bool = false,
          disableDuringRead: BallastFeatures? = nil) {
         selection = Mutex(disableDuringRead)
         self.workouts = workouts
         self.days = days
         self.locked = locked
+        self.medications = medications
+        self.medicationsLocked = medicationsLocked
     }
 
     nonisolated func isHealthDataAvailable() -> Bool { true }
@@ -39,7 +44,8 @@ private actor FeatureReader: HealthKitDataSource {
     }
     func fetchMedications(doseLookbackDays: Int, referenceDate: Date) async throws -> MedicationsSnapshot? {
         calls.append("medications")
-        return nil
+        if medicationsLocked { throw HealthSyncError.databaseInaccessible }
+        return medications
     }
     func fetchTelemetryMetadata(referenceDate: Date) async -> HealthKitTelemetryMetadata {
         calls.append("telemetry")
@@ -235,4 +241,29 @@ private struct FeatureFixture {
     #expect(recovered.status.lastError == nil)
     #expect(try fixture.anchors.loadAnchorData(forKey: HealthDeltaSyncEngine.workoutAnchorKey) == Data([42]))
     #expect(await receiver.received.map(\.deliveryID) == [run.id])
+}
+
+@Test func revokingMedicationsPurgesCacheWhileLockedReadPreservesIt() async throws {
+    let fixture = FeatureFixture()
+    defer { fixture.remove() }
+    try fixture.configure(.init(recovery: true, strength: false, running: false))
+    let populated = MedicationsSnapshot(
+        updatedAt: fixture.now,
+        medications: [MedicationRecord(displayName: "Magnesium")],
+        recentDoses: []
+    )
+    try fixture.store.saveMedications(populated)
+    #expect(try fixture.store.loadMedications()?.medications.count == 1)
+
+    // Locked database throws and must keep existing cached medications intact.
+    let lockedEngine = fixture.engine(FeatureReader(medications: nil, medicationsLocked: true))
+    _ = await lockedEngine.syncNow(now: fixture.now.addingTimeInterval(60))
+    #expect(try fixture.store.loadMedications()?.medications.count == 1)
+
+    // Revoked / empty HealthKit medications snapshot must overwrite cache so stale medications disappear.
+    let emptySnapshot = MedicationsSnapshot(updatedAt: fixture.now.addingTimeInterval(120), medications: [], recentDoses: [])
+    let revokedEngine = fixture.engine(FeatureReader(medications: emptySnapshot))
+    let outcome = await revokedEngine.syncNow(now: fixture.now.addingTimeInterval(120))
+    #expect(outcome.status.lastError == nil)
+    #expect(try fixture.store.loadMedications()?.medications.isEmpty == true)
 }

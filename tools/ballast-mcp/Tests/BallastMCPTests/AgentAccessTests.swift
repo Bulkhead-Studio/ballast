@@ -341,3 +341,57 @@ private struct AgentSession {
     _ = try router.updateConfig(.init(ballastMCPScope: false))
     #expect(try await client.names().isEmpty)
 }
+
+@Test func openMCPAccessTriggersPhoneSyncSurvivesExpiredGrantAndAllowsConditionsWithoutLegacyJournalScope() async throws {
+    let dir = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+    defer { try? FileManager.default.removeItem(at: dir) }
+    let store = CoordinatedContainerFileStore(rootURL: dir)
+    let router = BallastCommandRouter(store: store)
+    let owner = UUID()
+    var calendar = try store.loadTrainingCalendar() ?? TrainingCalendar()
+    calendar.ownerID = owner
+    // An expired legacy grant must NOT lock out single-switch open MCP access.
+    calendar.agentGrants = [
+        "coach": AgentGrant(
+            agentID: "coach",
+            capabilities: [.trainingRead],
+            expiresAt: Date().addingTimeInterval(-3600)
+        )
+    ]
+    try store.saveTrainingCalendar(calendar)
+
+    // Upgraded users with legacy journal: false must still be able to log condition episodes under Open MCP.
+    _ = try router.updateConfig(.init(
+        journalScope: false,
+        strengthScope: true,
+        ballastMCPScope: true,
+        macHealthBridgeScope: true,
+        openMCPAccessScope: true
+    ))
+    let coach = AgentSession(store, "coach", http: true)
+    let names = try await coach.names()
+    #expect(names.contains("log_condition_episode"))
+    #expect(names.contains("request_ballast_sync"))
+
+    _ = try await coach.call("log_condition_episode", [
+        "condition_name": .string("Seasonal Allergies"),
+        "kind": .string("allergy"),
+        "active": .bool(true),
+        "severity": .string("mild")
+    ])
+    #expect(try router.healthConditions().activeConditions.count == 1)
+
+    // Sync request under single-switch Open MCP (even from an unregistered client) must trigger needsAgentSync on the owner iPhone.
+    let fresh = AgentSession(store, "unregistered-client", http: true)
+    _ = try await fresh.call("request_ballast_sync", ["change_id": .string(UUID().uuidString)])
+    #expect(try router.needsAgentSync(deviceID: owner, now: Date().addingTimeInterval(1)))
+
+    // Empty conditions snapshot equality stays deterministic (no Date() drift) and optimistic replace rejects stale base.
+    #expect(HealthConditionsSnapshot.empty == HealthConditionsSnapshot.empty)
+    let current = try router.healthConditions()
+    let stale = HealthConditionsSnapshot.empty
+    #expect(throws: Error.self) {
+        try store.saveHealthConditions(stale, replacing: stale)
+    }
+    try store.saveHealthConditions(current, replacing: current)
+}

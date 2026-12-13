@@ -176,7 +176,14 @@ struct TrainSessionEditor: View {
     }
 
     var body: some View {
-        let title = isNew ? (draft.slot.isStrength ? "New Lift" : "New Run") : "Edit Session"
+        let newActivityTitle: String = switch draft.slot.activity {
+        case "cycling": "New Ride"
+        case "walking": "New Walk"
+        case "swimming": "New Swim"
+        case "running": "New Run"
+        default: draft.slot.isStrength ? "New Lift" : "New Workout"
+        }
+        let title = isNew ? newActivityTitle : "Edit Session"
         TrainEditorForm(state: state, title: title, revision: calendar.revision, canSave: ready,
                         library: library == calendar.strengthLibrary ? nil : library,
                         actions: { actions }, onSave: { onSave(draft.value) }) {

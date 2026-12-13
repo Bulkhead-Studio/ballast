@@ -171,7 +171,19 @@ struct LiftLogger: View {
             .sheet(item: $editing) { draft in
                 SetEditor(draft: draft, library: library,
                           suggestion: state.training.suggestion(for: draft.exercise, excluding: sessionID)) { action in
-                    try await state.performLift(.init(sessionID: sessionID, revision: draft.revision, action: action))
+                    let latestRev = state.training.revision
+                    let targetIntact: Bool = {
+                        guard let currentLog = state.training.entries.first(where: { $0.id == sessionID })?.lift else { return false }
+                        if let correcting = draft.correcting {
+                            return currentLog.rows.contains(where: { $0.id == correcting && $0.performance != nil })
+                        }
+                        if let position = draft.position {
+                            return currentLog.remaining.contains(where: { $0.id == position })
+                        }
+                        return currentLog.active
+                    }()
+                    let revToUse = targetIntact ? latestRev : draft.revision
+                    try await state.performLift(.init(sessionID: sessionID, revision: revToUse, action: action))
                 }
             }
             .sheet(item: $change) { draft in
@@ -213,6 +225,10 @@ struct LiftLogger: View {
             .padding(.horizontal, 12)
             .padding(.vertical, 6)
             .background(Color.primary.opacity(0.06), in: Capsule())
+        } else if recorder.isWatchEndedLocally(execution: log.id) {
+            Label("Saved on Apple Watch · Finish sets here", systemImage: "applewatch")
+                .font(.footnote)
+                .foregroundStyle(.secondary)
         } else if recorder.isWatchConnecting(execution: log.id) {
             Label("Connecting to Apple Watch…", systemImage: "applewatch")
                 .font(.footnote)
@@ -240,7 +256,7 @@ struct LiftLogger: View {
 
     private func context(_ next: LiftTarget, _ log: LiftRecord) -> some View {
         let e = next.exercise
-        let kind = log.pendingSetKind(for: next)
+        let display = log.display(for: next)
         let group = e.group.flatMap { $0.isEmpty ? nil : $0 }
         let cues = [
             e.seconds == nil && e.minReps != e.maxReps ? "\(e.minReps)–\(e.maxReps) reps" : nil,
@@ -250,7 +266,7 @@ struct LiftLogger: View {
         return VStack(alignment: .leading, spacing: 3) {
             HStack(spacing: 6) {
                 if group != nil { Label("Superset", systemImage: "link").font(.subheadline.weight(.semibold)) }
-                Text(next.setLabel(kind: kind)).font(.subheadline.weight(.semibold))
+                Text(display.label).font(.subheadline.weight(.semibold))
                 Spacer(minLength: 0)
                 if let rest = log.restSeconds(after: next), rest > 0 {
                     Label("\(rest)s", systemImage: "timer").font(.subheadline).foregroundStyle(.tint)
@@ -259,7 +275,7 @@ struct LiftLogger: View {
             if !cues.isEmpty {
                 Text(cues.joined(separator: " · ")).font(.footnote).foregroundStyle(.secondary)
             }
-            if kind != .warmup, let advice = state.training.suggestion(for: e, excluding: sessionID), advice.kind != .hold {
+            if display.kind != .warmup, let advice = state.training.suggestion(for: e, excluding: sessionID), advice.kind != .hold {
                 Text(advice.reason).font(.footnote).foregroundStyle(.secondary)
             }
         }.padding(.horizontal, 5).frame(minHeight: 44).contentShape(Rectangle())
@@ -278,20 +294,21 @@ struct LiftLogger: View {
             }
             do {
                 try await state.performLift(operation)
-                if close, let original, original.recordsHealth == true {
-                    if action == .discardEmpty {
-                        LiftHealthRecorder.shared.discard(original.id)
-                        state.notifyCompanionLiftEnded(execution: original.id, finishedAt: nil, discarded: true)
-                    } else if let end = log?.finishedAt {
-                        do {
-                            try await LiftHealthRecorder.shared.finish(original.id, at: end)
-                            state.notifyCompanionLiftEnded(execution: original.id, finishedAt: end, discarded: false)
-                        } catch {
-                            state.trainingError = "Sets saved. Check Apple Health before linking a workout."
+                if close, let original {
+                    let isDiscard = action == .discardEmpty
+                    let endDate = log?.finishedAt
+                    if original.recordsHealth == true {
+                        if isDiscard {
+                            LiftHealthRecorder.shared.discard(original.id)
+                        } else if let endDate {
+                            do {
+                                try await LiftHealthRecorder.shared.finish(original.id, at: endDate)
+                            } catch {
+                                state.trainingError = "Sets saved. Check Apple Health before linking a workout."
+                            }
                         }
                     }
-                } else if close, let original {
-                    state.notifyCompanionLiftEnded(execution: original.id, finishedAt: log?.finishedAt, discarded: action == .discardEmpty)
+                    state.notifyCompanionLiftEnded(execution: original.id, finishedAt: endDate, discarded: isDiscard)
                 }
                 if close { dismiss() }
             } catch { failure = error.localizedDescription }
@@ -318,24 +335,6 @@ extension SetPerformance {
     }
 }
 
-private extension LiftTarget {
-    func setLabel(kind: LiftSetKind) -> String {
-        switch kind {
-        case .warmup:
-            if isWarmup, let count = exercise.warmups?.count, count > 0 {
-                return "Warm-up \(round) of \(count)"
-            }
-            return "Warm-up"
-        case .failure:
-            return "Failure · Set \(round) of \(exercise.sets)"
-        case .dropSet:
-            return "Drop Set · Set \(round) of \(exercise.sets)"
-        case .normal:
-            return "Set \(round) of \(exercise.sets)"
-        }
-    }
-}
-
 private struct SetDraft: Identifiable {
     let id = UUID()
     let revision: Int
@@ -358,13 +357,26 @@ private struct SetDraft: Identifiable {
 }
 
 private struct SetEditor: View {
+    private enum Field: Hashable { case load(Int), count(Int) }
     @State var draft: SetDraft
+    @State private var loadTexts: [String]
+    @State private var countTexts: [String]
     let library: StrengthLibrary
     let suggestion: LiftSuggestion?
     let save: (LiftAction) async throws -> Void
     @Environment(\.dismiss) private var dismiss
+    @FocusState private var focusedField: Field?
     @State private var failure: String?
     @State private var busy = false
+
+    init(draft: SetDraft, library: StrengthLibrary, suggestion: LiftSuggestion?, save: @escaping (LiftAction) async throws -> Void) {
+        _draft = State(initialValue: draft)
+        _loadTexts = State(initialValue: draft.result.segments.map { $0.load?.formatted() ?? "" })
+        _countTexts = State(initialValue: draft.result.segments.map { "\($0.count)" })
+        self.library = library
+        self.suggestion = suggestion
+        self.save = save
+    }
 
     var body: some View {
         NavigationStack {
@@ -387,6 +399,8 @@ private struct SetEditor: View {
                             for i in draft.result.segments.indices {
                                 draft.result.segments[i].count = suggestion.count
                                 draft.result.segments[i].load = suggestion.load
+                                if loadTexts.indices.contains(i) { loadTexts[i] = suggestion.load?.formatted() ?? "" }
+                                if countTexts.indices.contains(i) { countTexts[i] = "\(suggestion.count)" }
                             }
                         }
                     }
@@ -400,19 +414,30 @@ private struct SetEditor: View {
                     }
                 }
                 ForEach(draft.result.segments.indices, id: \.self) { i in
-                    segment($draft.result.segments[i], number: i + 1)
+                    segment(index: i)
                 }
                 if draft.result.segments.count < 20, let last = draft.result.segments.last {
-                    Button("Add Drop Segment", systemImage: "plus") { draft.result.segments.append(last) }
+                    Button("Add Drop Segment", systemImage: "plus") {
+                        draft.result.segments.append(last)
+                        loadTexts.append(last.load?.formatted() ?? "")
+                        countTexts.append("\(last.count)")
+                    }
                 }
                 if let failure { Text(failure).foregroundStyle(.red) }
             }
+            .scrollDismissesKeyboard(.interactively)
             .navigationTitle(draft.correcting == nil ? "Adjust Set" : "Correct Set")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
+                ToolbarItemGroup(placement: .keyboard) {
+                    Spacer()
+                    Button("Done") { focusedField = nil }
+                }
                 ToolbarItem(placement: .cancellationAction) { Button("Cancel") { dismiss() } }
                 ToolbarItem(placement: .confirmationAction) {
                     Button(draft.correcting == nil ? "Log Set" : "Save") {
+                        focusedField = nil
+                        guard applyTextInputs() else { return }
                         busy = true
                         Task {
                             defer { busy = false }
@@ -431,9 +456,37 @@ private struct SetEditor: View {
         .interactiveDismissDisabled(busy)
     }
 
-    private func segment(_ value: Binding<SetSegment>, number: Int) -> some View {
+    private func applyTextInputs() -> Bool {
+        let isLoaded = library.variant(draft.exercise.variantID)?.kind != .bodyweight
+        for i in draft.result.segments.indices {
+            if isLoaded, loadTexts.indices.contains(i) {
+                let raw = loadTexts[i].trimmingCharacters(in: .whitespacesAndNewlines).replacingOccurrences(of: ",", with: ".")
+                if raw.isEmpty {
+                    draft.result.segments[i].load = nil
+                } else if let parsed = Double(raw) {
+                    draft.result.segments[i].load = parsed
+                } else {
+                    failure = "Enter a valid number for load."
+                    return false
+                }
+            }
+            if countTexts.indices.contains(i) {
+                let raw = countTexts[i].trimmingCharacters(in: .whitespacesAndNewlines)
+                guard let parsed = Int(raw) else {
+                    failure = "Enter a whole number for \(draft.exercise.seconds == nil ? "reps" : "seconds")."
+                    return false
+                }
+                draft.result.segments[i].count = parsed
+            }
+        }
+        failure = nil
+        return true
+    }
+
+    private func segment(index i: Int) -> some View {
         let exercise = draft.exercise
-        return Section("Segment \(number)") {
+        let value = $draft.result.segments[i]
+        return Section("Segment \(i + 1)") {
             if value.wrappedValue.side != nil {
                 Picker("Side", selection: value.side) {
                     Text("Left").tag(Optional(SetSegment.Side.left))
@@ -442,20 +495,34 @@ private struct SetEditor: View {
             }
             if library.variant(exercise.variantID)?.kind != .bodyweight {
                 LabeledContent("Load · \(exercise.unit) \(exercise.basis(library))") {
-                    TextField("Load", value: value.load, format: .number)
-                        .keyboardType(.decimalPad).multilineTextAlignment(.trailing)
+                    TextField("Load", text: Binding(
+                        get: { loadTexts.indices.contains(i) ? loadTexts[i] : "" },
+                        set: { if loadTexts.indices.contains(i) { loadTexts[i] = $0 } }
+                    ))
+                    .keyboardType(.decimalPad)
+                    .multilineTextAlignment(.trailing)
+                    .focused($focusedField, equals: .load(i))
                 }
             }
             LabeledContent(exercise.seconds == nil ? "Reps" : "Seconds") {
-                TextField("Completed", value: value.count, format: .number)
-                    .keyboardType(.numberPad).multilineTextAlignment(.trailing)
+                TextField("Completed", text: Binding(
+                    get: { countTexts.indices.contains(i) ? countTexts[i] : "" },
+                    set: { if countTexts.indices.contains(i) { countTexts[i] = $0 } }
+                ))
+                .keyboardType(.numberPad)
+                .multilineTextAlignment(.trailing)
+                .focused($focusedField, equals: .count(i))
             }
             if exercise.seconds == nil {
                 Stepper("Partial · \(value.wrappedValue.partials)", value: value.partials, in: 0...100)
                 Stepper("Missed · \(value.wrappedValue.misses)", value: value.misses, in: 0...100)
             }
             if draft.result.segments.count > 1 {
-                Button("Remove Segment", role: .destructive) { draft.result.segments.remove(at: number - 1) }
+                Button("Remove Segment", role: .destructive) {
+                    draft.result.segments.remove(at: i)
+                    if loadTexts.indices.contains(i) { loadTexts.remove(at: i) }
+                    if countTexts.indices.contains(i) { countTexts.remove(at: i) }
+                }
             }
         }
     }

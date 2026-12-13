@@ -10,7 +10,7 @@ public struct AgentActivity: Identifiable, Codable, Equatable, Sendable {
         case preferences = "set_ballast_config", refresh = "request_ballast_sync"
         case tags = "log_journal_entry", removeTags = "remove_journal_tags"
         case meal = "log_meal", cancelMeal = "cancel_meal", targets = "set_nutrition_targets"
-        case annotateWorkout = "annotate_workout"
+        case annotateWorkout = "annotate_workout", conditionEpisode = "log_condition_episode"
 
         // An older meal action must not hide the rest of the history or a pending refresh.
         public init(from decoder: Decoder) throws {
@@ -41,6 +41,7 @@ public struct AgentActivity: Identifiable, Codable, Equatable, Sendable {
             case .cancelMeal: "Meal cancellation requested"
             case .targets: "Nutrition targets submitted"
             case .annotateWorkout: "Workout notes updated"
+            case .conditionEpisode: "Medical condition updated"
             }
         }
     }
@@ -92,13 +93,45 @@ extension BallastCommandRouter {
     public func needsAgentSync(deviceID: UUID, now: Date = Date()) throws -> Bool {
         guard let config = try store.loadConfig(), config.aiEnabled else { return false }
         let calendar = try trainingCalendar()
-        guard calendar.ownerID == deviceID, let grants = calendar.agentGrants else { return false }
+        guard calendar.ownerID == deviceID else { return false }
         let started = try store.loadSyncStatus()?.lastSyncStartedAt ?? .distantPast
-        for (agent, grant) in grants where calendar.activeAgentGrant(agent, now: now)?.allows(.sync, now: now) == true {
-            guard config.permitsAgent(agent), agent != AgentGrant.builtInID || grant.provider == config.aiMode,
+        let explicitGrants = calendar.agentGrants ?? [:]
+        var explicitGrantIDs = Set<UUID>()
+        for (agent, grant) in explicitGrants {
+            explicitGrantIDs.insert(grant.id)
+            guard calendar.activeAgentGrant(agent, now: now)?.allows(.sync, now: now) == true,
+                  config.permitsAgent(agent), agent != AgentGrant.builtInID || grant.provider == config.aiMode,
                   grant.limited(to: config).allows(.sync, now: now),
                   let items = try? recentActivity(for: grant) else { continue }
             if items.contains(where: { $0.action == .refresh && $0.date > started && $0.date <= now }) { return true }
+        }
+        // Under single-switch Open MCP, clients use deterministic synthetic grant IDs outside calendar.agentGrants.
+        if config.scopes.ballastMCP && config.scopes.openMCPAccess &&
+            AgentGrant.openMCP(agentID: "open").limited(to: config).allows(.sync, now: now) {
+            let activityDir = store.rootURL.appendingPathComponent("config/agent-activity", isDirectory: true)
+            if FileManager.default.fileExists(atPath: activityDir.path),
+               let files = try? FileManager.default.contentsOfDirectory(at: activityDir, includingPropertiesForKeys: nil) {
+                let decoder = BulkheadHealthCodec.makeDecoder()
+                for file in files {
+                    let name = file.lastPathComponent
+                    let targetURL: URL
+                    let stem: String
+                    if name.hasPrefix(".") && name.hasSuffix(".json.icloud") {
+                        let jsonName = String(name.dropFirst().dropLast(".icloud".count))
+                        targetURL = activityDir.appendingPathComponent(jsonName)
+                        stem = String(jsonName.dropLast(".json".count))
+                    } else if file.pathExtension.lowercased() == "json" {
+                        targetURL = file
+                        stem = file.deletingPathExtension().lastPathComponent
+                    } else {
+                        continue
+                    }
+                    if let fileGrantID = UUID(uuidString: stem), explicitGrantIDs.contains(fileGrantID) { continue }
+                    guard let data = try? trainingFiles.readData(from: targetURL),
+                          let items = try? decoder.decode([AgentActivity].self, from: data) else { continue }
+                    if items.contains(where: { $0.action == .refresh && $0.date > started && $0.date <= now }) { return true }
+                }
+            }
         }
         return false
     }

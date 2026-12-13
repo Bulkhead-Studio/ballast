@@ -15,6 +15,7 @@ struct WorkoutRow: View {
     var onEditNotes: (() -> Void)? = nil
 
     @Environment(\.dynamicTypeSize) private var textSize
+    @Environment(\.colorScheme) private var colorScheme
 
     private var descriptor: WorkoutActivityDescriptor {
         WorkoutActivityCatalog.descriptor(for: workout.activityType)
@@ -50,7 +51,7 @@ struct WorkoutRow: View {
                 HStack(spacing: 10) {
                     Image(systemName: trainingIcon(for: workout.activityType))
                         .font(.title3)
-                        .foregroundStyle(BulkheadPalette.gaugeEmerald)
+                        .foregroundStyle(BallastInk.emerald(for: colorScheme))
                         .frame(width: 25)
                     VStack(alignment: .leading, spacing: 4) {
                         HStack(alignment: .firstTextBaseline) {
@@ -122,7 +123,7 @@ struct WorkoutRow: View {
                         if !supplement.tags.isEmpty {
                             Text(supplement.tags.map { "#\($0)" }.joined(separator: " "))
                                 .font(.caption2.weight(.medium))
-                                .foregroundStyle(BulkheadPalette.marineBrass)
+                                .foregroundStyle(BallastInk.amber(for: colorScheme))
                         }
                     }
 
@@ -153,7 +154,7 @@ struct WorkoutRow: View {
                                 if let pace = seg.paceSecondsPerKilometer {
                                     Text(formatPace(pace))
                                         .font(.caption2.monospacedDigit())
-                                        .foregroundStyle(BulkheadPalette.gaugeEmerald)
+                                        .foregroundStyle(BallastInk.emerald(for: colorScheme))
                                 }
                             }
                         }
@@ -197,10 +198,10 @@ struct WorkoutRow: View {
 
     private func zoneColor(_ zone: Int) -> Color {
         switch zone {
-        case 1: .cyan
-        case 2: BulkheadPalette.gaugeEmerald
-        case 3: .yellow
-        case 4: BulkheadPalette.marineBrass
+        case 1: colorScheme == .dark ? .cyan : Color(red: 0.06, green: 0.44, blue: 0.66)
+        case 2: BallastInk.emerald(for: colorScheme)
+        case 3: colorScheme == .dark ? .yellow : Color(red: 0.62, green: 0.45, blue: 0.04)
+        case 4: BallastInk.amber(for: colorScheme)
         default: .red
         }
     }

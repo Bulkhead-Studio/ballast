@@ -850,8 +850,15 @@ public final class LiveHealthKitDataSource: HealthKitDataSource, @unchecked Send
         guard #available(iOS 26.0, macOS 26.0, watchOS 26.0, *) else { return nil }
 
         guard features.recovery else { return nil }
-        let annotatedDescriptor = HKUserAnnotatedMedicationQueryDescriptor()
-        let annotated = (try? await annotatedDescriptor.result(for: store)) ?? []
+        let annotated: [HKUserAnnotatedMedication]
+        do {
+            let annotatedDescriptor = HKUserAnnotatedMedicationQueryDescriptor()
+            annotated = try await annotatedDescriptor.result(for: store)
+        } catch {
+            if HealthDeltaSyncEngine.isDatabaseInaccessibleError(error) { throw error }
+            // Revoked or undetermined authorization returns an empty snapshot so stale cached meds are purged.
+            return MedicationsSnapshot(updatedAt: referenceDate, medications: [], recentDoses: [])
+        }
         var nameByConcept: [HKHealthConceptIdentifier: String] = [:]
         let medRecords: [MedicationRecord] = annotated.map { item in
             let display = item.medication.displayText
@@ -876,7 +883,13 @@ public final class LiveHealthKitDataSource: HealthKitDataSource, @unchecked Send
             sortDescriptors: [SortDescriptor(\.startDate, order: .reverse)],
             limit: 250
         )
-        let rawDoses = ((try? await doseDescriptor.result(for: store)) ?? []).compactMap { $0 as? HKMedicationDoseEvent }
+        let rawDoses: [HKMedicationDoseEvent]
+        do {
+            rawDoses = (try await doseDescriptor.result(for: store)).compactMap { $0 as? HKMedicationDoseEvent }
+        } catch {
+            if HealthDeltaSyncEngine.isDatabaseInaccessibleError(error) { throw error }
+            rawDoses = []
+        }
         let doseRecords: [MedicationDoseRecord] = rawDoses.map { dose in
             let medName = nameByConcept[dose.medicationConceptIdentifier] ?? "Medication"
             return MedicationDoseRecord(
@@ -891,7 +904,6 @@ public final class LiveHealthKitDataSource: HealthKitDataSource, @unchecked Send
             )
         }
 
-        guard !medRecords.isEmpty || !doseRecords.isEmpty else { return nil }
         return MedicationsSnapshot(
             updatedAt: referenceDate,
             medications: medRecords,

@@ -115,9 +115,11 @@ public struct HealthConditionsSnapshot: Codable, Equatable, Sendable {
         conditions.filter(\.isActiveEpisode)
     }
 
+    public static let empty = HealthConditionsSnapshot(updatedAt: .distantPast, conditions: [])
+
     public init(
         schemaVersion: Int = BulkheadContainerLayout.schemaVersion,
-        updatedAt: Date = Date(),
+        updatedAt: Date = .distantPast,
         conditions: [HealthCondition] = []
     ) {
         self.schemaVersion = schemaVersion
@@ -128,7 +130,7 @@ public struct HealthConditionsSnapshot: Codable, Equatable, Sendable {
     public init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
         schemaVersion = try c.decodeIfPresent(Int.self, forKey: .schemaVersion) ?? BulkheadContainerLayout.schemaVersion
-        updatedAt = try c.decodeIfPresent(Date.self, forKey: .updatedAt) ?? Date()
+        updatedAt = try c.decodeIfPresent(Date.self, forKey: .updatedAt) ?? .distantPast
         conditions = try c.decodeIfPresent([HealthCondition].self, forKey: .conditions) ?? []
     }
 }

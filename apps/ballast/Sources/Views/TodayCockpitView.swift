@@ -21,6 +21,7 @@ extension HealthMonitorReport {
 struct TodayCockpitView: View {
     @Bindable var state: BallastAppState
     @Environment(\.dynamicTypeSize) private var textSize
+    @Environment(\.colorScheme) private var scheme
     @ScaledMetric(relativeTo: .largeTitle) private var horizonSize: CGFloat = 222
     @State private var scrollOffset: CGFloat = 0
 
@@ -67,9 +68,12 @@ struct TodayCockpitView: View {
 
             ScrollView {
                 VStack(spacing: 16) {
-                    if state.isSyncing {
-                        SyncStatusPill(text: "Syncing Apple Health…")
+                    Group {
+                        if state.isSyncing {
+                            SyncStatusPill(text: "Syncing Apple Health…")
+                        }
                     }
+                    .animation(.snappy, value: state.isSyncing)
 
                     Button {
                         state.sheet = .daily(.recovery)
@@ -275,8 +279,8 @@ struct TodayCockpitView: View {
     }
 
     private func stressColor(_ score: Int) -> Color {
-        if score < 35 { return BulkheadPalette.gaugeEmerald }
-        if score < 65 { return BulkheadPalette.marineBrass }
+        if score < 35 { return BallastInk.emerald(for: scheme) }
+        if score < 65 { return BallastInk.amber(for: scheme) }
         return .orange
     }
 
@@ -564,8 +568,8 @@ struct TodayCockpitView: View {
 
     private func monitorColor(_ status: HealthMonitorStatus) -> Color {
         switch status {
-        case .nominal: BulkheadPalette.gaugeEmerald
-        case .watch: BulkheadPalette.marineBrass
+        case .nominal: BallastInk.emerald(for: scheme)
+        case .watch: BallastInk.amber(for: scheme)
         case .alert: .red
         }
     }

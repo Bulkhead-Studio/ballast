@@ -75,15 +75,6 @@ import BulkheadHealth
     #expect(nominal.vitalsTitle == "2 of 2 in range")
 }
 
-@Test func commonHabitsKeepStableOrderWhileCheckingIn() {
-    let yesterday = JournalEntry(day: "2026-12-10", tags: [JournalTagEntry(tag: "travel")])
-    let current = JournalEntry(day: "2026-12-11", tags: [JournalTagEntry(tag: "sauna")])
-    let ranked = HabitPreset.ranked(by: [current, yesterday], today: current.day)
-    #expect(ranked.first?.tag == "travel")
-    #expect(ranked.map(\.tag) == HabitPreset.ranked(by: [yesterday], today: current.day).map(\.tag))
-    #expect(Set(ranked.map(\.tag)).count == 12)
-}
-
 @MainActor @Test func aHabitAloneDoesNotReplaceHealthOnboardingWithAnEstimatedScore() {
     let state = BallastAppState()
     let day = "2026-12-12"
@@ -121,13 +112,6 @@ import BulkheadHealth
     #expect(BallastHealthKitPermissions.readTypes(for: points).isEmpty)
     #expect(BallastFeatures(recovery: false, strength: false, running: true).tabs() == [.train])
     #expect(BallastFeatures(recovery: true, strength: true, running: true, scale: true, nutrition: .points).tabs() == [.today, .train, .weight, .biology, .nutrition])
-}
-
-@MainActor @Test func unrecognizedJournalInputIsReportedToTheEditor() async {
-    let state = BallastAppState()
-    await #expect(throws: BallastCommandError.emptyTags) {
-        try await state.logJournalQuickInput(String(repeating: "z", count: 40))
-    }
 }
 
 @Test func timedRunsPrecedeFlexibleSlotsAndRespectManualOrder() {
@@ -198,20 +182,6 @@ import BulkheadHealth
     #expect(state.trendsReport?.daysRequested == 60)
 }
 
-@MainActor @Test func savedHabitsCannotBeToggledBeforeTheJournalLoads() async throws {
-    let directory = FileManager.default.temporaryDirectory.appending(path: UUID().uuidString)
-    defer { try? FileManager.default.removeItem(at: directory) }
-    let state = BallastAppState(resolved: (directory, false))
-    let router = state.commandRouter
-    _ = try router.logJournalEntry(tags: [.init(tag: "caffeine")])
-    #expect(!state.canEditHabits)
-    await #expect(throws: CocoaError.self) { try await state.toggleJournalTag("caffeine") }
-    #expect(try router.journalEntries(days: 1).first?.tags.map(\.tag) == ["caffeine"])
-    await state.loadJournal()
-    #expect(state.canEditHabits)
-    #expect(state.journalEntries.first?.tags.map(\.tag) == ["caffeine"])
-}
-
 @MainActor @Test func liftTableKeepsSlotStableIdentityAndRenumbersWorkingSetsAroundWarmups() async throws {
     let directory = FileManager.default.temporaryDirectory.appending(path: UUID().uuidString)
     defer { try? FileManager.default.removeItem(at: directory) }
@@ -267,4 +237,17 @@ import BulkheadHealth
     let encoded = try JSONEncoder().encode(LiftMirrorPacket.snapshot(live))
     let decoded = try JSONDecoder().decode(LiftMirrorPacket.self, from: encoded)
     #expect(decoded == .snapshot(live))
+
+    // Idempotent Watch command packets and bounded endedCompanions round-trip cleanly.
+    let commandID = UUID()
+    let logPacket = LiftMirrorPacket.logCurrentSet(execution: live.executionID, targetID: nextTarget.id, commandID: commandID)
+    #expect(try JSONDecoder().decode(LiftMirrorPacket.self, from: JSONEncoder().encode(logPacket)) == logPacket)
+
+    let ended = (0..<12).map { i in
+        CompanionOutcome(execution: UUID(), finishedAt: Date(timeIntervalSince1970: Double(1_800_000_000 + i)), discarded: i.isMultiple(of: 2))
+    }
+    let report = PhoneReport(offer: nil, released: nil, liveLift: live, endedCompanions: ended)
+    #expect(report.endedCompanions?.count == 8)
+    let roundTripped = try JSONDecoder().decode(PhoneReport.self, from: JSONEncoder().encode(report))
+    #expect(roundTripped.endedCompanions == Array(ended.suffix(8)))
 }

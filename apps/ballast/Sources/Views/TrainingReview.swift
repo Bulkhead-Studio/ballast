@@ -132,21 +132,6 @@ struct TrainingReviewSheet: View {
         }
     }
 
-    @ViewBuilder private var permissions: some View {
-        Section {
-            NavigationLink("Agents") { AgentAccessView(state: state) }
-            if let grant = state.training.grant {
-                let name = state.training.visiblePrograms(for: state.features).first { $0.id == grant.programID }?.name ?? "this programme"
-                Text("\(grant.agentID) can apply existing queued edits in \(name) through \(grant.throughDay).")
-                Button("Revoke Access", role: .destructive) { perform { try await state.changeDelegation(nil) } }
-            }
-        } header: {
-            Text("Programme Delegation")
-        } footer: {
-            Text("Use Agents for automatic changes across programmes. Pinned workouts always stay protected.")
-        }
-    }
-
     private func perform(_ operation: @escaping @MainActor () async throws -> Void) {
         guard !busy else { return }
         busy = true

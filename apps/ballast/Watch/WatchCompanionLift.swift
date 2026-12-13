@@ -14,6 +14,7 @@ final class WatchCompanionLift: NSObject, HKWorkoutSessionDelegate, HKLiveWorkou
         var execution: UUID?
         var startedAt: Date
         var saving: Bool
+        var retiredExecutions: [UUID]?
     }
 
     private let store = HKHealthStore()
@@ -21,31 +22,50 @@ final class WatchCompanionLift: NSObject, HKWorkoutSessionDelegate, HKLiveWorkou
     private var session: HKWorkoutSession?
     private var attachedMetadataExecution: UUID?
     private var persisted: PersistedState?
+    private var retiredExecutions: [UUID] = []
     private var sendingMetrics = false
     private var finishing = false
+    private var debounceTask: Task<Void, Never>?
 
     private(set) var active = false
     private(set) var recordingHealth = false
     private(set) var liveLift: PhoneLiveLift?
     private(set) var bpm: Double?
     private(set) var activeKcal: Double?
+    private(set) var commandInFlight = false
     var message: String?
 
     var sendViaLink: ((LiftMirrorPacket) -> Void)?
+    var onHealthUnavailable: ((UUID?) -> Void)?
+    var onEndedLocally: ((UUID?) -> Void)?
+
+    func isRetired(_ execution: UUID) -> Bool {
+        retiredExecutions.contains(execution)
+    }
 
     func startFromPhone(configuration: HKWorkoutConfiguration, currentSnapshot: PhoneLiveLift?) async {
+        loadRetiredIfNeeded()
+        // If an older session is still open for a different execution, close it cleanly first.
+        if let existing = session,
+           let incomingExec = currentSnapshot?.execution,
+           let openExec = attachedMetadataExecution ?? persisted?.execution,
+           openExec != incomingExec {
+            await finishSession(execution: openExec, at: Date(), allowUnbound: false)
+        }
+
         active = true
-        if let currentSnapshot {
+        if let currentSnapshot, !isRetired(currentSnapshot.execution) {
             liveLift = currentSnapshot
         }
         if let existing = session {
-            // Already running a companion workout; ensure metadata and mirror stay fresh.
             if let exec = liveLift?.execution {
                 await attachMetadataIfNeeded(execution: exec, builder: existing.associatedWorkoutBuilder())
             }
             sendMetrics()
             return
         }
+
+        var createdSession: HKWorkoutSession?
         do {
             guard HKHealthStore.isHealthDataAvailable() else { throw CocoaError(.featureUnsupported) }
             let workoutType = HKObjectType.workoutType()
@@ -60,8 +80,14 @@ final class WatchCompanionLift: NSObject, HKWorkoutSessionDelegate, HKLiveWorkou
             }
 
             let workout = try HKWorkoutSession(healthStore: store, configuration: configuration)
+            createdSession = workout
             let startDate = liveLift?.startedAt ?? Date()
-            try persist(PersistedState(execution: liveLift?.execution, startedAt: startDate, saving: false))
+            try persist(PersistedState(
+                execution: liveLift?.execution,
+                startedAt: startDate,
+                saving: false,
+                retiredExecutions: retiredExecutions
+            ))
 
             session = workout
             recordingHealth = true
@@ -78,32 +104,44 @@ final class WatchCompanionLift: NSObject, HKWorkoutSessionDelegate, HKLiveWorkou
             if let exec = liveLift?.execution {
                 await attachMetadataIfNeeded(execution: exec, builder: builder)
             }
-            try? await workout.startMirroringToCompanionDevice()
+            try await workout.startMirroringToCompanionDevice()
             WKInterfaceDevice.current().play(.start)
             updateMetrics(from: builder)
         } catch {
+            if let createdSession {
+                createdSession.end()
+                createdSession.associatedWorkoutBuilder().discardWorkout()
+            }
             recordingHealth = false
             session = nil
-            removePersisted()
-            // Tell iPhone so it can fall back to local HealthKit recording while Watch still mirrors set UI.
-            sendViaLink?(.healthUnavailable(execution: liveLift?.execution))
+            clearActivePersistencePreservingRetired()
+            let exec = liveLift?.execution
+            sendViaLink?(.healthUnavailable(execution: exec))
+            onHealthUnavailable?(exec)
         }
     }
 
     func recover() async {
+        loadRetiredIfNeeded()
         guard session == nil, FileManager.default.fileExists(atPath: url.path) else { return }
         do {
             let saved = try JSONDecoder().decode(PersistedState.self, from: Data(contentsOf: url))
+            if let savedRetired = saved.retiredExecutions {
+                mergeRetired(savedRetired)
+            }
+            // Only an entry with startedAt != .distantPast represents an active workout (retired-only file has distantPast).
+            guard saved.startedAt != .distantPast else { return }
             guard let workout = try await store.recoverActiveWorkoutSession(),
                   workout.workoutConfiguration.activityType == .traditionalStrengthTraining ||
                   workout.workoutConfiguration.activityType == .functionalStrengthTraining else {
-                removePersisted()
+                clearActivePersistencePreservingRetired()
                 return
             }
             if saved.saving {
                 workout.end()
                 workout.associatedWorkoutBuilder().discardWorkout()
-                removePersisted()
+                if let exec = saved.execution { rememberRetired(exec) }
+                clearActivePersistencePreservingRetired()
                 return
             }
             persisted = saved
@@ -117,98 +155,183 @@ final class WatchCompanionLift: NSObject, HKWorkoutSessionDelegate, HKLiveWorkou
             try? await workout.startMirroringToCompanionDevice()
             updateMetrics(from: builder)
         } catch {
-            removePersisted()
+            // Preserve CompanionLift.json on transient recovery failure (e.g., locked Watch).
         }
     }
 
     func applySnapshot(_ lift: PhoneLiveLift) async {
+        loadRetiredIfNeeded()
+        guard !isRetired(lift.execution) else { return }
+        // If an older session is open for a different lift execution, save it cleanly before accepting the new lift.
+        if let openExec = attachedMetadataExecution ?? persisted?.execution,
+           openExec != lift.execution,
+           session != nil {
+            await finishSession(execution: openExec, at: Date(), allowUnbound: false)
+        }
         liveLift = lift
         active = true
+        commandInFlight = false
+        debounceTask?.cancel()
+        debounceTask = nil
         if let workout = session {
             await attachMetadataIfNeeded(execution: lift.execution, builder: workout.associatedWorkoutBuilder())
             sendMetrics()
         }
     }
 
-    func finishFromPhone(execution: UUID, at date: Date) async {
-        guard !finishing else { return }
-        if let currentExec = liveLift?.execution ?? persisted?.execution, currentExec != execution {
-            return
+    func applyOutcome(_ outcome: CompanionOutcome) async {
+        loadRetiredIfNeeded()
+        if isRetired(outcome.execution) { return }
+        if outcome.discarded {
+            discardFromPhone(execution: outcome.execution)
+        } else {
+            await finishFromPhone(execution: outcome.execution, at: outcome.finishedAt ?? Date())
         }
-        await finishSession(execution: execution, at: date)
     }
 
-    func discardFromPhone(execution: UUID) {
-        if let currentExec = liveLift?.execution ?? persisted?.execution, currentExec != execution {
-            return
+    func finishFromPhone(execution: UUID?, at date: Date) async {
+        guard !finishing else { return }
+        if let execution, isRetired(execution) { return }
+        let currentExec = liveLift?.execution ?? attachedMetadataExecution ?? persisted?.execution
+        if let execution {
+            if let currentExec, currentExec != execution { return }
+            if currentExec == nil {
+                // Never let a stale prior-lift completion kill a newly started unbound Watch session.
+                if let startedAt = persisted?.startedAt, date < startedAt {
+                    rememberRetired(execution)
+                    return
+                }
+                guard session != nil else {
+                    rememberRetired(execution)
+                    return
+                }
+            }
         }
+        await finishSession(execution: execution ?? currentExec, at: date, allowUnbound: false)
+    }
+
+    func discardFromPhone(execution: UUID?) {
+        if let execution, isRetired(execution) { return }
+        let currentExec = liveLift?.execution ?? attachedMetadataExecution ?? persisted?.execution
+        if let execution {
+            if let currentExec, currentExec != execution { return }
+            if currentExec == nil && session == nil {
+                rememberRetired(execution)
+                return
+            }
+        }
+        if let exec = execution ?? currentExec { rememberRetired(exec) }
         discardSession()
     }
 
     func endLocallyOnWatch() async {
         guard !finishing else { return }
-        await finishSession(execution: liveLift?.execution ?? persisted?.execution, at: Date())
+        let exec = liveLift?.execution ?? attachedMetadataExecution ?? persisted?.execution
+        if let exec { rememberRetired(exec) }
+        await finishSession(execution: exec, at: Date(), allowUnbound: true)
+        sendViaLink?(.watchEndedLocally(execution: exec))
+        onEndedLocally?(exec)
     }
 
     func logCurrentSet() {
-        guard let lift = liveLift, let targetID = lift.targetID else { return }
+        guard !commandInFlight, let lift = liveLift, let targetID = lift.targetID else { return }
+        beginCommandDebounce()
         WKInterfaceDevice.current().play(.click)
-        sendCommand(.logCurrentSet(execution: lift.execution, targetID: targetID))
+        sendCommand(.logCurrentSet(execution: lift.execution, targetID: targetID, commandID: UUID()))
     }
 
     func skipCurrentSet() {
-        guard let lift = liveLift, let targetID = lift.targetID else { return }
+        guard !commandInFlight, let lift = liveLift, let targetID = lift.targetID else { return }
+        beginCommandDebounce()
         WKInterfaceDevice.current().play(.directionDown)
-        sendCommand(.skipCurrentSet(execution: lift.execution, targetID: targetID))
+        sendCommand(.skipCurrentSet(execution: lift.execution, targetID: targetID, commandID: UUID()))
     }
 
     func endRest() {
         guard let lift = liveLift else { return }
         WKInterfaceDevice.current().play(.click)
-        sendCommand(.endRest(execution: lift.execution))
+        sendCommand(.endRest(execution: lift.execution, commandID: UUID(), restUntil: lift.restUntil))
+    }
+
+    private func beginCommandDebounce() {
+        commandInFlight = true
+        debounceTask?.cancel()
+        debounceTask = Task { @MainActor [weak self] in
+            try? await Task.sleep(for: .seconds(1.5))
+            if !Task.isCancelled { self?.commandInFlight = false }
+        }
     }
 
     private func sendCommand(_ packet: LiftMirrorPacket) {
-        sendViaLink?(packet)
-        guard let session, let data = try? JSONEncoder().encode(packet), data.count < 16_384 else { return }
-        Task { try? await session.sendToRemoteWorkoutSession(data: data) }
-    }
-
-    private func attachMetadataIfNeeded(execution: UUID, builder: HKLiveWorkoutBuilder) async {
-        guard attachedMetadataExecution != execution else { return }
-        attachedMetadataExecution = execution
-        if var state = persisted {
-            state.execution = execution
-            try? persist(state)
+        if let session, let data = try? JSONEncoder().encode(packet), data.count < 16_384 {
+            Task { @MainActor [weak self] in
+                do {
+                    try await session.sendToRemoteWorkoutSession(data: data)
+                } catch {
+                    self?.sendViaLink?(packet)
+                }
+            }
+        } else {
+            sendViaLink?(packet)
         }
-        try? await builder.addMetadata(StrengthWorkoutMetadataSeam(externalUUID: execution).healthKitMetadataDictionary())
     }
 
-    private func finishSession(execution: UUID?, at date: Date) async {
+    @discardableResult
+    private func attachMetadataIfNeeded(execution: UUID, builder: HKLiveWorkoutBuilder) async -> Bool {
+        if attachedMetadataExecution == execution { return true }
+        do {
+            try await builder.addMetadata(StrengthWorkoutMetadataSeam(externalUUID: execution).healthKitMetadataDictionary())
+            attachedMetadataExecution = execution
+            if var state = persisted {
+                state.execution = execution
+                state.retiredExecutions = retiredExecutions
+                try? persist(state)
+            }
+            return true
+        } catch {
+            return false
+        }
+    }
+
+    private func finishSession(execution: UUID?, at date: Date, allowUnbound: Bool) async {
         finishing = true
         defer { finishing = false }
+        if let execution { rememberRetired(execution) }
         guard let workout = session else {
-            clearAll()
+            clearActiveState()
             return
         }
         let builder = workout.associatedWorkoutBuilder()
+        var metadataAttached = false
         if let execution {
-            await attachMetadataIfNeeded(execution: execution, builder: builder)
+            metadataAttached = await attachMetadataIfNeeded(execution: execution, builder: builder)
+        }
+        // Preserve 1:1 Apple Health identity invariant: never finish an unlinked phone-initiated session
+        // unless the user explicitly ended locally on Watch without an execution ID.
+        if !metadataAttached && !allowUnbound {
+            session = nil
+            workout.end()
+            builder.discardWorkout()
+            message = "Workout wasn’t linked to iPhone, so Watch discarded the duplicate recording. Your sets are saved on iPhone."
+            clearActiveState()
+            return
         }
         if var state = persisted {
             state.saving = true
+            state.retiredExecutions = retiredExecutions
             try? persist(state)
         }
         session = nil
         workout.end()
         do {
-            try await builder.endCollection(at: date)
-            _ = try await builder.finishWorkout()
+            let safeEnd = max(date, persisted?.startedAt ?? date)
+            try await builder.endCollection(at: safeEnd)
+            guard try await builder.finishWorkout() != nil else { throw CocoaError(.fileWriteUnknown) }
             WKInterfaceDevice.current().play(.success)
         } catch {
             message = "Check Apple Health. Ballast won’t save this workout twice."
         }
-        clearAll()
+        clearActiveState()
     }
 
     private func discardSession() {
@@ -217,10 +340,13 @@ final class WatchCompanionLift: NSObject, HKWorkoutSessionDelegate, HKLiveWorkou
             workout.end()
             workout.associatedWorkoutBuilder().discardWorkout()
         }
-        clearAll()
+        clearActiveState()
     }
 
-    private func clearAll() {
+    private func clearActiveState() {
+        debounceTask?.cancel()
+        debounceTask = nil
+        commandInFlight = false
         session = nil
         attachedMetadataExecution = nil
         persisted = nil
@@ -229,7 +355,29 @@ final class WatchCompanionLift: NSObject, HKWorkoutSessionDelegate, HKLiveWorkou
         liveLift = nil
         bpm = nil
         activeKcal = nil
-        removePersisted()
+        clearActivePersistencePreservingRetired()
+    }
+
+    private func loadRetiredIfNeeded() {
+        guard retiredExecutions.isEmpty,
+              FileManager.default.fileExists(atPath: url.path),
+              let data = try? Data(contentsOf: url),
+              let saved = try? JSONDecoder().decode(PersistedState.self, from: data),
+              let savedRetired = saved.retiredExecutions else { return }
+        mergeRetired(savedRetired)
+    }
+
+    private func rememberRetired(_ id: UUID) {
+        if !retiredExecutions.contains(id) {
+            retiredExecutions.append(id)
+            if retiredExecutions.count > 64 {
+                retiredExecutions = Array(retiredExecutions.suffix(64))
+            }
+        }
+    }
+
+    private func mergeRetired(_ incoming: [UUID]) {
+        for id in incoming { rememberRetired(id) }
     }
 
     private func persist(_ state: PersistedState) throws {
@@ -238,8 +386,14 @@ final class WatchCompanionLift: NSObject, HKWorkoutSessionDelegate, HKLiveWorkou
         persisted = state
     }
 
-    private func removePersisted() {
-        try? FileManager.default.removeItem(at: url)
+    private func clearActivePersistencePreservingRetired() {
+        if retiredExecutions.isEmpty {
+            try? FileManager.default.removeItem(at: url)
+        } else {
+            let tombstone = PersistedState(execution: nil, startedAt: .distantPast, saving: false, retiredExecutions: retiredExecutions)
+            try? persist(tombstone)
+            persisted = nil
+        }
     }
 
     private func updateMetrics(from builder: HKLiveWorkoutBuilder) {
@@ -279,18 +433,23 @@ final class WatchCompanionLift: NSObject, HKWorkoutSessionDelegate, HKLiveWorkou
     }
 
     nonisolated func workoutSession(_ workoutSession: HKWorkoutSession, didReceiveDataFromRemoteWorkoutSession data: [Data]) {
-        guard let latest = data.last, latest.count < 16_384,
-              let packet = try? JSONDecoder().decode(LiftMirrorPacket.self, from: latest) else { return }
+        let packets = data.compactMap { chunk -> LiftMirrorPacket? in
+            guard chunk.count < 16_384 else { return nil }
+            return try? JSONDecoder().decode(LiftMirrorPacket.self, from: chunk)
+        }
+        guard !packets.isEmpty else { return }
         Task { @MainActor in
-            switch packet {
-            case .snapshot(let lift):
-                await self.applySnapshot(lift)
-            case .finish(let exec, let end):
-                await self.finishFromPhone(execution: exec, at: end)
-            case .discard(let exec):
-                self.discardFromPhone(execution: exec)
-            default:
-                break
+            for packet in packets {
+                switch packet {
+                case .snapshot(let lift):
+                    await self.applySnapshot(lift)
+                case .finish(let exec, let end):
+                    await self.finishFromPhone(execution: exec, at: end)
+                case .discard(let exec):
+                    self.discardFromPhone(execution: exec)
+                default:
+                    break
+                }
             }
         }
     }
@@ -300,7 +459,7 @@ final class WatchCompanionLift: NSObject, HKWorkoutSessionDelegate, HKLiveWorkou
         Task { @MainActor in
             guard self.session === workoutSession else { return }
             if toState == .ended && !self.finishing {
-                self.clearAll()
+                self.clearActiveState()
             }
         }
     }
@@ -310,7 +469,7 @@ final class WatchCompanionLift: NSObject, HKWorkoutSessionDelegate, HKLiveWorkou
             guard self.session === workoutSession else { return }
             self.recordingHealth = false
             self.session = nil
-            self.removePersisted()
+            self.clearActivePersistencePreservingRetired()
         }
     }
 }
@@ -393,11 +552,13 @@ struct WatchCompanionLiftView: View {
                         }
                         .buttonStyle(.borderedProminent)
                         .tint(.mint)
+                        .disabled(companion.commandInFlight)
 
                         Button("Skip Set", systemImage: "forward.end") {
                             companion.skipCurrentSet()
                         }
                         .font(.footnote)
+                        .disabled(companion.commandInFlight)
                     } else {
                         Image(systemName: "checkmark.circle.fill")
                             .font(.title2)

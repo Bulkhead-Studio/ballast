@@ -31,7 +31,7 @@ final class BallastAppState {
     func openActiveLift(_ sessionID: UUID) {
         presentedLift = PresentedLift(id: sessionID)
     }
-    private var lastEndedCompanion: (execution: UUID, finishedAt: Date?, discarded: Bool)?
+    private var endedCompanionHistory: [CompanionOutcome] = []
     var config = BallastConfig() {
         didSet {
             if !tabs.contains(selectedTab) { selectedTab = tabs.first ?? .today }
@@ -67,14 +67,13 @@ final class BallastAppState {
             cockpit.stress != nil || cockpit.strain.workoutCount > 0
     }
 
-    // Cockpit, Trends, Journal & Bounded AI Telemetry
+    // Cockpit, Trends, Conditions & Bounded Telemetry
     var cockpit: BallastCockpitSnapshot?
     var recoveryExplanation: RecoveryExplanation?
     var trendsReport: BallastTrendsReport?
-    var conditionsSnapshot: HealthConditionsSnapshot = HealthConditionsSnapshot()
-    var journalEntries: [JournalEntry] = []
-    var journalImpacts: [JournalTagImpact] = []
-    var weightTagImpacts: [WeightTagImpact] = []
+    var trainACWR: EWMAACWRAssessment?
+    var trainPersonalRecords: [CardioPersonalRecord] = []
+    var conditionsSnapshot: HealthConditionsSnapshot = .empty
     var morningBrief: BallastMorningBrief?
     var syncStatus: SyncStatusRecord = SyncStatusRecord()
     var recentWorkouts: [WorkoutDeltaRecord] = []
@@ -83,12 +82,7 @@ final class BallastAppState {
     private(set) var hrvHistory: [Double?] = []
     private(set) var restingHistory: [Double?] = []
     private(set) var reportRevision = 0
-    private(set) var journalReadError: String?
-    private var entriesRevision: Int?
-    var canEditHabits: Bool { entriesRevision == reportRevision && features.recovery && config.scopes.journal }
-    var journalLoaded: Bool { journalRevision == reportRevision }
     private(set) var trendsUnavailable = false
-    private var journalRevision: Int?
     private var trendsRevision: Int?
     private var loadingFeatures = false
     private(set) var healthSetup: HealthSetup?
@@ -256,7 +250,10 @@ final class BallastAppState {
             throw FeatureError.activeLift
         }
         let clearingRuns = features.running && !value.running
-        let updated = try commandRouter.updateConfig(.init(features: value))
+        let router = commandRouter
+        let updated = try await Task.detached(priority: .userInitiated) {
+            try router.updateConfig(.init(features: value))
+        }.value
         UserDefaults.standard.set(try JSONEncoder().encode(value), forKey: "ballast.features")
         features = value
         config = updated
@@ -264,10 +261,7 @@ final class BallastAppState {
         if !features.recovery {
             morningBrief = nil
             recoveryExplanation = nil
-            journalEntries = []
             trendsReport = nil
-            entriesRevision = nil
-            journalRevision = nil
             trendsRevision = nil
             cockpit = nil
         }
@@ -292,6 +286,9 @@ final class BallastAppState {
         )
         LiftHealthRecorder.shared.onWatchCommand = { [weak self] packet in
             Task { await self?.handleWatchCompanionPacket(packet) }
+        }
+        LiftHealthRecorder.shared.onNeedCompanionEnd = { [weak self] exec, finishedAt, discarded in
+            self?.notifyCompanionLiftEnded(execution: exec, finishedAt: finishedAt, discarded: discarded)
         }
         try? publishWatch()
         if !inAppAgentEnabled || !features.training { await setReviewEnabled(false) }
@@ -477,16 +474,6 @@ final class BallastAppState {
 
     // MARK: - User Actions
 
-    func authorizeMedicationsContext() async {
-        do {
-            try await syncEngine.requestMedicationPerObjectAuthorization()
-            statusMessage = "Medications context updated"
-            await syncNow()
-        } catch {
-            statusMessage = error.localizedDescription
-        }
-    }
-
     func syncNow(requestAccess: Bool = false) async {
         guard features.usesHealthSummary, !isSyncing else { return }
         isSyncing = true
@@ -566,7 +553,10 @@ final class BallastAppState {
         do {
             let previousMode = config.aiMode
             let previousMirror = mirrorHealthGate.isEnabled
-            let updated = try commandRouter.updateConfig(patch)
+            let router = commandRouter
+            let updated = try await Task.detached(priority: .userInitiated) {
+                try router.updateConfig(patch)
+            }.value
             config = updated
             syncHealthBridgeGate(updated)
             let nextMirror = mirrorHealthGate.isEnabled
@@ -608,61 +598,9 @@ final class BallastAppState {
         if report != nil { trendsRevision = version }
     }
 
-    func loadJournal() async {
-        guard features.recovery, config.scopes.journal, journalRevision != reportRevision else { return }
-        let version = reportRevision
-        let router = commandRouter
-        let points = features.nutrition == .points
-        journalReadError = nil
-        do {
-            let entries = try await Task.detached(priority: .userInitiated) {
-                try router.journalEntries(days: 60, includeGram: points)
-            }.value
-            guard !Task.isCancelled, version == reportRevision, config.scopes.journal else { return }
-            journalEntries = entries
-            entriesRevision = version
-        } catch {
-            guard !Task.isCancelled, version == reportRevision else { return }
-            entriesRevision = nil
-            journalReadError = "Couldn’t read your habits. Your saved entries are unchanged."
-            return
-        }
-        let effects = await Task.detached(priority: .utility) {
-            ((try? router.journalImpacts(days: 90, includeGram: points)) ?? [],
-             (try? router.weightTagImpacts(days: 90, includeGram: points)) ?? [])
-        }.value
-        guard !Task.isCancelled, version == reportRevision, config.scopes.journal else { return }
-        journalImpacts = effects.0
-        weightTagImpacts = effects.1
-        journalRevision = version
-    }
-
-    func logJournalQuickInput(_ text: String) async throws {
-        let day = BulkheadHealthCodec.dayString(from: Date())
-        let tags = BallastAIService.deterministicKeywordTags(from: text)
-        let router = commandRouter
-        _ = try await Task.detached(priority: .userInitiated) {
-            try router.logJournalEntry(day: day, tags: tags, note: text, mergeExisting: true)
-        }.value
-        await refreshLocalSnapshot(forceRevisionBump: true)
-    }
-
-    func toggleJournalTag(_ tag: String) async throws {
-        guard canEditHabits else { throw CocoaError(.fileReadUnknown) }
-        entriesRevision = nil
-        let router = commandRouter
-        do {
-            try await Task.detached(priority: .userInitiated) { try router.toggleJournalTag(tag) }.value
-        } catch {
-            journalRevision = nil
-            await loadJournal()
-            throw error
-        }
-        await refreshLocalSnapshot(forceRevisionBump: true)
-    }
-
     func setMCPEnabled(_ enabled: Bool) async {
         await updateConfig(.init(
+            journalScope: enabled ? true : nil,
             strengthScope: enabled,
             ballastMCPScope: enabled,
             macHealthBridgeScope: enabled,
@@ -768,6 +706,12 @@ final class BallastAppState {
         try publishWatch()
     }
 
+    var isWatchAppAvailable: Bool { liftLink.isWatchAppAvailable }
+
+    func awaitWatchActivation() async {
+        await liftLink.awaitActivation()
+    }
+
     func retryWatch() {
         liftLink.refresh()
     }
@@ -782,23 +726,23 @@ final class BallastAppState {
             training.entries.contains { $0.lift?.id == id && $0.lift?.finishedAt != nil } ? id : nil
         }
         let liveLift = activeLiftEntry.flatMap { PhoneLiveLift.make(from: $0, library: training.strengthLibrary) }
-        let endedID = liveLift == nil && lastEndedCompanion?.discarded == false ? lastEndedCompanion?.execution : nil
-        let endedAt = endedID != nil ? lastEndedCompanion?.finishedAt : nil
-        let discardedID = liveLift == nil && lastEndedCompanion?.discarded == true ? lastEndedCompanion?.execution : nil
         try liftLink.publish(PhoneReport(
             offer: (features.strength || wrist?.active == offer?.execution) ? offer : nil,
             released: released,
             features: features,
             training: training,
             liveLift: liveLift,
-            endedCompanion: endedID,
-            endedCompanionAt: endedAt,
-            discardedCompanion: discardedID
+            endedCompanions: endedCompanionHistory
         ))
     }
 
     func notifyCompanionLiftEnded(execution: UUID, finishedAt: Date?, discarded: Bool) {
-        lastEndedCompanion = (execution, finishedAt, discarded)
+        let outcome = CompanionOutcome(execution: execution, finishedAt: finishedAt, discarded: discarded)
+        endedCompanionHistory.removeAll { $0.execution == execution }
+        endedCompanionHistory.append(outcome)
+        if endedCompanionHistory.count > 8 {
+            endedCompanionHistory = Array(endedCompanionHistory.suffix(8))
+        }
         if discarded {
             liftLink.sendPacket(.discard(execution: execution))
         } else {
@@ -810,7 +754,6 @@ final class BallastAppState {
     private func syncActiveCompanionSnapshot() {
         if let entry = activeLiftEntry,
            let snapshot = PhoneLiveLift.make(from: entry, library: training.strengthLibrary) {
-            lastEndedCompanion = nil
             let packet = LiftMirrorPacket.snapshot(snapshot)
             LiftHealthRecorder.shared.sendToWatch(packet)
             liftLink.sendPacket(packet)
@@ -820,7 +763,7 @@ final class BallastAppState {
 
     private func handleWatchCompanionPacket(_ packet: LiftMirrorPacket) async {
         switch packet {
-        case .logCurrentSet(let execution, let targetID):
+        case .logCurrentSet(let execution, let targetID, let commandID):
             guard let entry = training.entries.first(where: { $0.lift?.id == execution && $0.lift?.owner == .phone && $0.lift?.active == true }),
                   let log = entry.lift,
                   let target = log.remaining.first(where: { $0.id == targetID }) else { return }
@@ -828,15 +771,21 @@ final class BallastAppState {
             let sides: [SetSegment.Side?] = library.variant(target.exercise.variantID)?.measure == .eachSide ? [.left, .right] : [nil]
             let segments = sides.map { SetSegment(load: target.exercise.load, count: target.exercise.seconds ?? target.exercise.minReps, side: $0) }
             let result = SetPerformance(segments: segments, kind: log.pendingSetKind(for: target))
-            try? await performLift(.init(sessionID: entry.id, revision: training.revision, action: .recordSet(target.id, result)))
-        case .skipCurrentSet(let execution, let targetID):
-            guard let entry = training.entries.first(where: { $0.lift?.id == execution && $0.lift?.owner == .phone && $0.lift?.active == true }) else { return }
-            try? await performLift(.init(sessionID: entry.id, revision: training.revision, action: .skipSet(targetID)))
-        case .endRest(let execution):
-            guard let entry = training.entries.first(where: { $0.lift?.id == execution && $0.lift?.owner == .phone && $0.lift?.active == true }) else { return }
-            try? await performLift(.init(sessionID: entry.id, revision: training.revision, action: .endRest))
+            try? await performLift(.init(id: commandID, sessionID: entry.id, revision: training.revision, action: .recordSet(target.id, result)))
+        case .skipCurrentSet(let execution, let targetID, let commandID):
+            guard let entry = training.entries.first(where: { $0.lift?.id == execution && $0.lift?.owner == .phone && $0.lift?.active == true }),
+                  let log = entry.lift,
+                  log.remaining.contains(where: { $0.id == targetID }) else { return }
+            try? await performLift(.init(id: commandID, sessionID: entry.id, revision: training.revision, action: .skipSet(targetID)))
+        case .endRest(let execution, let commandID, let expectedRestUntil):
+            guard let entry = training.entries.first(where: { $0.lift?.id == execution && $0.lift?.owner == .phone && $0.lift?.active == true }),
+                  let log = entry.lift,
+                  expectedRestUntil == nil || log.restUntil == expectedRestUntil else { return }
+            try? await performLift(.init(id: commandID, sessionID: entry.id, revision: training.revision, action: .endRest))
         case .healthUnavailable(let execution):
             await LiftHealthRecorder.shared.handleWatchHealthUnavailable(execution: execution)
+        case .watchEndedLocally(let execution):
+            LiftHealthRecorder.shared.handleWatchEndedLocally(execution: execution)
         case .metrics, .snapshot, .finish, .discard:
             break
         }
@@ -846,6 +795,12 @@ final class BallastAppState {
         guard let data, data.count < 64_000, let report = try? JSONDecoder().decode(WatchReport.self, from: data)
         else { wrist = nil; return }
         wrist = report
+        if let unavailableExec = report.companionUnavailable {
+            await LiftHealthRecorder.shared.handleWatchHealthUnavailable(execution: unavailableExec)
+        }
+        if let endedLocalExec = report.watchEndedLocally {
+            LiftHealthRecorder.shared.handleWatchEndedLocally(execution: endedLocalExec)
+        }
         do {
             // Existing reservations must drain even when new lifts are disabled.
             // receive validates both the Watch and execution before persisting a batch.
@@ -1046,14 +1001,29 @@ final class BallastAppState {
             let workouts = (selected.training || selected.recovery)
                 ? (today?.recent ?? (try? store.loadWorkouts(since: nil, activityType: nil, limit: 25)) ?? [])
                 : []
+            let trainingMetrics: (acwr: EWMAACWRAssessment?, prs: [CardioPersonalRecord])
+            if let today {
+                trainingMetrics = (today.cockpit.strain.acwr, today.cockpit.personalRecords)
+            } else if selected.training {
+                let lookback = Calendar.current.date(byAdding: .day, value: -90, to: Date())
+                let history = (try? store.loadWorkouts(since: lookback, activityType: nil, limit: nil)) ?? workouts
+                let eval = BallastPhysiologyEngine().evaluateCockpit(
+                    targetDay: BulkheadHealthCodec.dayString(from: Date()),
+                    dailySummaries: [],
+                    workouts: history
+                )
+                trainingMetrics = (eval.strain.acwr, eval.personalRecords)
+            } else {
+                trainingMetrics = (nil, [])
+            }
             let supplements = (selected.training || selected.recovery)
                 ? ((try? router.workoutSupplements()) ?? [:])
                 : [:]
             let nutrition = selected.nutrition == .health
                 ? (today?.cockpit.nutrition ?? (try? store.loadDailySummaries(days: 1, exactDay: nil).first?.nutrition))
                 : nil
-            let conditions = (try? router.healthConditions()) ?? HealthConditionsSnapshot()
-            return (status, loadedConfig, workouts, result, nutrition, supplements, conditions)
+            let conditionsResult = Result { try router.healthConditions() }
+            return (status, loadedConfig, workouts, result, nutrition, supplements, conditionsResult, trainingMetrics)
         }.value
         guard read == snapshotRead, selected == features else { return }
         if syncStatus != snapshot.0 { syncStatus = snapshot.0 }
@@ -1068,7 +1038,12 @@ final class BallastAppState {
         var didChangeDisplay = forceRevisionBump || reportRevision == 0
         if recentWorkouts != snapshot.2 { recentWorkouts = snapshot.2; didChangeDisplay = true }
         if workoutSupplements != snapshot.5 { workoutSupplements = snapshot.5; didChangeDisplay = true }
-        if conditionsSnapshot != snapshot.6 { conditionsSnapshot = snapshot.6; didChangeDisplay = true }
+        if case .success(let loadedConditions) = snapshot.6, conditionsSnapshot != loadedConditions {
+            conditionsSnapshot = loadedConditions
+            didChangeDisplay = true
+        }
+        if trainACWR != snapshot.7.acwr { trainACWR = snapshot.7.acwr }
+        if trainPersonalRecords != snapshot.7.prs { trainPersonalRecords = snapshot.7.prs }
         if healthNutrition != snapshot.4 { healthNutrition = snapshot.4; didChangeDisplay = true }
         switch snapshot.3 {
         case .success(let today):

@@ -1,9 +1,8 @@
-// DiscoveryCards — Compact body trends, overnight patterns and their underlying observations.
+// DiscoveryCards — Overnight patterns and their underlying observations.
 // INVARIANT: Measured dots remain visible alongside estimates and temporary spikes.
 // WHY: The day view needs one trend value. Additional measurements belong under disclosure.
 
 import SwiftUI
-import Charts
 import BulkheadHealth
 import BulkheadUI
 
@@ -21,70 +20,6 @@ extension BodyTrendMetric {
 
     func formatted(_ value: Double) -> String {
         value.formatted(.number.precision(.fractionLength(id == "weight" ? 2 : 1))) + " " + unit
-    }
-}
-
-struct BodyTrendsCard: View {
-    let snapshot: BodyTrendSnapshot
-    @State private var selected = "weight"
-
-    var body: some View {
-        let available = snapshot.metrics.filter { $0.latest != nil }
-        if let metric = available.first(where: { $0.id == selected }) ?? available.first,
-           let latest = metric.latest {
-            DisclosureGroup {
-                VStack(alignment: .leading, spacing: 12) {
-                    if available.count > 1 {
-                        Picker("Measurement", selection: $selected) {
-                            ForEach(available) { option in
-                                Text(option.label).tag(option.id)
-                            }
-                        }
-                        .pickerStyle(.menu)
-                    }
-                    Chart(metric.points) { point in
-                        if let date = BulkheadHealthCodec.date(fromDayString: point.day) {
-                            LineMark(x: .value("Date", date), y: .value("Trend", point.trendValue))
-                                .foregroundStyle(BulkheadPalette.gaugeEmerald)
-                            PointMark(x: .value("Date", date), y: .value("Daily mean", point.rawValue))
-                                .foregroundStyle(point.kind == "spike" || point.kind == "dip" ? .orange : Color.secondary)
-                                .symbolSize(point.kind == "spike" || point.kind == "dip" ? 42 : 14)
-                        }
-                    }
-                    .chartYScale(domain: .automatic(includesZero: false))
-                    .frame(height: 145)
-                    LabeledContent("Daily mean · \(latest.day)", value: metric.formatted(latest.rawValue))
-                    if metric.dayCount > 1 {
-                        LabeledContent(snapshot.isRobustMode ? "Robust trend" : "7-day average",
-                                       value: metric.formatted(latest.trendValue))
-                    }
-                    if let raw = metric.rawMean30, let typical = metric.typicalMean30 {
-                        LabeledContent("30 days · raw / typical", value: "\(metric.formatted(raw)) / \(metric.formatted(typical))")
-                    }
-                    if snapshot.isRobustMode {
-                        ForEach(metric.points.reversed().filter { $0.kind == "spike" || $0.kind == "dip" }.prefix(3)) { point in
-                            LabeledContent(point.day, value: "\(metric.formatted(point.rawValue)) · \(markerLabel(point.classification))")
-                                .foregroundStyle(.secondary)
-                        }
-                    }
-                    Text("Synced \(snapshot.generatedAt.formatted(date: .abbreviated, time: .shortened)) · \(metric.dayCount) days measured")
-                        .font(.caption).foregroundStyle(.secondary)
-                }
-                .font(.subheadline.monospacedDigit())
-                .padding(.top, 10)
-            } label: {
-                HStack {
-                    Label("Body Trends", systemImage: "scalemass").foregroundStyle(Color.primary)
-                    Spacer()
-                    if let kg = snapshot.trendWeightKg, let weight = snapshot.weight {
-                        Text(weight.formatted(kg)).monospacedDigit().foregroundStyle(Color.primary)
-                    }
-                }
-                .font(.subheadline.weight(.semibold))
-                .frame(minHeight: 30)
-            }
-            .ballastCard(cornerRadius: BulkheadMetrics.cardCornerRadius, padding: 14)
-        }
     }
 }
 

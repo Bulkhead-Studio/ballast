@@ -20,6 +20,10 @@ final class WatchState {
     let run = RunRecorder()
     let companion = WatchCompanionLift()
     private var lastPhoneLiveLift: PhoneLiveLift?
+    private var unavailableCompanionExec: UUID?
+    private var localEndedCompanionExec: UUID?
+    private var activationTask: Task<Void, Never>?
+
     var running: Bool { state.running == true }
     var strength: Bool { state.strength != false }
     var runs: [WatchRunPlan] {
@@ -36,37 +40,55 @@ final class WatchState {
 
     func activate() async {
         if ready { link.refresh(); return }
-        guard !busy else { return }
-        busy = true
-        defer { busy = false }
-        do {
-            if FileManager.default.fileExists(atPath: url.path) {
-                state = try JSONDecoder().decode(Snapshot.self, from: Data(contentsOf: url))
-            } else {
-                try FileManager.default.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
-                try save(state)
+        if let existing = activationTask {
+            await existing.value
+            return
+        }
+        let task = Task { @MainActor [weak self] in
+            guard let self else { return }
+            self.busy = true
+            defer { self.busy = false; self.activationTask = nil }
+            do {
+                if FileManager.default.fileExists(atPath: self.url.path) {
+                    self.state = try JSONDecoder().decode(Snapshot.self, from: Data(contentsOf: self.url))
+                } else {
+                    try FileManager.default.createDirectory(at: self.url.deletingLastPathComponent(), withIntermediateDirectories: true)
+                    try self.save(self.state)
+                }
+                self.workout.interrupted = { [weak self] in self?.interrupted() }
+                if self.state.health == .active, let log = self.journal.log {
+                    do { try await self.workout.recover(for: log.id) }
+                    catch { self.interrupted() }
+                } else if self.state.health == .saving {
+                    if let log = self.journal.log { try? await self.workout.recover(for: log.id); self.workout.discard() }
+                    self.interrupted()
+                }
+                if !self.recordingHealth {
+                    await self.companion.recover()
+                    if !self.companion.active { await self.run.recover() }
+                }
+                self.companion.sendViaLink = { [weak self] packet in
+                    self?.link.sendPacket(packet)
+                }
+                self.companion.onHealthUnavailable = { [weak self] exec in
+                    self?.unavailableCompanionExec = exec
+                    self?.publish()
+                }
+                self.companion.onEndedLocally = { [weak self] exec in
+                    self?.localEndedCompanionExec = exec
+                    self?.publish()
+                }
+                self.ready = true
+                self.link.activate(
+                    { [weak self] data in self?.receive(data) },
+                    livePacket: { [weak self] packet in self?.receiveLivePacket(packet) }
+                )
+            } catch {
+                self.problem = "Couldn’t read the saved lift. Unlock your Watch and retry."
             }
-            workout.interrupted = { [weak self] in self?.interrupted() }
-            if state.health == .active, let log = journal.log {
-                do { try await workout.recover(for: log.id) }
-                catch { interrupted() }
-            } else if state.health == .saving {
-                if let log = journal.log { try? await workout.recover(for: log.id); workout.discard() }
-                interrupted()
-            }
-            if !recordingHealth {
-                await companion.recover()
-                if !companion.active { await run.recover() }
-            }
-            companion.sendViaLink = { [weak self] packet in
-                self?.link.sendPacket(packet)
-            }
-            ready = true
-            link.activate(
-                { [weak self] data in self?.receive(data) },
-                livePacket: { [weak self] packet in self?.receiveLivePacket(packet) }
-            )
-        } catch { problem = "Couldn’t read the saved lift. Unlock your Watch and retry." }
+        }
+        activationTask = task
+        await task.value
     }
 
     private func save(_ next: Snapshot) throws {
@@ -87,20 +109,30 @@ final class WatchState {
             await startRun(plan: runs.first, includeRoute: configuration.locationType != .indoor)
             return
         }
-        guard !run.active, !journal.started || journal.complete else { return }
+        guard !run.active, !journal.started || journal.complete else {
+            let exec = lastPhoneLiveLift?.execution
+            unavailableCompanionExec = exec
+            link.sendPacket(.healthUnavailable(execution: exec))
+            publish()
+            return
+        }
+        unavailableCompanionExec = nil
+        localEndedCompanionExec = nil
         await companion.startFromPhone(configuration: configuration, currentSnapshot: lastPhoneLiveLift)
     }
 
     private func receiveLivePacket(_ packet: LiftMirrorPacket) {
         switch packet {
         case .snapshot(let lift):
+            guard !run.active, !journal.started || journal.complete else { return }
+            guard !companion.isRetired(lift.execution) else { return }
             lastPhoneLiveLift = lift
             Task { await companion.applySnapshot(lift) }
         case .finish(let exec, let end):
-            if lastPhoneLiveLift?.execution == exec { lastPhoneLiveLift = nil }
+            if let exec, lastPhoneLiveLift?.execution == exec { lastPhoneLiveLift = nil }
             Task { await companion.finishFromPhone(execution: exec, at: end) }
         case .discard(let exec):
-            if lastPhoneLiveLift?.execution == exec { lastPhoneLiveLift = nil }
+            if let exec, lastPhoneLiveLift?.execution == exec { lastPhoneLiveLift = nil }
             companion.discardFromPhone(execution: exec)
         default:
             break
@@ -125,17 +157,21 @@ final class WatchState {
                 }
                 try save(next)
 
-                if let discarded = reply.discardedCompanion {
-                    if lastPhoneLiveLift?.execution == discarded { lastPhoneLiveLift = nil }
-                    companion.discardFromPhone(execution: discarded)
-                } else if let ended = reply.endedCompanion {
-                    if lastPhoneLiveLift?.execution == ended { lastPhoneLiveLift = nil }
-                    Task { await companion.finishFromPhone(execution: ended, at: reply.endedCompanionAt ?? Date()) }
-                }
-                if let live = reply.liveLift {
-                    lastPhoneLiveLift = live
-                    if companion.active || !journal.started {
-                        Task { await companion.applySnapshot(live) }
+                let outcomes = reply.endedCompanions ?? []
+                let incomingLive = reply.liveLift
+                if !outcomes.isEmpty || incomingLive != nil {
+                    Task { @MainActor [weak self] in
+                        guard let self else { return }
+                        for outcome in outcomes {
+                            if self.lastPhoneLiveLift?.execution == outcome.execution { self.lastPhoneLiveLift = nil }
+                            await self.companion.applyOutcome(outcome)
+                        }
+                        if let live = incomingLive {
+                            self.lastPhoneLiveLift = live
+                            if !self.run.active && (!self.journal.started || self.journal.complete) && !self.companion.isRetired(live.execution) {
+                                await self.companion.applySnapshot(live)
+                            }
+                        }
                     }
                 }
             }
@@ -145,7 +181,13 @@ final class WatchState {
 
     private func publish() {
         do {
-            try link.publish(WatchReport(device: journal.watchID, active: journal.offer?.execution, batch: journal.pending))
+            try link.publish(WatchReport(
+                device: journal.watchID,
+                active: journal.offer?.execution,
+                batch: journal.pending,
+                companionUnavailable: unavailableCompanionExec,
+                watchEndedLocally: localEndedCompanionExec
+            ))
         } catch { problem = "Saved here. Reconnect to iPhone to sync." }
     }
 

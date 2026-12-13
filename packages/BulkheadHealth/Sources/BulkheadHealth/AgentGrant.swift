@@ -32,9 +32,9 @@ public enum AgentCapability: String, CaseIterable, Codable, Hashable, Sendable {
     public var detail: String {
         switch self {
         case .privateAccess: "Share selected tools with this client on your own Apple devices. Keep hosted AI and public endpoints off."
-        case .trainingRead: "Read programmes, prescriptions, training outcomes and Watch delivery."
+        case .trainingRead: "Read programs, prescriptions, training outcomes and Watch delivery."
         case .strengthRead: "Read variants, gym inventory and actual sets, including effort. Requires training calendar and strength sharing."
-        case .trainingWrite: "Create, reschedule, skip or cancel sessions and programmes without further review. Manual pins stay protected."
+        case .trainingWrite: "Create, reschedule, skip or cancel sessions and programs without further review. Manual pins stay protected."
         case .recoveryRead: "Read readiness, activity, strain, sleep, vitals, health alerts, cycle context and trends."
         case .workoutsRead: "Read workout history, effort, heart rate, intervals and records."
         case .bodyRead: "Read Apple Health measurements and trends. The scale handles the original samples."
