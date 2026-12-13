@@ -511,7 +511,7 @@ private func makeSampleDaily(day: String, anchor: Date) -> DailyHealthSummary {
     // 4. Sparse dailies (3 days) still preserve the full 90-day workout lookback window in todayData/trends.
     for offset in 0..<3 {
         let day = BulkheadHealthCodec.dayString(from: now.addingTimeInterval(-Double(offset) * 86_400), timeZone: .gmt)
-        try store.saveDailySummary(DailyHealthSummary(day: day, recovery: .init(restingHeartRateBPM: 52, hrvSDNNMillis: 68)))
+        try store.saveDailySummary(DailyHealthSummary(day: day, recovery: .init(hrvSDNNMs: 68, restingHeartRateBPM: 52)))
     }
     let oldRun = makeWorkout(id: UUID(), activityType: "running", start: now.addingTimeInterval(-45 * 86_400))
     try store.saveWorkout(oldRun)
