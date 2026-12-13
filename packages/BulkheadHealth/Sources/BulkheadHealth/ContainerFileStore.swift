@@ -30,10 +30,21 @@ public protocol HealthContainerStore: Sendable {
     var healthCacheURL: URL { get }
     func saveWorkout(_ workout: WorkoutDeltaRecord) throws
     func loadWorkouts(since: Date?, activityType: String?, limit: Int?) throws -> [WorkoutDeltaRecord]
+    func loadWorkouts(
+        since: Date?,
+        until: Date?,
+        activityType: String?,
+        limit: Int?,
+        matching predicate: (@Sendable (WorkoutDeltaRecord) -> Bool)?
+    ) throws -> [WorkoutDeltaRecord]
+    func loadWorkout(matchingID id: UUID) throws -> WorkoutDeltaRecord?
+    func countWorkouts() throws -> Int
     @discardableResult
     func deleteWorkouts(matchingIDs ids: Set<UUID>) throws -> [UUID]
     func saveDailySummary(_ summary: DailyHealthSummary) throws
     func loadDailySummaries(days: Int?, exactDay: String?) throws -> [DailyHealthSummary]
+    func loadDailySummaries(days: Int?, throughDay: String?) throws -> [DailyHealthSummary]
+    func countDailySummaries() throws -> Int
     func saveBodyTrends(_ snapshot: BodyTrendSnapshot) throws
     func loadBodyTrends() throws -> BodyTrendSnapshot?
     func saveSyncStatus(_ status: SyncStatusRecord) throws
@@ -48,6 +59,7 @@ public protocol HealthContainerStore: Sendable {
     func loadConfig() throws -> BallastConfig?
     func saveJournalEntry(_ entry: JournalEntry) throws
     func loadJournalEntries(days: Int?, exactDay: String?) throws -> [JournalEntry]
+    func countJournalEntries() throws -> Int
     func saveGramSiblingContext(_ context: GramSiblingDailyContext) throws
     func loadGramSiblingContexts(days: Int?, exactDay: String?) throws -> [GramSiblingDailyContext]
     func saveMedicationsSnapshot(_ snapshot: MedicationsSnapshot) throws
@@ -65,6 +77,43 @@ public protocol HealthContainerStore: Sendable {
 
 public extension HealthContainerStore {
     var healthCacheURL: URL { rootURL }
+    func loadWorkouts(
+        since: Date?,
+        until: Date?,
+        activityType: String?,
+        limit: Int?,
+        matching predicate: (@Sendable (WorkoutDeltaRecord) -> Bool)?
+    ) throws -> [WorkoutDeltaRecord] {
+        let records = try loadWorkouts(since: since, activityType: activityType, limit: nil)
+        let filtered = records.filter { record in
+            if let until, record.start >= until { return false }
+            if let predicate, !predicate(record) { return false }
+            return true
+        }
+        if let limit, limit > 0, filtered.count > limit {
+            return Array(filtered.prefix(limit))
+        }
+        return filtered
+    }
+    func loadWorkout(matchingID id: UUID) throws -> WorkoutDeltaRecord? {
+        try loadWorkouts(since: nil, activityType: nil, limit: nil).first { $0.externalUUID == id }
+    }
+    func loadDailySummaries(days: Int?, throughDay: String?) throws -> [DailyHealthSummary] {
+        guard let throughDay, !throughDay.isEmpty else {
+            return try loadDailySummaries(days: days, exactDay: nil)
+        }
+        let filtered = try loadDailySummaries(days: nil, exactDay: nil).filter { $0.day <= throughDay }
+        return days.flatMap { $0 > 0 ? Array(filtered.prefix($0)) : nil } ?? filtered
+    }
+    func countWorkouts() throws -> Int {
+        try loadWorkouts(since: nil, activityType: nil, limit: nil).count
+    }
+    func countDailySummaries() throws -> Int {
+        try loadDailySummaries(days: nil, exactDay: nil).count
+    }
+    func countJournalEntries() throws -> Int {
+        try loadJournalEntries(days: nil, exactDay: nil).count
+    }
     @discardableResult
     func deleteWorkouts(matchingIDs ids: Set<UUID>) throws -> [UUID] { [] }
     func saveBodyTrends(_ snapshot: BodyTrendSnapshot) throws {}
@@ -90,6 +139,7 @@ public final class CoordinatedContainerFileStore: HealthContainerStore, @uncheck
     private let mirrorHealthToContainer: @Sendable () -> Bool
     private let healthMirrorLock = NSRecursiveLock()
     private let fileManager: FileManager
+    private let onCoordinatedRead: (@Sendable (URL) -> Void)?
 
     public var hasSeparateHealthCache: Bool {
         rootURL.standardizedFileURL != healthCacheURL.standardizedFileURL
@@ -105,6 +155,21 @@ public final class CoordinatedContainerFileStore: HealthContainerStore, @uncheck
         self.healthCacheURL = healthCacheURL ?? rootURL
         self.mirrorHealthToContainer = mirrorHealthToContainer
         self.fileManager = fileManager
+        self.onCoordinatedRead = nil
+    }
+
+    internal init(
+        rootURL: URL,
+        healthCacheURL: URL? = nil,
+        mirrorHealthToContainer: @escaping @Sendable () -> Bool = { false },
+        fileManager: FileManager = .default,
+        onCoordinatedRead: (@Sendable (URL) -> Void)?
+    ) {
+        self.rootURL = rootURL
+        self.healthCacheURL = healthCacheURL ?? rootURL
+        self.mirrorHealthToContainer = mirrorHealthToContainer
+        self.fileManager = fileManager
+        self.onCoordinatedRead = onCoordinatedRead
     }
 
     private var shouldMirrorHealth: Bool {
@@ -163,28 +228,169 @@ public final class CoordinatedContainerFileStore: HealthContainerStore, @uncheck
 
     // MARK: - Workouts (Rebuildable Local Health Cache + Optional Opt-In Mac Mirror)
 
+    public static func workoutFilename(for workout: WorkoutDeltaRecord, timeZone: TimeZone = .current) -> String {
+        let day = BulkheadHealthCodec.dayString(from: workout.start, timeZone: timeZone)
+        return "\(day)_\(workout.externalUUID.uuidString.lowercased()).json"
+    }
+
     public func saveWorkout(_ workout: WorkoutDeltaRecord) throws {
-        let day = BulkheadHealthCodec.dayString(from: workout.start)
-        let filename = "\(day)_\(workout.externalUUID.uuidString.lowercased()).json"
+        let filename = Self.workoutFilename(for: workout)
         try writeJSON(workout, to: healthDirectoryURL(BulkheadContainerLayout.workoutsDirectory).appendingPathComponent(filename))
         try mirrorWriteIfEnabled(workout, relativeDirectory: BulkheadContainerLayout.workoutsDirectory, filename: filename)
     }
 
     public func loadWorkouts(since: Date? = nil, activityType: String? = nil, limit: Int? = nil) throws -> [WorkoutDeltaRecord] {
+        try loadWorkouts(since: since, until: nil, activityType: activityType, limit: limit, matching: nil)
+    }
+
+    public func loadWorkouts(
+        since: Date?,
+        until: Date?,
+        activityType: String?,
+        limit: Int?,
+        matching predicate: (@Sendable (WorkoutDeltaRecord) -> Bool)?
+    ) throws -> [WorkoutDeltaRecord] {
         let dir = healthDirectoryURL(BulkheadContainerLayout.workoutsDirectory)
-        let normalizedActivity = activityType?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-        var records: [WorkoutDeltaRecord] = try readHistory(in: dir) { record in
-            if let since, record.start < since { return false }
-            if let normalizedActivity, !normalizedActivity.isEmpty,
-               record.activityType.lowercased() != normalizedActivity { return false }
-            return !Self.isSample(record)
+        let files = try listJSONFiles(in: dir)
+        guard !files.isEmpty else { return [] }
+
+        let ordered = Self.orderedNewestFirst(files, dayPrefix: Self.workoutDayPrefix)
+        let filterActivity = activityType
+            .map { $0.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() }
+            .flatMap { $0.isEmpty ? nil : $0 }
+        let boundedLimit = limit.flatMap { $0 > 0 ? $0 : nil }
+
+        // WHY: 48h UTC margin absorbs any writer/reader timezone offset across UTC-12..UTC+14 and DST,
+        // while skipping multi-year historical workout files without coordinating them over iCloud Drive.
+        let sinceCutoffDay = since.map {
+            BulkheadHealthCodec.dayString(from: $0.addingTimeInterval(-48 * 3600), timeZone: .gmt)
+        }
+        let untilCutoffDay = until.map {
+            BulkheadHealthCodec.dayString(from: $0.addingTimeInterval(48 * 3600), timeZone: .gmt)
         }
 
+        let coordinator = NSFileCoordinator()
+        let decoder = BulkheadHealthCodec.makeDecoder()
+        var coordinatorError: NSError?
+        var readError: Error?
+        var records: [WorkoutDeltaRecord] = []
+        var topStarts: [Date] = []
+        if let boundedLimit { topStarts.reserveCapacity(boundedLimit) }
+        var limitStopDay: String?
+
+        coordinator.prepare(forReadingItemsAt: [dir], options: [], writingItemsAt: [], options: [],
+                            error: &coordinatorError) { finish in
+            defer { finish() }
+            do {
+                for entry in ordered {
+                    if let fileDay = entry.day {
+                        if let untilCutoffDay, fileDay > untilCutoffDay { continue }
+                        if let sinceCutoffDay, fileDay < sinceCutoffDay { break }
+                        if let limitStopDay, fileDay < limitStopDay { break }
+                    }
+                    guard let data = try readData(from: entry.url, coordinator: coordinator),
+                          let record = try? decoder.decode(WorkoutDeltaRecord.self, from: data) else { continue }
+                    if let since, record.start < since { continue }
+                    if let until, record.start >= until { continue }
+                    if let filterActivity, record.activityType.lowercased() != filterActivity { continue }
+                    guard !Self.isSample(record) else { continue }
+                    if let predicate, !predicate(record) { continue }
+
+                    records.append(record)
+                    if let boundedLimit {
+                        Self.insertTopDescending(record.start, into: &topStarts, maxCount: boundedLimit)
+                        if topStarts.count == boundedLimit, let kthStart = topStarts.last {
+                            limitStopDay = BulkheadHealthCodec.dayString(
+                                from: kthStart.addingTimeInterval(-48 * 3600),
+                                timeZone: .gmt
+                            )
+                        }
+                    }
+                }
+            } catch {
+                readError = error
+            }
+        }
+        if let coordinatorError { throw ContainerStoreError.coordinationFailed(coordinatorError.localizedDescription) }
+        if let readError { throw readError }
+
         records.sort { $0.start > $1.start }
-        if let limit, limit > 0, records.count > limit {
-            return Array(records.prefix(limit))
+        if let boundedLimit, records.count > boundedLimit {
+            return Array(records.prefix(boundedLimit))
         }
         return records
+    }
+
+    public func loadWorkout(matchingID id: UUID) throws -> WorkoutDeltaRecord? {
+        let dir = healthDirectoryURL(BulkheadContainerLayout.workoutsDirectory)
+        let files = try listJSONFiles(in: dir)
+        guard !files.isEmpty else { return nil }
+
+        let targetLower = id.uuidString.lowercased()
+        var exactCandidates: [URL] = []
+        var nonStandardFiles: [URL] = []
+        for file in files {
+            let stem = file.deletingPathExtension().lastPathComponent
+            if let fileID = Self.workoutUUID(for: file) {
+                if fileID == id { exactCandidates.append(file) }
+            } else if stem.lowercased() == targetLower {
+                exactCandidates.append(file)
+            } else {
+                nonStandardFiles.append(file)
+            }
+        }
+
+        let candidates = exactCandidates + nonStandardFiles
+        guard !candidates.isEmpty else { return nil }
+
+        let coordinator = NSFileCoordinator()
+        let decoder = BulkheadHealthCodec.makeDecoder()
+        var coordinatorError: NSError?
+        var readError: Error?
+        var matched: WorkoutDeltaRecord?
+
+        coordinator.prepare(forReadingItemsAt: [dir], options: [], writingItemsAt: [], options: [],
+                            error: &coordinatorError) { finish in
+            defer { finish() }
+            do {
+                for file in candidates {
+                    guard let data = try readData(from: file, coordinator: coordinator),
+                          let record = try? decoder.decode(WorkoutDeltaRecord.self, from: data) else { continue }
+                    if record.externalUUID == id, !Self.isSample(record) {
+                        matched = record
+                        break
+                    }
+                }
+            } catch {
+                readError = error
+            }
+        }
+        if let coordinatorError { throw ContainerStoreError.coordinationFailed(coordinatorError.localizedDescription) }
+        if let readError { throw readError }
+        return matched
+    }
+
+    public func countWorkouts() throws -> Int {
+        let dir = healthDirectoryURL(BulkheadContainerLayout.workoutsDirectory)
+        let files = try listJSONFiles(in: dir)
+        guard !files.isEmpty else { return 0 }
+
+        var fastCount = 0
+        var toInspect: [URL] = []
+        for file in files {
+            let isRegular = (try? file.resourceValues(forKeys: [.isRegularFileKey]))?.isRegularFile == true
+            if isRegular,
+               Self.workoutDayPrefix(for: file) != nil,
+               let id = Self.workoutUUID(for: file),
+               !Self.isSampleCandidateWorkoutID(id) {
+                fastCount += 1
+            } else {
+                toInspect.append(file)
+            }
+        }
+        guard !toInspect.isEmpty else { return fastCount }
+        let inspected: [WorkoutDeltaRecord] = try readHistory(in: dir, files: toInspect) { !Self.isSample($0) }
+        return fastCount + inspected.count
     }
 
     @discardableResult
@@ -230,8 +436,48 @@ public final class CoordinatedContainerFileStore: HealthContainerStore, @uncheck
         try loadDays(in: healthDirectoryURL(BulkheadContainerLayout.dailyMetricsDirectory), days: days, exactDay: exactDay, excluding: Self.isSample)
     }
 
+    public func loadDailySummaries(days: Int?, throughDay: String?) throws -> [DailyHealthSummary] {
+        try loadDays(in: healthDirectoryURL(BulkheadContainerLayout.dailyMetricsDirectory), days: days, exactDay: nil, throughDay: throughDay, excluding: Self.isSample)
+    }
+
+    public func countDailySummaries() throws -> Int {
+        let dir = healthDirectoryURL(BulkheadContainerLayout.dailyMetricsDirectory)
+        let files = try listJSONFiles(in: dir)
+        guard !files.isEmpty else { return 0 }
+
+        var candidateSampleDays = Set<String>()
+        for markerDay in sampleMarkerWorkoutDays() {
+            if let anchor = BulkheadHealthCodec.date(fromDayString: markerDay, timeZone: .gmt) {
+                for offset in -40...5 {
+                    let day = BulkheadHealthCodec.dayString(from: anchor.addingTimeInterval(Double(offset) * 86_400), timeZone: .gmt)
+                    candidateSampleDays.insert(day)
+                }
+            }
+        }
+
+        var fastCount = 0
+        var toInspect: [URL] = []
+        for file in files {
+            let isRegular = (try? file.resourceValues(forKeys: [.isRegularFileKey]))?.isRegularFile == true
+            if isRegular,
+               let day = Self.exactDayStem(for: file),
+               !candidateSampleDays.contains(day) {
+                fastCount += 1
+            } else {
+                toInspect.append(file)
+            }
+        }
+        guard !toInspect.isEmpty else { return fastCount }
+        let inspected: [DailyHealthSummary] = try readHistory(in: dir, files: toInspect) { !Self.isSample($0) }
+        return fastCount + inspected.count
+    }
+
     private func loadDays<Row: Decodable & Identifiable>(
-        in dir: URL, days: Int?, exactDay: String?, excluding isSample: (Row) -> Bool
+        in dir: URL,
+        days: Int?,
+        exactDay: String?,
+        throughDay: String? = nil,
+        excluding isSample: (Row) -> Bool
     ) throws -> [Row] where Row.ID == String {
         if let exactDay, !exactDay.isEmpty {
             guard let data = try readData(from: dir.appendingPathComponent("\(exactDay).json")) else { return [] }
@@ -239,9 +485,51 @@ public final class CoordinatedContainerFileStore: HealthContainerStore, @uncheck
             return isSample(row) ? [] : [row]
         }
 
-        var rows: [Row] = try readHistory(in: dir) { !isSample($0) }
+        let files = try listJSONFiles(in: dir)
+        guard !files.isEmpty else { return [] }
+
+        let ordered = Self.orderedNewestFirst(files, dayPrefix: Self.exactDayStem)
+        let boundedDays = days.flatMap { $0 > 0 ? $0 : nil }
+        let upperDay = throughDay.flatMap { $0.isEmpty ? nil : $0 }
+
+        let coordinator = NSFileCoordinator()
+        let decoder = BulkheadHealthCodec.makeDecoder()
+        var coordinatorError: NSError?
+        var readError: Error?
+        var rows: [Row] = []
+        var topDays: [String] = []
+        if let boundedDays { topDays.reserveCapacity(boundedDays) }
+
+        coordinator.prepare(forReadingItemsAt: [dir], options: [], writingItemsAt: [], options: [],
+                            error: &coordinatorError) { finish in
+            defer { finish() }
+            do {
+                for entry in ordered {
+                    if let fileDay = entry.day {
+                        if let upperDay, fileDay > upperDay { continue }
+                        if let boundedDays, topDays.count == boundedDays,
+                           let kthDay = topDays.last, fileDay < kthDay {
+                            break
+                        }
+                    }
+                    guard let data = try readData(from: entry.url, coordinator: coordinator),
+                          let row = try? decoder.decode(Row.self, from: data) else { continue }
+                    if let upperDay, row.id > upperDay { continue }
+                    guard !isSample(row) else { continue }
+                    rows.append(row)
+                    if let boundedDays {
+                        Self.insertTopDescending(row.id, into: &topDays, maxCount: boundedDays)
+                    }
+                }
+            } catch {
+                readError = error
+            }
+        }
+        if let coordinatorError { throw ContainerStoreError.coordinationFailed(coordinatorError.localizedDescription) }
+        if let readError { throw readError }
+
         rows.sort { $0.id > $1.id }
-        return days.flatMap { $0 > 0 ? Array(rows.prefix($0)) : nil } ?? rows
+        return boundedDays.map { Array(rows.prefix($0)) } ?? rows
     }
 
     // MARK: - Derived body trends (separate from daily summaries and webhook payloads)
@@ -383,6 +671,38 @@ public final class CoordinatedContainerFileStore: HealthContainerStore, @uncheck
 
     public func loadJournalEntries(days: Int? = nil, exactDay: String? = nil) throws -> [JournalEntry] {
         try loadDays(in: directoryURL(BulkheadContainerLayout.journalDirectory), days: days, exactDay: exactDay, excluding: isSample)
+    }
+
+    public func countJournalEntries() throws -> Int {
+        let dir = directoryURL(BulkheadContainerLayout.journalDirectory)
+        let files = try listJSONFiles(in: dir)
+        guard !files.isEmpty else { return 0 }
+
+        var candidateSampleDays = Set<String>()
+        for markerDay in sampleMarkerWorkoutDays() {
+            if let anchor = BulkheadHealthCodec.date(fromDayString: markerDay, timeZone: .gmt) {
+                for offset in Self.sampleJournalOffsets {
+                    let day = BulkheadHealthCodec.dayString(from: anchor.addingTimeInterval(-Double(offset) * 86_400), timeZone: .gmt)
+                    candidateSampleDays.insert(day)
+                }
+            }
+        }
+
+        var fastCount = 0
+        var toInspect: [URL] = []
+        for file in files {
+            let isRegular = (try? file.resourceValues(forKeys: [.isRegularFileKey]))?.isRegularFile == true
+            if isRegular,
+               let day = Self.exactDayStem(for: file),
+               !candidateSampleDays.contains(day) {
+                fastCount += 1
+            } else {
+                toInspect.append(file)
+            }
+        }
+        guard !toInspect.isEmpty else { return fastCount }
+        let inspected: [JournalEntry] = try readHistory(in: dir, files: toInspect) { !isSample($0) }
+        return fastCount + inspected.count
     }
 
     // MARK: - Read-Only Gram Sibling Context
@@ -629,10 +949,102 @@ public final class CoordinatedContainerFileStore: HealthContainerStore, @uncheck
         if let writeError { throw writeError }
     }
 
+    // MARK: - Filename Ordering & Bounded Scan Helpers
+
+    static func isValidDayString(_ raw: Substring) -> Bool {
+        guard raw.utf8.count == 10 else { return false }
+        let bytes = Array(raw.utf8)
+        guard bytes[4] == UInt8(ascii: "-"), bytes[7] == UInt8(ascii: "-") else { return false }
+        func digit(_ b: UInt8) -> Int? {
+            b >= UInt8(ascii: "0") && b <= UInt8(ascii: "9") ? Int(b - UInt8(ascii: "0")) : nil
+        }
+        guard let y0 = digit(bytes[0]), let y1 = digit(bytes[1]), let y2 = digit(bytes[2]), let y3 = digit(bytes[3]),
+              let m0 = digit(bytes[5]), let m1 = digit(bytes[6]),
+              let d0 = digit(bytes[8]), let d1 = digit(bytes[9]) else { return false }
+        let year = y0 * 1000 + y1 * 100 + y2 * 10 + y3
+        let month = m0 * 10 + m1
+        let day = d0 * 10 + d1
+        guard year >= 1, (1...12).contains(month), day >= 1 else { return false }
+        let maxDay: Int
+        switch month {
+        case 1, 3, 5, 7, 8, 10, 12: maxDay = 31
+        case 4, 6, 9, 11: maxDay = 30
+        case 2:
+            let leap = (year % 4 == 0 && year % 100 != 0) || (year % 400 == 0)
+            maxDay = leap ? 29 : 28
+        default: return false
+        }
+        return day <= maxDay
+    }
+
+    static func workoutDayPrefix(for file: URL) -> String? {
+        let stem = file.deletingPathExtension().lastPathComponent
+        let head = stem.prefix(11)
+        guard head.count == 11, head.last == "_" else { return nil }
+        let prefix = head.dropLast()
+        guard isValidDayString(prefix) else { return nil }
+        return String(prefix)
+    }
+
+    static func workoutUUID(for file: URL) -> UUID? {
+        let stem = file.deletingPathExtension().lastPathComponent
+        guard let underscore = stem.lastIndex(of: "_") else { return nil }
+        let suffix = stem[stem.index(after: underscore)...]
+        guard suffix.utf8.count == 36 else { return nil }
+        return UUID(uuidString: String(suffix))
+    }
+
+    static func exactDayStem(for file: URL) -> String? {
+        let stem = file.deletingPathExtension().lastPathComponent
+        guard isValidDayString(stem[...]) else { return nil }
+        return stem
+    }
+
+    private static func orderedNewestFirst(
+        _ files: [URL],
+        dayPrefix: (URL) -> String?
+    ) -> [(url: URL, day: String?)] {
+        files.map { ($0, dayPrefix($0)) }.sorted { lhs, rhs in
+            switch (lhs.day, rhs.day) {
+            case (nil, nil):
+                return lhs.url.lastPathComponent < rhs.url.lastPathComponent
+            case (nil, .some):
+                return true
+            case (.some, nil):
+                return false
+            case let (l?, r?):
+                if l != r { return l > r }
+                return lhs.url.lastPathComponent > rhs.url.lastPathComponent
+            }
+        }
+    }
+
+    private static func insertTopDescending<T: Comparable>(_ value: T, into sortedDescending: inout [T], maxCount: Int) {
+        if sortedDescending.count == maxCount, let smallest = sortedDescending.last, value <= smallest {
+            return
+        }
+        var insertAt = sortedDescending.count
+        while insertAt > 0 && sortedDescending[insertAt - 1] < value {
+            insertAt -= 1
+        }
+        sortedDescending.insert(value, at: insertAt)
+        if sortedDescending.count > maxCount {
+            sortedDescending.removeLast()
+        }
+    }
+
     // WHY: Prepare the directory once to amortize file-presenter messaging. Preparation alone
     // does not grant access to children. Coordinate each actual read on the same coordinator.
     private func readHistory<Row: Decodable>(in directory: URL, including include: (Row) -> Bool) throws -> [Row] {
         let files = try listJSONFiles(in: directory)
+        return try readHistory(in: directory, files: files, including: include)
+    }
+
+    private func readHistory<Row: Decodable>(
+        in directory: URL,
+        files: [URL],
+        including include: (Row) -> Bool
+    ) throws -> [Row] {
         guard !files.isEmpty else { return [] }
         let coordinator = NSFileCoordinator()
         let decoder = BulkheadHealthCodec.makeDecoder()
@@ -659,6 +1071,7 @@ public final class CoordinatedContainerFileStore: HealthContainerStore, @uncheck
 
     func readData(from fileURL: URL, coordinator: NSFileCoordinator = NSFileCoordinator()) throws -> Data? {
         guard fileManager.fileExists(atPath: fileURL.path) else { return nil }
+        onCoordinatedRead?(fileURL)
         var coordinatorError: NSError?
         var readError: Error?
         var result: Data?

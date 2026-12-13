@@ -133,12 +133,26 @@ public struct BallastCommandRouter: Sendable {
     }
 
     /// One coordinated history scan supplies both Today and the recent workouts in Train.
+    // WHY: Bound workout reads to the loaded 90-day physiology window (topping up to 25 recent workouts
+    // when day == nil) so multi-year iCloud archives never stall Today; cardio PRs reflect that loaded window.
     public func todayData(day: String? = nil, referenceDate: Date = Date(), includeGram: Bool = true) throws
         -> (cockpit: BallastCockpitSnapshot, recent: [WorkoutDeltaRecord], hrv: [Double?], resting: [Double?]) {
         let config = try getConfig()
         let (targetDay, dailies) = try history(through: day, referenceDate: referenceDate)
 
-        let workouts = try store.loadWorkouts(since: nil, activityType: nil, limit: nil)
+        let hasExplicitDay = day.map { !$0.isEmpty } ?? false
+        let windowSince = Self.workoutWindowStart(for: dailies, fallbackDay: targetDay, fallbackLookbackDays: 90)
+        let windowUntil = hasExplicitDay ? Self.workoutWindowEnd(throughDay: targetDay) : nil
+        var workouts = try store.loadWorkouts(
+            since: windowSince,
+            until: windowUntil,
+            activityType: nil,
+            limit: nil,
+            matching: nil
+        )
+        if !hasExplicitDay && workouts.count < 25 {
+            workouts = try store.loadWorkouts(since: nil, activityType: nil, limit: 25)
+        }
         let journal = config.scopes.journal ? try mergedJournalEntries(days: nil, exactDay: targetDay, includeGram: includeGram) : []
         let status = try? store.loadSyncStatus()
         let limitedWarning: String? = {
@@ -168,8 +182,7 @@ public struct BallastCommandRouter: Sendable {
     private func history(through day: String?, referenceDate: Date) throws -> (String, [DailyHealthSummary]) {
         if let day, !day.isEmpty {
             guard GramMealValidator.isValidDayString(day) else { throw BallastCommandError.invalidDay(day) }
-            let history = try store.loadDailySummaries(days: nil, exactDay: nil)
-            return (day, Array(history.lazy.filter { $0.day <= day }.prefix(90)))
+            return (day, try store.loadDailySummaries(days: 90, throughDay: day))
         }
         let latest = try store.loadDailySummaries(days: 90, exactDay: nil)
         return (latest.first?.day ?? BulkheadHealthCodec.dayString(from: referenceDate, timeZone: timeZone), latest)
@@ -178,17 +191,29 @@ public struct BallastCommandRouter: Sendable {
     public func explainRecovery(day: String? = nil, referenceDate: Date = Date()) throws -> RecoveryExplanation {
         let config = try getConfig()
         let (targetDay, dailies) = try history(through: day, referenceDate: referenceDate)
-        let workouts = try store.loadWorkouts(since: nil, activityType: nil, limit: nil)
+        let windowSince = Self.workoutWindowStart(for: dailies, fallbackDay: targetDay, fallbackLookbackDays: 90)
+        let windowUntil = Self.workoutWindowEnd(throughDay: targetDay)
+        let workouts = try store.loadWorkouts(
+            since: windowSince,
+            until: windowUntil,
+            activityType: nil,
+            limit: nil,
+            matching: nil
+        )
         let engine = makeEngine(config: config, syncStatus: try? store.loadSyncStatus())
         return engine.explainRecovery(targetDay: targetDay, dailySummaries: dailies, workouts: workouts)
     }
 
+    // WHY: Bound workout reads to the loaded daily trend window (120..446d) so trends and ACWR stay exact
+    // without decoding multi-year archives; cardio PRs reflect that loaded window.
     public func trends(days: Int = 30) throws -> BallastTrendsReport {
         let config = try getConfig()
         let days = min(365, max(1, days))
         let fetchCount = max(120, days + 81)
         let dailies = try store.loadDailySummaries(days: fetchCount, exactDay: nil)
-        let workouts = try store.loadWorkouts(since: nil, activityType: nil, limit: nil)
+        let fallbackDay = dailies.first?.day ?? BulkheadHealthCodec.dayString(from: Date(), timeZone: timeZone)
+        let windowSince = Self.workoutWindowStart(for: dailies, fallbackDay: fallbackDay, fallbackLookbackDays: fetchCount)
+        let workouts = try store.loadWorkouts(since: windowSince, activityType: nil, limit: nil)
         let engine = makeEngine(config: config, syncStatus: try? store.loadSyncStatus())
         var report = engine.evaluateTrends(days: days, dailySummaries: dailies, workouts: workouts,
                                            includeHealthspan: config.scopes.healthspan)
@@ -227,6 +252,7 @@ public struct BallastCommandRouter: Sendable {
         activityType: String? = nil,
         limit: Int? = 25,
         includeSegments: Bool = true,
+        matching predicate: (@Sendable (WorkoutDeltaRecord) -> Bool)? = nil,
         now: Date = Date()
     ) throws -> [WorkoutDeltaRecord] {
         let since: Date?
@@ -236,46 +262,59 @@ public struct BallastCommandRouter: Sendable {
             since = nil
         }
 
-        var items = try store.loadWorkouts(since: since, activityType: activityType, limit: limit)
+        var items = try store.loadWorkouts(
+            since: since,
+            until: nil,
+            activityType: activityType,
+            limit: limit,
+            matching: predicate
+        )
         if !includeSegments {
-            items = items.map { w in
-                WorkoutDeltaRecord(
-                    schemaVersion: w.schemaVersion,
-                    externalUUID: w.externalUUID,
-                    healthKitUUID: w.healthKitUUID,
-                    activityType: w.activityType,
-                    brandName: w.brandName,
-                    isIndoor: w.isIndoor,
-                    isCoached: w.isCoached,
-                    syncIdentifier: w.syncIdentifier,
-                    syncVersion: w.syncVersion,
-                    start: w.start,
-                    end: w.end,
-                    durationSeconds: w.durationSeconds,
-                    distanceMeters: w.distanceMeters,
-                    activeEnergyKcal: w.activeEnergyKcal,
-                    averageHeartRateBPM: w.averageHeartRateBPM,
-                    effortScore: w.effortScore,
-                    effortSource: w.effortSource,
-                    heartRateZones: w.heartRateZones,
-                    runningPowerAvgWatts: w.runningPowerAvgWatts,
-                    runningSpeedAvgMetersPerSecond: w.runningSpeedAvgMetersPerSecond,
-                    runningStrideLengthMeters: w.runningStrideLengthMeters,
-                    runningGroundContactTimeMs: w.runningGroundContactTimeMs,
-                    runningVerticalOscillationCm: w.runningVerticalOscillationCm,
-                    cyclingPowerAvgWatts: w.cyclingPowerAvgWatts,
-                    cyclingSpeedAvgMetersPerSecond: w.cyclingSpeedAvgMetersPerSecond,
-                    cyclingCadenceRPM: w.cyclingCadenceRPM,
-                    swimmingStrokeCount: w.swimmingStrokeCount,
-                    elevationAscendedMeters: w.elevationAscendedMeters,
-                    sourceName: w.sourceName,
-                    segments: [],
-                    events: w.events,
-                    trainingPlanID: w.trainingPlanID
-                )
-            }
+            items = items.map(Self.strippingSegments)
         }
         return items
+    }
+
+    public func workout(id: UUID, includeSegments: Bool = true) throws -> WorkoutDeltaRecord? {
+        guard let item = try store.loadWorkout(matchingID: id) else { return nil }
+        return includeSegments ? item : Self.strippingSegments(item)
+    }
+
+    private static func strippingSegments(_ w: WorkoutDeltaRecord) -> WorkoutDeltaRecord {
+        WorkoutDeltaRecord(
+            schemaVersion: w.schemaVersion,
+            externalUUID: w.externalUUID,
+            healthKitUUID: w.healthKitUUID,
+            activityType: w.activityType,
+            brandName: w.brandName,
+            isIndoor: w.isIndoor,
+            isCoached: w.isCoached,
+            syncIdentifier: w.syncIdentifier,
+            syncVersion: w.syncVersion,
+            start: w.start,
+            end: w.end,
+            durationSeconds: w.durationSeconds,
+            distanceMeters: w.distanceMeters,
+            activeEnergyKcal: w.activeEnergyKcal,
+            averageHeartRateBPM: w.averageHeartRateBPM,
+            effortScore: w.effortScore,
+            effortSource: w.effortSource,
+            heartRateZones: w.heartRateZones,
+            runningPowerAvgWatts: w.runningPowerAvgWatts,
+            runningSpeedAvgMetersPerSecond: w.runningSpeedAvgMetersPerSecond,
+            runningStrideLengthMeters: w.runningStrideLengthMeters,
+            runningGroundContactTimeMs: w.runningGroundContactTimeMs,
+            runningVerticalOscillationCm: w.runningVerticalOscillationCm,
+            cyclingPowerAvgWatts: w.cyclingPowerAvgWatts,
+            cyclingSpeedAvgMetersPerSecond: w.cyclingSpeedAvgMetersPerSecond,
+            cyclingCadenceRPM: w.cyclingCadenceRPM,
+            swimmingStrokeCount: w.swimmingStrokeCount,
+            elevationAscendedMeters: w.elevationAscendedMeters,
+            sourceName: w.sourceName,
+            segments: [],
+            events: w.events,
+            trainingPlanID: w.trainingPlanID
+        )
     }
 
     // MARK: - Generic Workout Supplements, Unified View & Muscle Volume
@@ -332,11 +371,11 @@ public struct BallastCommandRouter: Sendable {
         let config = try getConfig()
         return BallastSyncStatusEnvelope(
             containerPath: store.rootURL.path,
-            workoutsOnDisk: try store.loadWorkouts(since: nil, activityType: nil, limit: nil).count,
-            dailyDaysOnDisk: try store.loadDailySummaries(days: nil, exactDay: nil).count,
+            workoutsOnDisk: try store.countWorkouts(),
+            dailyDaysOnDisk: try store.countDailySummaries(),
             plannedWorkoutsOnDisk: try trainingCalendar().entries.filter { $0.status == .planned }.count,
             pendingGramMealsOnDisk: try store.loadGramMeals(status: .pending).count,
-            journalDaysOnDisk: config.scopes.journal ? try store.loadJournalEntries(days: nil, exactDay: nil).count : 0,
+            journalDaysOnDisk: config.scopes.journal ? try store.countJournalEntries() : 0,
             config: config,
             status: status
         )
@@ -452,7 +491,10 @@ public struct BallastCommandRouter: Sendable {
         let entries = try mergedJournalEntries(days: days + 1, includeGram: includeGram)
         guard !entries.isEmpty else { return [] }
         let dailies = try store.loadDailySummaries(days: days + 81, exactDay: nil)
-        let workouts = try store.loadWorkouts(since: nil, activityType: nil, limit: nil)
+        guard !dailies.isEmpty else { return [] }
+        let fallbackDay = dailies.first?.day ?? BulkheadHealthCodec.dayString(from: Date(), timeZone: timeZone)
+        let windowSince = Self.workoutWindowStart(for: dailies, fallbackDay: fallbackDay, fallbackLookbackDays: days + 81)
+        let workouts = try store.loadWorkouts(since: windowSince, activityType: nil, limit: nil)
         let engine = makeEngine(config: config)
         return JournalImpactCalculator.computeImpacts(
             entries: entries,
@@ -540,6 +582,26 @@ public struct BallastCommandRouter: Sendable {
     }
 
     // MARK: - Private Helpers
+
+    // 48h UTC margin before the earliest loaded civil day covers every timezone (UTC-12..UTC+14) and DST.
+    private static func workoutWindowStart(
+        for dailies: [DailyHealthSummary],
+        fallbackDay: String,
+        fallbackLookbackDays: Int
+    ) -> Date? {
+        if let earliestDay = dailies.map(\.day).min(),
+           let earliestDate = BulkheadHealthCodec.date(fromDayString: earliestDay, timeZone: .gmt) {
+            return earliestDate.addingTimeInterval(-48 * 3600)
+        }
+        guard let targetDate = BulkheadHealthCodec.date(fromDayString: fallbackDay, timeZone: .gmt) else {
+            return nil
+        }
+        return targetDate.addingTimeInterval(-Double(fallbackLookbackDays + 2) * 86_400)
+    }
+
+    private static func workoutWindowEnd(throughDay day: String) -> Date? {
+        BulkheadHealthCodec.date(fromDayString: day, timeZone: .gmt)?.addingTimeInterval(48 * 3600)
+    }
 
     private func makeEngine(config: BallastConfig, syncStatus: SyncStatusRecord? = nil) -> BallastPhysiologyEngine {
         BallastPhysiologyEngine(

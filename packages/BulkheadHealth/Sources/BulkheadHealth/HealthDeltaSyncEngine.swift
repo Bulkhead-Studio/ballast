@@ -513,7 +513,7 @@ public actor HealthDeltaSyncEngine {
         } else if background {
             lookback = Self.defaultIncrementalBackgroundDays
         } else {
-            let count = (try? containerStore.loadDailySummaries(days: nil, exactDay: nil).count) ?? 0
+            let count = (try? containerStore.countDailySummaries()) ?? 0
             lookback = count < Self.backfillThresholdDays ? Self.defaultInitialBackfillDays : Self.defaultIncrementalForegroundDays
         }
 
@@ -648,9 +648,9 @@ public actor HealthDeltaSyncEngine {
         wasDatabaseInaccessible: Bool,
         telemetryMetadata: HealthKitTelemetryMetadata? = nil
     ) -> SyncStatusRecord {
-        let workoutsCount = (try? containerStore.loadWorkouts(since: nil, activityType: nil, limit: nil).count)
+        let workoutsCount = (try? containerStore.countWorkouts())
             ?? previous.workoutsSyncedCount
-        let dailyCount = (try? containerStore.loadDailySummaries(days: nil, exactDay: nil).count)
+        let dailyCount = (try? containerStore.countDailySummaries())
             ?? previous.dailyDaysSyncedCount
         let router = BallastCommandRouter(store: containerStore)
         let scheduledCount = (try? router.trainingCalendar().entries.filter { $0.delivery == .scheduled }.count) ?? previous.scheduledPlansCount

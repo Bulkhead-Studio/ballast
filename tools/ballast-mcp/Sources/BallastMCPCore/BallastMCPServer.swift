@@ -251,17 +251,22 @@ public actor BallastMCPServer {
 
     private func syncStatus(_ grant: AgentGrant) throws -> String {
         let status = try router.store.loadSyncStatus()
+        let config = try router.getConfig()
         var fields: ToolFields = ["waitingForUnlock": .bool(status?.wasDatabaseInaccessible ?? false)]
         if let date = status?.lastSuccessAt {
             fields["lastSuccessAt"] = .string(ISO8601DateFormatter().string(from: date))
         }
         if grant.allows(.workoutsRead) {
-            fields["workoutsOnDisk"] = .int(try permittedWorkouts(router.workouts(limit: nil)).count)
+            let allWorkoutsPermitted = config.features.map { $0.recovery && $0.strength && $0.running } ?? true
+            let count = allWorkoutsPermitted
+                ? try router.store.countWorkouts()
+                : try permittedWorkouts(router.workouts(limit: nil)).count
+            fields["workoutsOnDisk"] = .int(count)
         }
         if grant.allows(.recoveryRead) {
-            fields["dailyDaysOnDisk"] = .int(try router.dailySummaries(days: nil).count)
+            fields["dailyDaysOnDisk"] = .int(try router.store.countDailySummaries())
         }
-        if grant.allows(.nutritionRead), (try router.getConfig().features?.nutrition ?? .points) == .points {
+        if grant.allows(.nutritionRead), (config.features?.nutrition ?? .points) == .points {
             fields["pendingMealsOnDisk"] = .int(try router.listGramMeals(status: .pending).filter {
                 $0.delegation == AgentDelegation(grant)
             }.count)
@@ -326,18 +331,58 @@ public actor BallastMCPServer {
 
     private func toolGetWorkouts(args: [String: JSONValue]) throws -> String {
         let offset = args["offset"]?.intValue ?? 0
+        let pageLimit = args["limit"]?.intValue ?? 25
+        let days = args["days"]?.intValue
+        let activityType = args["activity_type"]?.stringValue
+        let includeSegments = args["include_segments"]?.boolValue ?? true
         let includeSupplements = args["include_supplements"]?.boolValue ?? true
-        let workouts = try router.workouts(
-            days: args["days"]?.intValue,
-            activityType: args["activity_type"]?.stringValue,
-            limit: nil,
-            includeSegments: args["include_segments"]?.boolValue ?? true
-        )
-        let execution = args["execution_id"]?.stringValue.flatMap(UUID.init(uuidString:))
-        let matches = Array(try permittedWorkouts(workouts).filter { execution == nil || $0.externalUUID == execution }
-            .dropFirst(offset).prefix(args["limit"]?.intValue ?? 25))
-        guard includeSupplements else { return try encodePretty(matches) }
-        let supplements = (try? router.workoutSupplements()) ?? [:]
+        let features = try router.getConfig().features
+
+        let matches: [WorkoutDeltaRecord]
+        if let execution = args["execution_id"]?.stringValue.flatMap(UUID.init(uuidString:)) {
+            if offset == 0, let record = try router.workout(id: execution, includeSegments: includeSegments) {
+                let filterActivity = activityType?
+                    .trimmingCharacters(in: .whitespacesAndNewlines)
+                    .lowercased()
+                let matchesActivity = filterActivity.map { $0.isEmpty || record.activityType.lowercased() == $0 } ?? true
+                let matchesDays: Bool = {
+                    guard let days, days > 0,
+                          let since = Calendar.current.date(byAdding: .day, value: -days, to: Date()) else {
+                        return true
+                    }
+                    return record.start >= since
+                }()
+                let matchesFeatures = features.map { $0.includes(record) } ?? true
+                matches = (matchesActivity && matchesDays && matchesFeatures) ? [record] : []
+            } else {
+                matches = []
+            }
+        } else {
+            let (sum, overflow) = offset.addingReportingOverflow(pageLimit)
+            let fetchLimit: Int? = overflow ? nil : sum
+            let featureFilter: (@Sendable (WorkoutDeltaRecord) -> Bool)?
+            if let features {
+                featureFilter = { features.includes($0) }
+            } else {
+                featureFilter = nil
+            }
+            let workouts = try router.workouts(
+                days: days,
+                activityType: activityType,
+                limit: fetchLimit,
+                includeSegments: includeSegments,
+                matching: featureFilter
+            )
+            matches = Array(workouts.dropFirst(offset).prefix(pageLimit))
+        }
+
+        guard includeSupplements, !matches.isEmpty else { return try encodePretty(matches) }
+        var supplements: [UUID: WorkoutSupplement] = [:]
+        for record in matches {
+            if let sup = try? router.workoutSupplement(for: record.externalUUID) {
+                supplements[record.externalUUID] = sup
+            }
+        }
         guard !supplements.isEmpty else { return try encodePretty(matches) }
         let encoder = BulkheadHealthCodec.makeEncoder()
         let decoder = JSONDecoder()
@@ -359,10 +404,13 @@ public actor BallastMCPServer {
         }
         let config = try router.getConfig()
         let features = config.features ?? BallastFeatures()
-        let knownWorkouts = try permittedWorkouts(router.workouts(limit: nil))
+        let matchedWorkout = try router.workout(id: workoutID)
+        let isPermittedWorkout = matchedWorkout.map { record in
+            config.features.map { $0.includes(record) } ?? true
+        } ?? false
         let allowSetsOnlyLift = config.scopes.strength && features.strength && grant.allows(.strengthRead)
         let knownLift: Bool
-        if allowSetsOnlyLift {
+        if !isPermittedWorkout && allowSetsOnlyLift {
             let calendar = try router.trainingCalendar()
             knownLift = calendar.entries.contains {
                 features.allows($0.slot) && ($0.lift?.id == workoutID || $0.workoutID == workoutID)
@@ -370,7 +418,7 @@ public actor BallastMCPServer {
         } else {
             knownLift = false
         }
-        guard knownWorkouts.contains(where: { $0.externalUUID == workoutID }) || knownLift else {
+        guard isPermittedWorkout || knownLift else {
             throw ToolIssue("workout_id", "Workout not found or unavailable for this agent.", code: "not_found")
         }
         let existing = try router.workoutSupplement(for: workoutID)

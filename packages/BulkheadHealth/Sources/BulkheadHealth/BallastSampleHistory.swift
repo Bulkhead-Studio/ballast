@@ -6,7 +6,19 @@ import Foundation
 import BulkheadCore
 
 extension CoordinatedContainerFileStore {
-    private static let samplePrefix = "00000000-0000-4000-8000-00000000"
+    static let samplePrefix = "00000000-0000-4000-8000-00000000"
+    static let sampleJournalOffsets = [2, 6, 12, 18, 25]
+    static let sampleGramOffsets = [4, 10, 16, 22, 28]
+
+    static func isSampleCandidateWorkoutID(_ id: UUID) -> Bool {
+        let raw = id.uuidString
+        guard raw.hasPrefix(samplePrefix), let number = Int(raw.suffix(4)) else { return false }
+        switch number {
+        case 1, 2: return true
+        case 1003...1033 where (number - 1000).isMultiple(of: 3): return true
+        default: return false
+        }
+    }
 
     static func isSample(_ record: WorkoutDeltaRecord) -> Bool {
         let id = record.externalUUID.uuidString
@@ -38,13 +50,31 @@ extension CoordinatedContainerFileStore {
     func isSample(_ entry: JournalEntry) -> Bool {
         entry.note == "20m sauna + electrolytes" &&
             entry.tags == [JournalTagEntry(tag: "sauna"), JournalTagEntry(tag: "magnesium")] &&
-            hasSampleRun(after: entry.day, offsets: [2, 6, 12, 18, 25])
+            hasSampleRun(after: entry.day, offsets: Self.sampleJournalOffsets)
     }
 
     func isSample(_ context: GramSiblingDailyContext) -> Bool {
         context.alcoholPoints == 2 && context.cheatPoints == 0 && context.mealCount == 3 &&
             context.lastMealTimestamp == nil &&
-            hasSampleRun(after: context.day, offsets: [4, 10, 16, 22, 28], generatedAt: context.updatedAt)
+            hasSampleRun(after: context.day, offsets: Self.sampleGramOffsets, generatedAt: context.updatedAt)
+    }
+
+    /// Scans workout filenames without coordinating individual files to locate any legacy demo marker day.
+    func sampleMarkerWorkoutDays() -> [String] {
+        let roots = hasSeparateHealthCache ? [healthCacheURL, rootURL] : [rootURL]
+        let markerID = Self.samplePrefix + "0001"
+        var days = Set<String>()
+        for base in roots {
+            let dir = base.appendingPathComponent(BulkheadContainerLayout.workoutsDirectory, isDirectory: true)
+            guard let files = try? listJSONFiles(in: dir) else { continue }
+            for file in files {
+                guard let day = Self.workoutDayPrefix(for: file),
+                      let id = Self.workoutUUID(for: file),
+                      id.uuidString == markerID else { continue }
+                days.insert(day)
+            }
+        }
+        return Array(days)
     }
 
     // Journal and Gram lack unique IDs. Require the marker run on the exact demo calendar.

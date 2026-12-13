@@ -244,8 +244,7 @@ public actor WorkoutInboxProcessor {
         let rows = access == .authorized ? await scheduler.scheduledPlans() : []
         let agentConfig = try router.store.loadConfig()
         let features = agentConfig?.features ?? BallastFeatures()
-        let workouts = calendar.entries.contains { features.allows($0.slot) }
-            ? try router.store.loadWorkouts(since: nil, activityType: nil, limit: nil) : []
+        let workouts = try loadRelevantWorkouts(for: calendar, command: command, features: features, now: now)
         calendar.recordCompletions(rows: rows, workouts: workouts, features: features)
         if calendar != initial {
             calendar.ownerID = deviceID
@@ -351,6 +350,57 @@ public actor WorkoutInboxProcessor {
                        runningEnabled: agentConfig?.features?.running ?? true)
         if let reviewFailure { throw reviewFailure }
         return report
+    }
+
+    // WHY: Auto-linking only needs workouts around unlinked planned/completed entries (plus direct UUID
+    // lookups for finished lifts and explicit .link actions), avoiding full multi-year workout scans.
+    private func loadRelevantWorkouts(
+        for calendar: TrainingCalendar,
+        command: Command,
+        features: BallastFeatures,
+        now: Date
+    ) throws -> [WorkoutDeltaRecord] {
+        var directIDs = Set<UUID>()
+        var earliestAutoLinkSlot: Date?
+        var hasAutoLinkCandidate = false
+
+        for entry in calendar.entries where features.allows(entry.slot) {
+            if let log = entry.lift, (log.owner == .watch || log.recordsHealth == true),
+               log.finishedAt != nil, !entry.suppressAutoLink, entry.workoutID == nil {
+                directIDs.insert(log.id)
+                continue
+            }
+            if entry.lift == nil, entry.status == .planned || entry.status == .completed,
+               !entry.suppressAutoLink, entry.workoutID == nil {
+                hasAutoLinkCandidate = true
+                if let slotDate = TrainingDay.date(entry.slot.day) {
+                    earliestAutoLinkSlot = earliestAutoLinkSlot.map { min($0, slotDate) } ?? slotDate
+                }
+            }
+        }
+        if case .save(let batch, _, _) = command {
+            for action in batch.actions where action.kind == .link {
+                if let workoutID = action.workoutID { directIDs.insert(workoutID) }
+            }
+        }
+
+        var workouts: [WorkoutDeltaRecord] = []
+        var seen = Set<UUID>()
+        if hasAutoLinkCandidate {
+            let anchor = min(earliestAutoLinkSlot ?? now, now)
+            let since = anchor.addingTimeInterval(-14 * 86_400)
+            for workout in try router.store.loadWorkouts(since: since, activityType: nil, limit: nil)
+            where seen.insert(workout.id).inserted {
+                workouts.append(workout)
+            }
+        }
+        for id in directIDs where !seen.contains(id) {
+            if let workout = try router.store.loadWorkout(matchingID: id),
+               seen.insert(workout.id).inserted {
+                workouts.append(workout)
+            }
+        }
+        return workouts
     }
 }
 

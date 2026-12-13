@@ -152,3 +152,88 @@ private func callTool(_ server: BallastMCPServer, name: String, args: ToolFields
     ])
     #expect(escalateResp.result?.objectValue?["isError"] == .bool(true))
 }
+
+@Test func mcpWorkoutsPaginationExecutionLookupAndFastSyncStatus() async throws {
+    let dir = FileManager.default.temporaryDirectory.appendingPathComponent("ballast-mcp-page-\(UUID().uuidString)")
+    defer { try? FileManager.default.removeItem(at: dir) }
+
+    let store = CoordinatedContainerFileStore(rootURL: dir)
+    let router = BallastCommandRouter(store: store)
+    _ = try router.updateConfig(.init(strengthScope: true, features: .init(recovery: true, strength: true, running: true)))
+    _ = try await grantAccess(store, agentID: "coach", capabilities: [.workoutsRead, .recoveryRead, .trainingRead, .trainingWrite, .settingsRead])
+    let coach = BallastMCPServer(store: store, agentID: "coach")
+
+    let now = Date()
+    var saved: [WorkoutDeltaRecord] = []
+    let sports = ["running", "cycling", "strength_training"]
+    for idx in 0..<30 {
+        let start = now.addingTimeInterval(-Double(idx + 1) * 86_400)
+        let record = WorkoutDeltaRecord(
+            externalUUID: UUID(),
+            activityType: sports[idx % sports.count],
+            brandName: "Workout \(idx)",
+            start: start,
+            end: start.addingTimeInterval(2400),
+            durationSeconds: 2400,
+            distanceMeters: 6000
+        )
+        try store.saveWorkout(record)
+        saved.append(record)
+    }
+    try store.saveDailySummary(DailyHealthSummary(day: BulkheadHealthCodec.dayString(from: now), sleep: SleepSummary(totalHours: 7.5)))
+    let oldRide = saved[25] // cycling, 26 days ago
+    _ = try router.saveWorkoutSupplement(WorkoutSupplement(workoutID: oldRide.externalUUID, title: "Old Ride Note", notes: "Steady"))
+
+    // 1. Offset + limit pagination returns exact slice [5..<10].
+    let pageResp = try await callTool(coach, name: "get_workouts", args: ["offset": .int(5), "limit": .int(5)])
+    let pageText = try #require(pageResp.result?.objectValue?["content"]?.arrayValue?.first?.objectValue?["text"]?.stringValue)
+    let pageItems = try BulkheadHealthCodec.makeDecoder().decode([WorkoutDeltaRecord].self, from: Data(pageText.utf8))
+    #expect(pageItems.map(\.externalUUID) == Array(saved[5..<10]).map(\.externalUUID))
+
+    // 2. Direct execution_id lookup returns old ride with supplement, enforces activity_type/days/offset.
+    let idResp = try await callTool(coach, name: "get_workouts", args: ["execution_id": .string(oldRide.externalUUID.uuidString)])
+    let idText = try #require(idResp.result?.objectValue?["content"]?.arrayValue?.first?.objectValue?["text"]?.stringValue)
+    #expect(idText.contains("Old Ride Note"))
+    let idDecoded = try BulkheadHealthCodec.makeDecoder().decode([WorkoutDeltaRecord].self, from: Data(idText.utf8))
+    #expect(idDecoded.map(\.externalUUID) == [oldRide.externalUUID])
+
+    let idOffsetResp = try await callTool(coach, name: "get_workouts", args: [
+        "execution_id": .string(oldRide.externalUUID.uuidString),
+        "offset": .int(1)
+    ])
+    let idOffsetItems = try #require(idOffsetResp.result?.objectValue?["structuredContent"]?.objectValue?["items"]?.arrayValue)
+    #expect(idOffsetItems.isEmpty)
+
+    let idWrongSport = try await callTool(coach, name: "get_workouts", args: [
+        "execution_id": .string(oldRide.externalUUID.uuidString),
+        "activity_type": .string("running")
+    ])
+    let idWrongSportItems = try #require(idWrongSport.result?.objectValue?["structuredContent"]?.objectValue?["items"]?.arrayValue)
+    #expect(idWrongSportItems.isEmpty)
+
+    let idTooOld = try await callTool(coach, name: "get_workouts", args: [
+        "execution_id": .string(oldRide.externalUUID.uuidString),
+        "days": .int(7)
+    ])
+    let idTooOldItems = try #require(idTooOld.result?.objectValue?["structuredContent"]?.objectValue?["items"]?.arrayValue)
+    #expect(idTooOldItems.isEmpty)
+
+    // 3. Fast get_sync_status reports exact counts.
+    let statusResp = try await callTool(coach, name: "get_sync_status")
+    let statusObj = try #require(statusResp.result?.objectValue?["structuredContent"]?.objectValue)
+    #expect(statusObj["workoutsOnDisk"] == .int(30))
+    #expect(statusObj["dailyDaysOnDisk"] == .int(1))
+
+    // 4. Feature-restricted pagination never short-circuits before finding permitted workouts.
+    _ = try router.updateConfig(.init(features: .init(recovery: false, strength: true, running: false)))
+    let strengthOnly = saved.filter { $0.activityType == "strength_training" }
+    let restrictedResp = try await callTool(coach, name: "get_workouts", args: ["offset": .int(2), "limit": .int(3)])
+    let restrictedText = try #require(restrictedResp.result?.objectValue?["content"]?.arrayValue?.first?.objectValue?["text"]?.stringValue)
+    let restrictedItems = try BulkheadHealthCodec.makeDecoder().decode([WorkoutDeltaRecord].self, from: Data(restrictedText.utf8))
+    #expect(restrictedItems.map(\.externalUUID) == Array(strengthOnly[2..<5]).map(\.externalUUID))
+
+    // Feature-restricted get_sync_status counts only permitted workouts.
+    let restrictedStatus = try await callTool(coach, name: "get_sync_status")
+    let restrictedObj = try #require(restrictedStatus.result?.objectValue?["structuredContent"]?.objectValue)
+    #expect(restrictedObj["workoutsOnDisk"] == .int(strengthOnly.count))
+}
