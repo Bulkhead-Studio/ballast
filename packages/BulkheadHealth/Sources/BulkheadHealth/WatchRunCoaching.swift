@@ -454,10 +454,15 @@ public struct RollingCadenceEstimator: Sendable {
     public mutating func record(elapsedSeconds: Double, cumulativeSteps: Double) -> Double? {
         guard elapsedSeconds.isFinite, cumulativeSteps.isFinite, elapsedSeconds >= 0, cumulativeSteps >= 0 else { return nil }
         if let last = samples.last {
-            if elapsedSeconds - last.elapsedSeconds < 1.0 {
-                // Coalesce high-frequency multi-sensor callbacks (~1 Hz bucket) so the window never collapses below windowSeconds.
+            if elapsedSeconds <= last.elapsedSeconds {
                 samples[samples.count - 1] = Point(
-                    elapsedSeconds: max(last.elapsedSeconds, elapsedSeconds),
+                    elapsedSeconds: last.elapsedSeconds,
+                    cumulativeSteps: max(last.cumulativeSteps, cumulativeSteps)
+                )
+            } else if samples.count >= 2 && floor(elapsedSeconds) == floor(last.elapsedSeconds) {
+                // Coalesce high-frequency multi-sensor callbacks within the same 1s bucket without drifting the anchor.
+                samples[samples.count - 1] = Point(
+                    elapsedSeconds: elapsedSeconds,
                     cumulativeSteps: max(last.cumulativeSteps, cumulativeSteps)
                 )
             } else {

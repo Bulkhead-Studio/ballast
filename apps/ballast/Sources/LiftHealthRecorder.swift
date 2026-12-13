@@ -492,7 +492,7 @@ final class LiftHealthRecorder: NSObject, HKWorkoutSessionDelegate {
                     self.handleWatchEndedLocally(execution: id)
                 case .logCurrentSet, .skipCurrentSet, .endRest:
                     self.onWatchCommand?(packet)
-                case .snapshot, .finish, .discard:
+                case .snapshot, .finish, .discard, .cardioLaunch:
                     break
                 }
             }
