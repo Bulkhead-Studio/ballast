@@ -33,4 +33,4 @@ Keep existing apps installed and stop using their widgets or Shortcuts during th
 
 ## Optional provisioning
 
-For App Store Connect provisioning, set `ASC_OP_VAULT` and `ASC_OP_ITEM` for a 1Password item with a `.p8` attachment and `issuer-id` field. Alternatively set `ASC_KEY_PATH`, `ASC_KEY_ID` and `ASC_ISSUER_ID`. Use the environment or ignored local signing file. Drydock removes its temporary 1Password files on exit.
+For App Store Connect provisioning, set `ASC_OP_VAULT` and `ASC_OP_ITEM` for a 1Password item with a `.p8` attachment and `issuer-id` field. For headless runs (SSH or background agents), place a read-only 1Password Service Account token scoped to that vault at `~/.config/drydock/op-service-account-token` (`chmod 600`, overridable via `ASC_OP_TOKEN_FILE` or `OP_SERVICE_ACCOUNT_TOKEN`). Alternatively set `ASC_KEY_PATH`, `ASC_KEY_ID` and `ASC_ISSUER_ID`. Use the environment or ignored local signing file. Drydock scopes the token strictly to its `op` calls and removes temporary 1Password files on exit.

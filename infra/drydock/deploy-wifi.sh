@@ -112,6 +112,8 @@ ASC_KEY_ID="${ASC_KEY_ID:-$(read_xcconfig_val ASC_KEY_ID)}"
 ASC_ISSUER_ID="${ASC_ISSUER_ID:-$(read_xcconfig_val ASC_ISSUER_ID)}"
 ASC_OP_VAULT="${ASC_OP_VAULT:-$(read_xcconfig_val ASC_OP_VAULT)}"
 ASC_OP_ITEM="${ASC_OP_ITEM:-$(read_xcconfig_val ASC_OP_ITEM)}"
+ASC_OP_TOKEN_FILE="${ASC_OP_TOKEN_FILE:-$(read_xcconfig_val ASC_OP_TOKEN_FILE)}"
+ASC_OP_TOKEN_FILE="${ASC_OP_TOKEN_FILE/#\~/$HOME}"
 
 DRYDOCK_TMP_DIR="$(mktemp -d)"
 chmod 700 "$DRYDOCK_TMP_DIR"
@@ -129,7 +131,40 @@ fi
 
 if [[ -z "$ASC_KEY_PATH" && -n "$ASC_OP_VAULT" && -n "$ASC_OP_ITEM" ]]; then
   if command -v op >/dev/null 2>&1; then
-    op item get "$ASC_OP_ITEM" --vault "$ASC_OP_VAULT" --format json > "$DRYDOCK_TMP_DIR/item.json"
+    DRYDOCK_OP_TOKEN=""
+    if [[ -z "${OP_SERVICE_ACCOUNT_TOKEN:-}" ]]; then
+      OP_TOKEN_SOURCE=""
+      if [[ -n "$ASC_OP_TOKEN_FILE" ]]; then
+        if [[ ! -f "$ASC_OP_TOKEN_FILE" ]]; then
+          echo "drydock: ASC_OP_TOKEN_FILE not found: $ASC_OP_TOKEN_FILE" >&2
+          exit 1
+        fi
+        OP_TOKEN_SOURCE="$ASC_OP_TOKEN_FILE"
+      elif [[ -f "$HOME/.config/drydock/op-service-account-token" ]]; then
+        OP_TOKEN_SOURCE="$HOME/.config/drydock/op-service-account-token"
+      fi
+      if [[ -n "$OP_TOKEN_SOURCE" ]]; then
+        if ! python3 -c 'import os, stat, sys; st = os.stat(sys.argv[1]); sys.exit(0 if stat.S_ISREG(st.st_mode) and (st.st_mode & 0o077) == 0 else 1)' "$OP_TOKEN_SOURCE"; then
+          echo "drydock: refusing to read 1Password service account token with loose permissions: $OP_TOKEN_SOURCE (run: chmod 600 \"$OP_TOKEN_SOURCE\")" >&2
+          exit 1
+        fi
+        DRYDOCK_OP_TOKEN="$(tr -d '\r\n' < "$OP_TOKEN_SOURCE")"
+        if [[ -z "$DRYDOCK_OP_TOKEN" ]]; then
+          echo "drydock: 1Password service account token file is empty: $OP_TOKEN_SOURCE" >&2
+          exit 1
+        fi
+      fi
+    fi
+
+    run_op() {
+      if [[ -n "$DRYDOCK_OP_TOKEN" ]]; then
+        OP_SERVICE_ACCOUNT_TOKEN="$DRYDOCK_OP_TOKEN" op "$@"
+      else
+        op "$@"
+      fi
+    }
+
+    run_op item get "$ASC_OP_ITEM" --vault "$ASC_OP_VAULT" --format json > "$DRYDOCK_TMP_DIR/item.json"
     read -r OP_REF PARSED_KEY_ID PARSED_ISSUER_ID < <(python3 - "$DRYDOCK_TMP_DIR/item.json" <<'PY'
 import json, re, sys
 d = json.load(open(sys.argv[1]))
@@ -153,11 +188,12 @@ PY
 )
     if [[ -n "$OP_REF" && -n "$PARSED_KEY_ID" && -n "$PARSED_ISSUER_ID" ]]; then
       ASC_KEY_PATH="$DRYDOCK_TMP_DIR/AuthKey_${PARSED_KEY_ID}.p8"
-      op read "$OP_REF" --out-file "$ASC_KEY_PATH" --force >/dev/null
+      run_op read "$OP_REF" --out-file "$ASC_KEY_PATH" --force >/dev/null
       chmod 600 "$ASC_KEY_PATH"
       ASC_KEY_ID="${ASC_KEY_ID:-$PARSED_KEY_ID}"
       ASC_ISSUER_ID="${ASC_ISSUER_ID:-$PARSED_ISSUER_ID}"
     fi
+    unset DRYDOCK_OP_TOKEN
     rm -f "$DRYDOCK_TMP_DIR/item.json"
   fi
 fi

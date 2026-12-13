@@ -4,8 +4,11 @@ BULKHEAD_BUNDLE_ID_PREFIX = com.example.bulkhead
 MESSANEN_BUNDLE_ID_PREFIX = $(BULKHEAD_BUNDLE_ID_PREFIX).messanen
 
 // Optional: headless App Store Connect API provisioning (choose EITHER 1Password CLI OR local .p8 path).
+// For headless 1Password runs, place a read-only Service Account token at ~/.config/drydock/op-service-account-token (chmod 600),
+// or override its path with ASC_OP_TOKEN_FILE.
 // ASC_OP_VAULT = YOUR_1PASSWORD_VAULT
 // ASC_OP_ITEM = YOUR_ASC_API_ITEM
+// ASC_OP_TOKEN_FILE = /Users/you/.config/drydock/op-service-account-token
 // ASC_KEY_PATH = /absolute/path/to/AuthKey_YOURKEYID.p8
 // ASC_KEY_ID = YOUR_ASC_KEY_ID
 // ASC_ISSUER_ID = YOUR_ASC_ISSUER_UUID
