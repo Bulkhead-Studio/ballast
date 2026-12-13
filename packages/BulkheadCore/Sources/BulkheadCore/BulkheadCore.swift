@@ -20,6 +20,8 @@ public enum BulkheadContainerLayout: Sendable {
     public static let plannedWorkoutsDirectory = "inbox/planned-workouts"
     public static let gramMealsInboxDirectory = "inbox/gram-meals"
     public static let journalDirectory = "journal"
+    public static let conditionsDirectory = "conditions"
+    public static let conditionsFilename = "conditions.json"
     public static let configDirectory = "config"
     public static let configFilename = "ballast-config.json"
     public static let gramContextDirectory = "siblings/gram"

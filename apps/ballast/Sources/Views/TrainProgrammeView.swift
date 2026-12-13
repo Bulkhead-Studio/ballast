@@ -1,6 +1,6 @@
-// TrainProgrammeView — Browse the accepted block without leaving Train.
-// INVARIANT: Each chart uses its own scale and its bars share programme weeks.
-// WHY: A lifter can inspect a movement across the block before opening one occurrence.
+// TrainProgrammeView — Browse the accepted training program block without leaving Train.
+// INVARIANT: Each chart uses its own scale and its bars span the card cleanly without left-alignment dead space.
+// WHY: A lifter can inspect volume and targets across the block with zero agent-config clutter.
 
 import SwiftUI
 import BulkheadHealth
@@ -15,13 +15,16 @@ struct TrainProgrammeView: View {
     let openWeek: () -> Void
     let openSlot: (TrainingSlot) -> Void
     @State private var showingTargets = false
-    @ScaledMetric(relativeTo: .caption) private var column: CGFloat = 39
+    @ScaledMetric(relativeTo: .caption) private var minColumn: CGFloat = 40
 
     var body: some View {
         let overview = TrainProgramme(program: program, entries: state.training.entries.filter {
             state.features.allows($0.slot)
         })
         let current = overview.weeks.first { $0.id == week }
+        let hasStrengthBars = state.features.strength && overview.weeks.contains { $0.sets > 0 }
+        let hasRunBars = state.features.running && overview.weeks.contains { $0.seconds > 0 }
+
         Section {
             HStack {
                 Menu {
@@ -37,7 +40,7 @@ struct TrainProgrammeView: View {
                         Text("\(program.startDay.trainDateLabel) – \(program.trainEndDay.trainDateLabel) · \(program.weeks) weeks")
                             .font(.subheadline).foregroundStyle(.secondary)
                     }.multilineTextAlignment(.leading)
-                }.tint(.primary).accessibilityLabel("Choose programme, \(program.name)")
+                }.tint(.primary).accessibilityLabel("Choose program, \(program.name)")
                 Spacer(minLength: 4)
                 if !overview.targets.isEmpty {
                     Button { showingTargets = true } label: {
@@ -51,18 +54,35 @@ struct TrainProgrammeView: View {
             .listRowBackground(Color.clear)
             .listRowInsets(EdgeInsets(top: 2, leading: 2, bottom: 2, trailing: 2))
         }
+
         Section {
             VStack(alignment: .leading, spacing: 14) {
-                chart(overview.weeks)
-                if overview.weeks.contains(where: { $0.untimed > 0 }) {
+                if hasStrengthBars || hasRunBars {
+                    chart(overview.weeks, showStrength: hasStrengthBars, showRuns: hasRunBars)
+                } else {
+                    VStack(spacing: 8) {
+                        Image(systemName: "chart.bar.xaxis")
+                            .font(.title2)
+                            .foregroundStyle(.secondary)
+                        Text("No sessions scheduled in \(program.name) yet.")
+                            .font(.subheadline)
+                            .foregroundStyle(.secondary)
+                            .multilineTextAlignment(.center)
+                    }
+                    .frame(maxWidth: .infinity)
+                    .padding(.vertical, 18)
+                }
+                if hasRunBars && overview.weeks.contains(where: { $0.untimed > 0 }) {
                     Text("Only runs with a full time target count toward minutes. A dash means no timed runs.")
                         .font(.footnote).foregroundStyle(.secondary)
                 }
-            }.padding(.vertical, 5)
+            }
+            .padding(.vertical, 6)
         }
         .sheet(isPresented: $showingTargets) {
             TrainLiftTargets(overview: overview, library: state.training.strengthLibrary, week: week, open: openSlot)
         }
+
         if let current {
             Section {
                 Button(action: openWeek) {
@@ -79,6 +99,7 @@ struct TrainProgrammeView: View {
                     }.padding(.vertical, 3).contentShape(Rectangle())
                 }.buttonStyle(.plain)
             }
+
             if state.features.strength {
                 let muscleReport = MuscleVolumeEngine.weeklyVolume(
                     calendar: state.training,
@@ -138,17 +159,6 @@ struct TrainProgrammeView: View {
                 }
             }
         }
-        if state.externalAgentsEnabled {
-            Section {
-                Button { state.sheet = .trainingReview } label: {
-                    LabeledContent {
-                        if let grant = state.training.grant, grant.programID == program.id {
-                            Text("\(grant.agentID) · through \(grant.throughDay.trainDateLabel)")
-                        } else { Text("Review first") }
-                    } label: { Label("Agent access", systemImage: "person.badge.key") }
-                }
-            }
-        }
     }
 
     private func volume(_ item: TrainProgramme.Week) -> String {
@@ -163,68 +173,80 @@ struct TrainProgrammeView: View {
             .compactMap { $0 }.joined(separator: ", ")
     }
 
-    private func chart(_ weeks: [TrainProgramme.Week]) -> some View {
+    private func chart(_ weeks: [TrainProgramme.Week], showStrength: Bool, showRuns: Bool) -> some View {
         let maxSets = Double(max(1, weeks.map(\.sets).max() ?? 0))
         let maxTime = max(1, weeks.map(\.seconds).max() ?? 0)
         let sets = BulkheadPalette.marineBrass
         let run = BulkheadPalette.gaugeEmerald
-        let band = 72 + column * 0.52
-        let title = column * 0.86
-        return ScrollViewReader { reader in
-            ScrollView(.horizontal) {
-                HStack(spacing: 0) {
-                    ForEach(weeks) { item in
-                        let selected = item.id == week
-                        Button { focus(item.start) } label: {
-                            VStack(spacing: 0) {
-                                if state.features.strength {
-                                    bar(String(item.sets), value: Double(item.sets) / maxSets, color: sets, selected: selected)
-                                        .frame(height: band).padding(.top, title)
+        let band: CGFloat = 86
+        let titleHeight: CGFloat = 28
+        let rowsCount = (showStrength ? 1 : 0) + (showRuns ? 1 : 0)
+        let totalHeight = CGFloat(rowsCount) * (band + titleHeight) + 34
+
+        return GeometryReader { geo in
+            let colWidth = max(minColumn, geo.size.width / CGFloat(max(1, weeks.count)))
+            let barWidth = min(28, max(16, colWidth * 0.44))
+
+            ScrollViewReader { reader in
+                ScrollView(.horizontal) {
+                    HStack(spacing: 0) {
+                        ForEach(weeks) { item in
+                            let selected = item.id == week
+                            Button { focus(item.start) } label: {
+                                VStack(spacing: 0) {
+                                    if showStrength {
+                                        bar(String(item.sets), value: Double(item.sets) / maxSets, color: sets, selected: selected, width: barWidth)
+                                            .frame(height: band).padding(.top, titleHeight)
+                                    }
+                                    if showRuns {
+                                        bar(item.minutes, value: item.seconds / maxTime, color: run, selected: selected, width: barWidth)
+                                            .frame(height: band).padding(.top, titleHeight)
+                                    }
+                                    Text("W\(item.id)").font(.caption.weight(.semibold))
+                                        .foregroundStyle(selected ? Color(uiColor: .systemBackground) : Color.secondary)
+                                        .padding(.horizontal, 9).padding(.vertical, 5)
+                                        .background(selected ? Color.primary : Color.clear, in: .capsule)
                                 }
-                                if state.features.running {
-                                    bar(item.minutes, value: item.seconds / maxTime, color: run, selected: selected)
-                                        .frame(height: band).padding(.top, title)
-                                }
-                                Text("W\(item.id)").font(.caption.weight(.semibold))
-                                    .foregroundStyle(selected ? Color(uiColor: .systemBackground) : Color.secondary)
-                                    .frame(maxWidth: .infinity).padding(.vertical, 5)
-                                    .background(selected ? Color.primary : Color.clear, in: .capsule)
-                            }.frame(width: column).contentShape(Rectangle())
+                                .frame(width: colWidth)
+                                .contentShape(Rectangle())
+                            }
+                            .buttonStyle(.plain).id(item.id)
+                            .accessibilityLabel("Week \(item.id), \(item.range)")
+                            .accessibilityValue(values(item))
+                            .accessibilityAddTraits(selected ? .isSelected : [])
                         }
-                        .buttonStyle(.plain).id(item.id)
-                        .accessibilityLabel("Week \(item.id), \(item.range)")
-                        .accessibilityValue(values(item))
-                        .accessibilityAddTraits(selected ? .isSelected : [])
                     }
+                    .frame(minWidth: geo.size.width)
                 }
+                .scrollIndicators(.hidden)
+                .overlay(alignment: .topLeading) {
+                    VStack(alignment: .leading, spacing: band) {
+                        if showStrength { heading("Working sets", icon: "dumbbell.fill", color: sets).frame(height: titleHeight) }
+                        if showRuns { heading("Running minutes", icon: "figure.run", color: run).frame(height: titleHeight) }
+                    }.allowsHitTesting(false)
+                }
+                .onAppear { reader.scrollTo(week, anchor: .center) }
+                .onChange(of: week) { _, index in reader.scrollTo(index, anchor: .center) }
             }
-            .scrollIndicators(.hidden)
-            .overlay(alignment: .topLeading) {
-                VStack(alignment: .leading, spacing: band) {
-                    if state.features.strength { heading("Working sets", icon: "dumbbell.fill", color: sets).frame(height: title) }
-                    if state.features.running { heading("Running minutes", icon: "figure.run", color: run).frame(height: title) }
-                }.allowsHitTesting(false)
-            }
-            .onAppear { reader.scrollTo(week, anchor: .center) }
-            .onChange(of: week) { _, index in reader.scrollTo(index, anchor: .center) }
         }
+        .frame(height: totalHeight)
     }
 
     private func heading(_ text: String, icon: String, color: Color) -> some View {
         HStack(spacing: 8) {
-            Image(systemName: icon).foregroundStyle(color).frame(width: 23)
-            Text(text).font(.headline)
+            Image(systemName: icon).foregroundStyle(color).frame(width: 22)
+            Text(text).font(.subheadline.weight(.semibold))
         }
     }
 
-    private func bar(_ label: String, value: Double, color: Color, selected: Bool) -> some View {
+    private func bar(_ label: String, value: Double, color: Color, selected: Bool, width: CGFloat) -> some View {
         VStack(spacing: 5) {
             Spacer(minLength: 0)
             Text(label).font(.caption.monospacedDigit().weight(selected ? .bold : .medium))
                 .lineLimit(1).minimumScaleFactor(0.68).foregroundStyle(selected ? .primary : .secondary)
-            RoundedRectangle(cornerRadius: 5)
-                .fill(color.opacity(selected ? 1 : 0.4))
-                .frame(width: column * 0.56, height: max(2, 62 * value))
+            RoundedRectangle(cornerRadius: 6, style: .continuous)
+                .fill(color.opacity(selected ? 1 : 0.42))
+                .frame(width: width, height: max(3, 56 * value))
         }.padding(.bottom, 8)
     }
 }

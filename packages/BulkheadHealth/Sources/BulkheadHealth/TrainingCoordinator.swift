@@ -309,7 +309,7 @@ public actor WorkoutInboxProcessor {
                 try calendar.checkTrainingAccess(request.batch, config: config, agentID: request.agentID,
                                                  grantID: request.grantID, now: now)
                 let result = try calendar.applying(request.batch, agentID: request.agentID, now: now,
-                                                   grantID: request.grantID)
+                                                   grantID: request.grantID, config: config)
                 guard result.preview.digest == request.digest else {
                     throw TrainingError.conflict("digest", "The preview has changed.")
                 }
@@ -321,7 +321,7 @@ public actor WorkoutInboxProcessor {
                     let batch = proposal.batch
                     try calendar.checkTrainingAccess(batch, config: config, agentID: request.agentID,
                                                      grantID: request.grantID, now: now)
-                    let revised = try calendar.applying(batch, agentID: request.agentID, now: now, grantID: request.grantID)
+                    let revised = try calendar.applying(batch, agentID: request.agentID, now: now, grantID: request.grantID, config: config)
                     calendar = revised.calendar
                     for i in calendar.entries.indices where proposal.edits[calendar.entries[i].id] != nil {
                         calendar.entries[i].pinned = true

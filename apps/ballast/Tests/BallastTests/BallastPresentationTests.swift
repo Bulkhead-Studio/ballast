@@ -8,12 +8,12 @@ import BulkheadHealth
 @testable import Ballast
 
 @Test func existingLinksOpenTheCuratedDestinations() throws {
-    #expect(BallastTab.allCases == [.today, .train, .trends, .journal, .nutrition, .scale])
+    #expect(BallastTab.allCases == [.today, .train, .weight, .biology, .nutrition])
     for (tokens, route): ([String], BallastRoute) in [
         (["cockpit", "today", "", "unknown"], .tab(.today)),
         (["train", "watch", "plans", "/TRAIN"], .tab(.train)),
-        (["journal", "habits"], .tab(.journal)),
-        (["healthspan", "trends"], .tab(.trends)),
+        (["scale", "weight"], .tab(.weight)),
+        (["journal", "habits", "healthspan", "trends", "biology", "conditions"], .tab(.biology)),
         (["settings", "scopes", "ballast-mcp"], .settings),
         (["sync"], .sync)
     ] {
@@ -26,21 +26,25 @@ import BulkheadHealth
     #expect(BallastRoute(external) == nil)
 }
 
-@MainActor @Test func disabledJournalNeverLeavesAnInvisibleTabSelected() async throws {
+@MainActor @Test func disabledWeightNeverLeavesAnInvisibleTabSelected() async throws {
     let state = BallastAppState()
-    let link = try #require(URL(string: "ballast://journal"))
+    let link = try #require(URL(string: "ballast://weight"))
     await state.handleDeepLink(link)
-    #expect(state.selectedTab == .journal)
-    state.config.scopes.journal = false
-    #expect(state.selectedTab == .today)
-    state.sheet = .settings
-    await state.handleDeepLink(link)
-    #expect(state.sheet == nil)
+    // Scale starts off in default BallastFeatures; deep link falls back to Today.
     #expect(state.selectedTab == .today)
     await state.handleDeepLink(try #require(URL(string: "ballast://plans")))
     await state.handleDeepLink(try #require(URL(string: "ballast://settings")))
     #expect(state.sheet == .settings)
     #expect(state.selectedTab == .train)
+}
+
+@Test func preferredProgramChoosesPopulatedActiveProgramOverEmptyPlaceholder() {
+    let empty = TrainingProgram(name: "Test", startDay: "2026-12-12", timeZone: "UTC", weeks: 8)
+    let active = TrainingProgram(name: "Upper/Lower + Z2 & Sprints", startDay: "2026-12-13", timeZone: "UTC", weeks: 4)
+    let slot = TrainingSlot(programID: active.id, day: "2026-12-13", timeZone: "UTC", title: "L1", activity: "strength_training",
+                            exercises: [StrengthExercise(name: "Deadlift")])
+    let picked = TrainView.preferredProgram(in: [empty, active], entries: [TrainingEntry(slot: slot)], on: "2026-12-13")
+    #expect(picked?.id == active.id)
 }
 
 @Test func trainingMergesWatchOccurrencesWithoutLosingDifferentDaysOrActivities() throws {
@@ -112,10 +116,11 @@ import BulkheadHealth
     )
     #expect(!state.showsBody && !state.showsNutrition)
     let points = BallastFeatures(recovery: false, strength: false, running: false, nutrition: .points)
-    #expect(points.tabs(journal: true) == [.nutrition])
+    #expect(points.tabs() == [.nutrition])
     #expect(!points.usesHealthSummary)
     #expect(BallastHealthKitPermissions.readTypes(for: points).isEmpty)
-    #expect(BallastFeatures(recovery: false, strength: false, running: true).tabs(journal: false) == [.train])
+    #expect(BallastFeatures(recovery: false, strength: false, running: true).tabs() == [.train])
+    #expect(BallastFeatures(recovery: true, strength: true, running: true, scale: true, nutrition: .points).tabs() == [.today, .train, .weight, .biology, .nutrition])
 }
 
 @MainActor @Test func unrecognizedJournalInputIsReportedToTheEditor() async {

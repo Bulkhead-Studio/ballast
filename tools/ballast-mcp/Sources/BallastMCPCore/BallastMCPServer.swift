@@ -184,6 +184,10 @@ public actor BallastMCPServer {
                 payloadJSON = try encodePretty(rows.dropFirst(offset).map(grant.summary))
             case "get_medications":
                 payloadJSON = try toolGetMedications(args: args)
+            case "get_health_conditions":
+                payloadJSON = try encodePretty(router.healthConditions())
+            case "log_condition_episode":
+                payloadJSON = try toolLogConditionEpisode(args: args)
             case "request_ballast_sync":
                 guard let id = args["change_id"]?.stringValue.flatMap(UUID.init(uuidString:)) else {
                     throw ToolIssue("change_id", "Supply a stable request UUID")
@@ -442,6 +446,28 @@ public actor BallastMCPServer {
         let includeArchived = args["include_archived"]?.boolValue ?? false
         let doseDays = args["dose_days"]?.intValue ?? 30
         return try encodePretty(try router.medications(includeArchived: includeArchived, doseDays: doseDays))
+    }
+
+    private func toolLogConditionEpisode(args: [String: JSONValue]) throws -> String {
+        guard let active = args["active"]?.boolValue else {
+            throw ToolIssue("active", "Specify whether an episode is active (true) or ended (false).")
+        }
+        let id = args["condition_id"]?.stringValue.flatMap(UUID.init(uuidString:))
+        let name = args["condition_name"]?.stringValue
+        guard id != nil || (name?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty == false) else {
+            throw ToolIssue("condition_name", "Provide condition_id or condition_name.")
+        }
+        let kind = args["kind"]?.stringValue.flatMap(HealthConditionKind.init(rawValue:)) ?? .chronic
+        let severity = args["severity"]?.stringValue.flatMap(EpisodeSeverity.init(rawValue:)) ?? .moderate
+        let saved = try router.setConditionEpisode(
+            conditionID: id,
+            conditionName: name,
+            kind: kind,
+            active: active,
+            severity: severity,
+            notes: args["notes"]?.stringValue
+        )
+        return try encodePretty(saved)
     }
 
     // MARK: - Points meals

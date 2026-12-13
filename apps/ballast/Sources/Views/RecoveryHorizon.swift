@@ -1,6 +1,6 @@
-// RecoveryHorizon — A static shoreline and a single calibrated recovery dial.
-// INVARIANT: No frames, timers or placeholder scores. The arc always uses the day's actual score.
-// WHY: Sleep, strain and energy have different units and deserve separate controls.
+// RecoveryHorizon — Scroll-reactive atmospheric shoreline and calibrated recovery dial.
+// INVARIANT: No polling timers or placeholder scores; scroll parallax responds purely to native ScrollView geometry.
+// WHY: Gives Today organic depth and smooth Light/Dark card transitions without background CPU cost.
 
 import BulkheadHealth
 import SwiftUI
@@ -53,17 +53,19 @@ struct RecoveryHorizon: View {
                         var line = Path()
                         line.move(to: point(progress, r))
                         line.addLine(to: point(progress, r + (tick.isMultiple(of: 5) ? 8 : 4)))
-                        context.stroke(line, with: .color(.primary.opacity(tick.isMultiple(of: 5) ? 0.56 : 0.24)),
+                        context.stroke(line, with: .color(.primary.opacity(tick.isMultiple(of: 5) ? 0.52 : 0.22)),
                                        style: .init(lineWidth: 1.3, lineCap: .round))
                     }
                     let style = StrokeStyle(lineWidth: 11, lineCap: .round)
-                    context.stroke(arc(1), with: .color(.primary.opacity(0.12)), style: style)
+                    context.stroke(arc(1), with: .color(.primary.opacity(scheme == .dark ? 0.14 : 0.10)), style: style)
                     if recovery != nil {
                         let end = point(fraction, r - 13)
                         context.stroke(arc(fraction), with: .linearGradient(
                             Gradient(colors: [accent.opacity(0.62), accent]), startPoint: point(0, r), endPoint: end), style: style)
-                        context.fill(Path(ellipseIn: CGRect(x: end.x-3.5, y: end.y-3.5, width: 7, height: 7)),
-                                     with: .color(scheme == .dark ? .black.opacity(0.75) : .white))
+                        context.fill(Path(ellipseIn: CGRect(x: end.x - 5.5, y: end.y - 5.5, width: 11, height: 11)),
+                                     with: .color(accent.opacity(0.32)))
+                        context.fill(Path(ellipseIn: CGRect(x: end.x - 3.5, y: end.y - 3.5, width: 7, height: 7)),
+                                     with: .color(scheme == .dark ? .black.opacity(0.85) : .white))
                     }
                 }
                 .frame(width: diameter, height: diameter)
@@ -71,7 +73,8 @@ struct RecoveryHorizon: View {
                     Text("Recovery").font(.subheadline.weight(.semibold)).foregroundStyle(.secondary)
                     Text(recovery.map { "\($0.score)%" } ?? "—")
                         .font(.system(size: diameter * 0.224, weight: .bold, design: .rounded))
-                        .monospacedDigit().contentTransition(.numericText())
+                        .monospacedDigit()
+                        .contentTransition(.numericText(value: Double(recovery?.score ?? 0)))
                     HStack(spacing: 5) {
                         Text(band)
                         if interactive { Image(systemName: "chevron.right").font(.caption2.bold()) }
@@ -84,6 +87,7 @@ struct RecoveryHorizon: View {
             }
             .frame(height: diameter * 0.84, alignment: .top)
         }
+        .animation(.spring(duration: 0.55, bounce: 0.18), value: recovery?.score)
         .accessibilityElement(children: .ignore)
         .accessibilityLabel("Recovery")
         .accessibilityValue(recovery.map { "\($0.score) percent, \(band)" } ?? band)
@@ -91,45 +95,66 @@ struct RecoveryHorizon: View {
 }
 
 struct Shoreline: View {
+    var scrollOffset: CGFloat = 0
     @Environment(\.colorScheme) private var scheme
+
     var body: some View {
         let dark = scheme == .dark
         let base = Color(uiColor: .systemGroupedBackground)
+        let pullDown = max(0, -scrollOffset)
+        let scrollUp = max(0, scrollOffset)
+        let parallaxY = -scrollUp * 0.28 + pullDown * 0.22
+        let scale = 1.0 + min(0.14, pullDown / 900.0)
+        let fade = max(0.0, 1.0 - scrollUp / 320.0)
+
         Canvas { context, size in
             let w = size.width, h = size.height
-            let ink = dark ? Color(red: 0.05, green: 0.10, blue: 0.17) : Color(red: 0.29, green: 0.51, blue: 0.58)
-            let sky = dark ? Color(red: 0.065, green: 0.12, blue: 0.19) : Color(red: 0.81, green: 0.91, blue: 0.98)
-            let mist = dark ? Color(red: 0.16, green: 0.29, blue: 0.36) : Color(red: 0.94, green: 0.97, blue: 0.98)
-            let horizon = dark ? Color(red: 0.48, green: 0.38, blue: 0.36) : Color(red: 1, green: 0.89, blue: 0.74)
+            let ink = dark ? Color(red: 0.06, green: 0.11, blue: 0.18) : Color(red: 0.26, green: 0.47, blue: 0.54)
+            let sky = dark ? Color(red: 0.065, green: 0.125, blue: 0.195) : Color(red: 0.80, green: 0.90, blue: 0.97)
+            let mist = dark ? Color(red: 0.15, green: 0.27, blue: 0.34) : Color(red: 0.92, green: 0.95, blue: 0.97)
+            let horizon = dark ? Color(red: 0.42, green: 0.33, blue: 0.32) : Color(red: 0.99, green: 0.90, blue: 0.78)
             let frame = Path(CGRect(origin: .zero, size: size))
             context.fill(frame, with: .linearGradient(Gradient(stops: [
-                .init(color: sky, location: 0), .init(color: mist, location: 0.53),
-                .init(color: horizon, location: 0.72), .init(color: mist, location: 0.75),
-                .init(color: base, location: 1)
+                .init(color: sky, location: 0),
+                .init(color: mist, location: 0.46),
+                .init(color: horizon, location: 0.64),
+                .init(color: mist.opacity(0.65), location: 0.74),
+                .init(color: base, location: 0.94),
+                .init(color: base, location: 1.0)
             ]), startPoint: .zero, endPoint: CGPoint(x: 0, y: h)))
-            // The headlands sit below the arc and never encode a reading.
-            func land(_ points: [CGPoint], _ opacity: Double) {
+
+            let farShift = scrollUp * 0.08
+            let nearShift = scrollUp * 0.16
+
+            func land(_ points: [CGPoint], _ opacity: Double, _ yShift: CGFloat) {
                 var path = Path()
-                path.move(to: CGPoint(x: 0, y: h * 0.76))
-                for point in points { path.addLine(to: CGPoint(x: w * point.x, y: h * point.y)) }
-                path.addLine(to: CGPoint(x: w, y: h * 0.76))
+                path.move(to: CGPoint(x: 0, y: h * 0.78))
+                for point in points {
+                    path.addLine(to: CGPoint(x: w * point.x, y: h * point.y + yShift))
+                }
+                path.addLine(to: CGPoint(x: w, y: h * 0.78))
                 path.closeSubpath()
                 context.fill(path, with: .color(ink.opacity(opacity)))
             }
-            land([.init(x:0,y:0.51), .init(x:0.08,y:0.55), .init(x:0.14,y:0.62), .init(x:0.23,y:0.61),
-                  .init(x:0.34,y:0.68), .init(x:0.46,y:0.73), .init(x:0.61,y:0.71), .init(x:0.73,y:0.64),
-                  .init(x:0.81,y:0.59), .init(x:0.88,y:0.61), .init(x:1,y:0.52)], dark ? 0.46 : 0.17)
-            land([.init(x:0,y:0.58), .init(x:0.12,y:0.65), .init(x:0.19,y:0.67), .init(x:0.31,y:0.74),
-                  .init(x:0.47,y:0.76), .init(x:0.7,y:0.75), .init(x:0.81,y:0.70), .init(x:0.9,y:0.65),
-                  .init(x:1,y:0.62)], dark ? 0.72 : 0.24)
-            for i in 0..<14 {
-                let x = w * (0.5 + 0.07 * sin(Double(i * 13)))
-                let y = h * (0.766 + Double(i) * 0.007)
-                let length = w * (0.04 + 0.11 * abs(cos(Double(i * 5))))
-                context.fill(Path(CGRect(x: x - length / 2, y: y, width: length, height: 1)),
-                             with: .color(.white.opacity(dark ? 0.15 : 0.6)))
-            }
+
+            land([.init(x: 0, y: 0.48), .init(x: 0.08, y: 0.52), .init(x: 0.14, y: 0.58), .init(x: 0.23, y: 0.57),
+                  .init(x: 0.34, y: 0.64), .init(x: 0.46, y: 0.68), .init(x: 0.61, y: 0.66), .init(x: 0.73, y: 0.60),
+                  .init(x: 0.81, y: 0.56), .init(x: 0.88, y: 0.58), .init(x: 1, y: 0.49)], dark ? 0.42 : 0.14, farShift)
+            land([.init(x: 0, y: 0.56), .init(x: 0.12, y: 0.62), .init(x: 0.19, y: 0.64), .init(x: 0.31, y: 0.70),
+                  .init(x: 0.47, y: 0.72), .init(x: 0.70, y: 0.71), .init(x: 0.81, y: 0.66), .init(x: 0.90, y: 0.62),
+                  .init(x: 1, y: 0.59)], dark ? 0.66 : 0.20, nearShift)
+
+            // Smooth bottom feather into system grouped background so cards never collide with a harsh horizon seam.
+            let feather = Path(CGRect(x: 0, y: h * 0.68, width: w, height: h * 0.32))
+            context.fill(feather, with: .linearGradient(
+                Gradient(colors: [base.opacity(0), base.opacity(0.85), base]),
+                startPoint: CGPoint(x: 0, y: h * 0.68),
+                endPoint: CGPoint(x: 0, y: h)
+            ))
         }
+        .scaleEffect(scale, anchor: .top)
+        .offset(y: parallaxY)
+        .opacity(fade)
         .allowsHitTesting(false)
         .accessibilityHidden(true)
     }
@@ -158,7 +183,8 @@ struct NightTrace: View {
             }
             context.stroke(path, with: .color(color), style: .init(lineWidth: 2.2, lineCap: .round, lineJoin: .round))
             if let p = previous {
-                context.fill(Path(ellipseIn: .init(x: p.x - 4, y: p.y - 4, width: 8, height: 8)), with: .color(color))
+                context.fill(Path(ellipseIn: .init(x: p.x - 6, y: p.y - 6, width: 12, height: 12)), with: .color(color.opacity(0.28)))
+                context.fill(Path(ellipseIn: .init(x: p.x - 3.5, y: p.y - 3.5, width: 7, height: 7)), with: .color(color))
             }
         }
         .accessibilityHidden(true)

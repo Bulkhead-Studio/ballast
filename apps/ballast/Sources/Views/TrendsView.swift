@@ -1,6 +1,6 @@
-// TrendsView — Native Swift Charts multi-day Recovery/Strain/HRV/RHR trends, Healthspan, and Cardio PRs.
-// INVARIANT: Pure read view over BallastTrendsReport computed by BallastCommandRouter.
-// WHY: Replaces opaque graphs with auditable 7/30/60-day trajectories and longevity pillar deltas.
+// TrendsView — Unified Biology view: Healthspan arc, Medical Conditions, Body & Physiology sparklines, and Sleep Regularity.
+// INVARIANT: Pure Biology domain (no Cardio PRs or Training Load — those belong in Train).
+// WHY: Surfaces Weight, Lean Mass, Body Fat, Recovery, HRV, RHR, and Healthspan in one Bevel-grade Biology dashboard.
 
 import SwiftUI
 import Charts
@@ -11,6 +11,7 @@ struct TrendsView: View {
     @Bindable var state: BallastAppState
     @State private var selectedWindowDays: Int = 30
     @Environment(\.dynamicTypeSize) private var textSize
+    @Environment(\.colorScheme) private var scheme
 
     var body: some View {
         NavigationStack {
@@ -25,100 +26,365 @@ struct TrendsView: View {
                             }
                             .pickerStyle(.segmented)
 
-                            if report.sleepRegularityIndex != nil || report.latestACWR != nil {
-                                circadianAndLoadCard(report)
+                            if let healthspan = report.healthspan {
+                                healthspanHeroCard(healthspan)
+                            }
+
+                            MedicalConditionsCard(state: state)
+
+                            if let body = report.bodyTrends, !body.metrics.filter({ $0.latest != nil }).isEmpty {
+                                bodyBiomarkersSection(body)
+                            }
+
+                            if !report.points.isEmpty {
+                                physiologyBiomarkersSection(report)
+                            }
+
+                            if let sri = report.sleepRegularityIndex {
+                                NavigationLink {
+                                    List { SleepRegularityDetails(score: sri) }
+                                        .navigationTitle("Sleep Regularity")
+                                        .navigationBarTitleDisplayMode(.inline)
+                                } label: {
+                                    HStack {
+                                        Image(systemName: "bed.double.fill")
+                                            .font(.title3)
+                                            .foregroundStyle(.indigo)
+                                            .frame(width: 40, height: 40)
+                                            .background(Color.indigo.opacity(0.14), in: .circle)
+                                        VStack(alignment: .leading, spacing: 2) {
+                                            Text("Sleep Regularity")
+                                                .font(.subheadline.weight(.semibold))
+                                                .foregroundStyle(.primary)
+                                            Text("14-day schedule consistency")
+                                                .font(.caption)
+                                                .foregroundStyle(.secondary)
+                                        }
+                                        Spacer()
+                                        Text("\(Int(sri.rounded())) / 100")
+                                            .font(.headline.monospacedDigit())
+                                            .foregroundStyle(.primary)
+                                        Image(systemName: "chevron.right")
+                                            .font(.caption.bold())
+                                            .foregroundStyle(.tertiary)
+                                    }
+                                    .ballastCard(cornerRadius: 18, padding: 14)
+                                }
+                                .buttonStyle(.plain)
                             }
 
                             if !report.points.isEmpty {
                                 recoveryAndStrainChart(report.points)
-                            }
-                            if let body = report.bodyTrends, body.isRobustMode == state.config.bodyOutlierDiscovery {
-                                BodyTrendsCard(snapshot: body)
-                            }
-                            if !report.points.isEmpty {
                                 hrvChart(report)
                             }
+
                             if state.config.vitalsOutlierDiscovery, let vitals = report.vitals {
                                 VitalsPatternsCard(report: vitals)
-                            }
-
-                            if state.config.scopes.healthspan, let healthspan = report.healthspan {
-                                healthspanCard(healthspan)
-                            }
-
-                            if !report.personalRecords.isEmpty {
-                                personalRecordsCard(report.personalRecords)
                             }
                         }
                         .padding(16)
                     }
+                    .background(Color(uiColor: .systemGroupedBackground))
                 } else if state.trendsReport == nil && !state.trendsUnavailable && state.snapshotError == nil {
-                    ProgressView("Loading trends…")
+                    BallastLoadingView(title: "Loading Biology")
                 } else {
-                    ContentUnavailableView(
-                        "No Trend History Yet",
-                        systemImage: "chart.xyaxis.line",
-                        description: Text("Sync Apple Health from Today to see your trends.")
-                    )
+                    ScrollView {
+                        VStack(spacing: 16) {
+                            MedicalConditionsCard(state: state)
+                            ContentUnavailableView(
+                                "No Trend History Yet",
+                                systemImage: "heart.fill",
+                                description: Text("Sync Apple Health from Today to see your biomarkers and trends.")
+                            )
+                            .padding(.top, 24)
+                        }
+                        .padding(16)
+                    }
+                    .background(Color(uiColor: .systemGroupedBackground))
                 }
             }
-            .navigationTitle("Trends")
+            .navigationTitle("Biology")
+            .toolbar {
+                ToolbarItem(placement: .topBarLeading) {
+                    Button("Settings", systemImage: "gearshape") { state.openSettings() }
+                }
+            }
             .task(id: [selectedWindowDays, state.reportRevision]) { await state.reloadTrends(days: selectedWindowDays) }
         }
     }
 
-    private func circadianAndLoadCard(_ report: BallastTrendsReport) -> some View {
-        let layout = textSize >= .xLarge ? AnyLayout(VStackLayout(spacing: 12)) : AnyLayout(HStackLayout(spacing: 12))
-        return layout {
-            if let sri = report.sleepRegularityIndex {
-                NavigationLink {
-                    List { SleepRegularityDetails(score: sri) }
-                        .navigationTitle("Sleep Regularity")
-                        .navigationBarTitleDisplayMode(.inline)
-                } label: {
-                    metricCard("Sleep Regularity", value: String(format: "%.0f / 100", sri),
-                               detail: "Last 14 days", color: .blue)
+    // MARK: - Hero Healthspan Dial + Pillar Rows (IMG_8817 / IMG_8818)
+
+    private func healthspanHeroCard(_ healthspan: HealthspanAssessment) -> some View {
+        let accent = paceColor(healthspan.paceIndex)
+        let normalized = max(0.05, min(0.95, 0.5 - healthspan.paceIndex * 0.45))
+
+        return VStack(spacing: 14) {
+            VStack(spacing: 8) {
+                Text("Healthspan Pace")
+                    .font(.subheadline.weight(.semibold))
+                    .foregroundStyle(.secondary)
+
+                ZStack {
+                    Canvas { context, size in
+                        let center = CGPoint(x: size.width / 2, y: size.height * 0.48)
+                        let r = min(size.width, size.height) * 0.44
+                        for i in 0...44 {
+                            let f = Double(i) / 44.0
+                            let deg = 140.0 + f * 260.0
+                            let rad = deg * .pi / 180
+                            var tick = Path()
+                            tick.move(to: CGPoint(x: center.x + (r - 8) * cos(rad), y: center.y + (r - 8) * sin(rad)))
+                            tick.addLine(to: CGPoint(x: center.x + r * cos(rad), y: center.y + r * sin(rad)))
+                            context.stroke(
+                                tick,
+                                with: .color(Color.primary.opacity(i.isMultiple(of: 4) ? 0.30 : 0.12)),
+                                style: StrokeStyle(lineWidth: 1.3, lineCap: .round)
+                            )
+                        }
+                        var track = Path()
+                        track.addArc(center: center, radius: r - 18, startAngle: .degrees(140), endAngle: .degrees(400), clockwise: false)
+                        context.stroke(track, with: .color(Color.primary.opacity(0.10)), style: StrokeStyle(lineWidth: 9, lineCap: .round))
+
+                        var activeArc = Path()
+                        activeArc.addArc(center: center, radius: r - 18, startAngle: .degrees(140), endAngle: .degrees(140 + normalized * 260), clockwise: false)
+                        context.stroke(activeArc, with: .color(accent), style: StrokeStyle(lineWidth: 9, lineCap: .round))
+                    }
+                    .frame(width: 196, height: 170)
+
+                    VStack(spacing: 3) {
+                        Text(String(format: "%+.2f", healthspan.paceIndex))
+                            .font(.system(size: 36, weight: .bold, design: .rounded))
+                            .monospacedDigit()
+                        Text(healthspan.paceLabel)
+                            .font(.subheadline.weight(.semibold))
+                            .foregroundStyle(accent)
+                        Text("\(healthspan.daysAnalyzed)d baseline")
+                            .font(.caption2)
+                            .foregroundStyle(.secondary)
+                    }
+                    .offset(y: -4)
                 }
             }
-            if let acwr = report.latestACWR {
-                NavigationLink {
-                    List { TrainingLoadDetails(load: acwr) }
-                        .navigationTitle("Training Load")
-                        .navigationBarTitleDisplayMode(.inline)
-                } label: {
-                    metricCard("Training Load", value: String(format: "%.2f×", acwr.ratio),
-                               detail: acwr.status.displayLabel, color: acwrColor(acwr.status))
+            .frame(maxWidth: .infinity)
+            .ballastCard(cornerRadius: 22, padding: 16)
+
+            if !healthspan.pillars.isEmpty {
+                VStack(alignment: .leading, spacing: 8) {
+                    Text("Healthspan Pillars")
+                        .font(.headline.weight(.bold))
+                        .padding(.horizontal, 2)
+
+                    ForEach(healthspan.pillars) { pillar in
+                        pillarRow(pillar)
+                    }
                 }
             }
         }
-        .buttonStyle(.plain)
     }
 
-    private func metricCard(_ title: String, value: String, detail: String, color: Color) -> some View {
-        VStack(alignment: .leading, spacing: 5) {
+    private func pillarRow(_ pillar: HealthspanPillar) -> some View {
+        let color: Color = switch pillar.direction {
+        case .positive: BulkheadPalette.gaugeEmerald
+        case .negative: BulkheadPalette.marineBrass
+        case .neutral: .secondary
+        }
+        let ringProgress: Double = switch pillar.direction {
+        case .positive: 0.78
+        case .neutral: 0.50
+        case .negative: 0.30
+        }
+
+        return DisclosureGroup {
+            Text(pillar.summary)
+                .font(.subheadline)
+                .foregroundStyle(.secondary)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .padding(.top, 6)
+        } label: {
+            HStack(spacing: 12) {
+                ZStack {
+                    Circle()
+                        .stroke(Color.primary.opacity(0.10), lineWidth: 4.5)
+                    Circle()
+                        .trim(from: 0, to: ringProgress)
+                        .stroke(color, style: StrokeStyle(lineWidth: 4.5, lineCap: .round))
+                        .rotationEffect(.degrees(-90))
+                    Image(systemName: pillarIcon(pillar.name))
+                        .font(.caption.bold())
+                        .foregroundStyle(color)
+                }
+                .frame(width: 40, height: 40)
+
+                VStack(alignment: .leading, spacing: 2) {
+                    Text(pillarDisplayName(pillar.name))
+                        .font(.subheadline.weight(.semibold))
+                        .foregroundStyle(.primary)
+                    if let delta = pillar.deltaPercent {
+                        Text(String(format: "%+.1f%% vs prior baseline", delta))
+                            .font(.caption.weight(.medium).monospacedDigit())
+                            .foregroundStyle(color)
+                    } else {
+                        Text(String(format: "%.1f %@", pillar.current30d, pillar.unit))
+                            .font(.caption.monospacedDigit())
+                            .foregroundStyle(.secondary)
+                    }
+                }
+                Spacer(minLength: 4)
+            }
+        }
+        .tint(.secondary)
+        .ballastCard(cornerRadius: 18, padding: 13)
+    }
+
+    // MARK: - Body Biomarkers Section (Weight, Lean Mass, Body Fat, Waist — IMG_8818, #7)
+
+    private func bodyBiomarkersSection(_ snapshot: BodyTrendSnapshot) -> some View {
+        let order = ["weight", "leanMass", "bodyFat", "waist", "bmi"]
+        let metrics = snapshot.metrics
+            .filter { $0.latest != nil }
+            .sorted { (order.firstIndex(of: $0.id) ?? 99) < (order.firstIndex(of: $1.id) ?? 99) }
+
+        return VStack(alignment: .leading, spacing: 10) {
             HStack {
-                Text(title).font(.footnote.weight(.medium))
-                Spacer(minLength: 2)
-                Image(systemName: "chevron.right").font(.caption2.bold()).foregroundStyle(.tertiary)
+                Text("Body Biomarkers")
+                    .font(.headline.weight(.bold))
+                Spacer()
+                if state.tabs.contains(.weight) {
+                    Button("Open Weight") { state.selectedTab = .weight }
+                        .font(.caption.weight(.semibold))
+                        .foregroundStyle(BulkheadPalette.gaugeEmerald)
+                }
             }
-            Text(value).font(.title2.bold().monospacedDigit())
-            HStack(spacing: 5) {
-                Circle().fill(color).frame(width: 7, height: 7)
-                Text(detail).font(.caption).foregroundStyle(.secondary)
+            .padding(.horizontal, 2)
+
+            ForEach(metrics) { metric in
+                if let latest = metric.latest {
+                    let values = metric.points.map(\.trendValue)
+                    let delta = (values.last ?? 0) - (values.first ?? 0)
+                    let (statusText, icon, color) = trendBadge(delta: delta, threshold: metric.id == "weight" ? 0.15 : 0.2)
+                    Button {
+                        if state.tabs.contains(.weight) { state.selectedTab = .weight }
+                    } label: {
+                        BiomarkerSparklineRow(
+                            title: metric.label,
+                            valueText: metric.formatted(latest.trendValue),
+                            statusText: statusText,
+                            statusIcon: icon,
+                            statusColor: color,
+                            values: values,
+                            lineColor: bodyMetricColor(metric.id)
+                        )
+                    }
+                    .buttonStyle(.plain)
+                }
             }
         }
-        .padding(14)
-        .background(.regularMaterial, in: .rect(cornerRadius: BulkheadMetrics.cardCornerRadius))
     }
 
-    private func acwrColor(_ status: ACWRStatus) -> Color {
-        switch status {
-        case .sweetSpot: BulkheadPalette.gaugeEmerald
-        case .taper, .calibrating: .secondary
-        case .overreaching: BulkheadPalette.marineBrass
-        case .spike: .red
+    // MARK: - Physiology Biomarkers Sparklines (Recovery, HRV, RHR, Sleep — IMG_8806)
+
+    private func physiologyBiomarkersSection(_ report: BallastTrendsReport) -> some View {
+        let recValues = report.points.compactMap { $0.recoveryScore.map(Double.init) }
+        let hrvValues = report.points.compactMap(\.hrvMs)
+        let rhrValues = report.points.compactMap(\.restingHeartRateBPM)
+        let sleepValues = report.points.compactMap(\.sleepHours)
+
+        return VStack(alignment: .leading, spacing: 10) {
+            Text("Physiology Biomarkers")
+                .font(.headline.weight(.bold))
+                .padding(.horizontal, 2)
+
+            if let last = recValues.last {
+                let avg = recValues.reduce(0, +) / Double(recValues.count)
+                let (status, icon, col) = levelBadge(value: last, baseline: avg, higherIsBetter: true, tolerance: 8)
+                BiomarkerSparklineRow(
+                    title: "Recovery Score",
+                    valueText: "\(Int(last.rounded()))%",
+                    statusText: status,
+                    statusIcon: icon,
+                    statusColor: col,
+                    values: recValues,
+                    lineColor: BulkheadPalette.gaugeEmerald,
+                    normalBandFraction: 0.35...0.75
+                )
+            }
+
+            if let last = hrvValues.last {
+                let avg = hrvValues.reduce(0, +) / Double(hrvValues.count)
+                let (status, icon, col) = levelBadge(value: last, baseline: avg, higherIsBetter: true, tolerance: max(3, avg * 0.08))
+                BiomarkerSparklineRow(
+                    title: "Resting HRV",
+                    valueText: String(format: "%.1f ms", last),
+                    statusText: status,
+                    statusIcon: icon,
+                    statusColor: col,
+                    values: hrvValues,
+                    lineColor: .teal,
+                    normalBandFraction: 0.30...0.72
+                )
+            }
+
+            if let last = rhrValues.last {
+                let avg = rhrValues.reduce(0, +) / Double(rhrValues.count)
+                let (status, icon, col) = levelBadge(value: last, baseline: avg, higherIsBetter: false, tolerance: 2.0)
+                BiomarkerSparklineRow(
+                    title: "Resting HR",
+                    valueText: String(format: "%.1f bpm", last),
+                    statusText: status,
+                    statusIcon: icon,
+                    statusColor: col,
+                    values: rhrValues,
+                    lineColor: .pink,
+                    normalBandFraction: 0.28...0.68
+                )
+            }
+
+            if let last = sleepValues.last {
+                let goal = state.config.sleepGoalHours
+                let (status, icon, col) = levelBadge(value: last, baseline: goal, higherIsBetter: true, tolerance: 0.5)
+                let mins = Int((last * 60).rounded())
+                BiomarkerSparklineRow(
+                    title: "Sleep Duration",
+                    valueText: "\(mins / 60)h \(mins % 60)m",
+                    statusText: status,
+                    statusIcon: icon,
+                    statusColor: col,
+                    values: sleepValues,
+                    lineColor: .indigo,
+                    normalBandFraction: 0.40...0.80
+                )
+            }
         }
     }
+
+    private func trendBadge(delta: Double, threshold: Double) -> (String, String, Color) {
+        if delta < -threshold { return ("Decreasing", "arrow.down.circle.fill", .secondary) }
+        if delta > threshold { return ("Increasing", "arrow.up.circle.fill", .secondary) }
+        return ("Steady", "equal.circle.fill", BulkheadPalette.gaugeEmerald)
+    }
+
+    private func levelBadge(value: Double, baseline: Double, higherIsBetter: Bool, tolerance: Double) -> (String, String, Color) {
+        let diff = value - baseline
+        if abs(diff) <= tolerance { return ("Normal", "checkmark.circle.fill", BulkheadPalette.gaugeEmerald) }
+        let favorable = higherIsBetter ? diff > 0 : diff < 0
+        if diff > 0 {
+            return ("Above normal", "arrow.up.circle.fill", favorable ? BulkheadPalette.gaugeEmerald : .orange)
+        }
+        return ("Below normal", "arrow.down.circle.fill", favorable ? BulkheadPalette.gaugeEmerald : .orange)
+    }
+
+    private func bodyMetricColor(_ id: String) -> Color {
+        switch id {
+        case "weight": BulkheadPalette.gaugeEmerald
+        case "leanMass": .teal
+        case "bodyFat": .blue
+        case "waist": .indigo
+        default: .cyan
+        }
+    }
+
+    // MARK: - Multi-Day Charts
 
     private func chartKey(_ name: String, color: Color, dashed: Bool) -> some View {
         HStack(spacing: 6) {
@@ -191,8 +457,7 @@ struct TrendsView: View {
             }
             .frame(height: 180)
         }
-        .padding(14)
-        .background(.regularMaterial, in: RoundedRectangle(cornerRadius: BulkheadMetrics.cardCornerRadius, style: .continuous))
+        .ballastCard(cornerRadius: 20, padding: 14)
     }
 
     private func hrvChart(_ report: BallastTrendsReport) -> some View {
@@ -251,80 +516,7 @@ struct TrendsView: View {
                 }
             }
         }
-        .padding(14)
-        .background(.regularMaterial, in: RoundedRectangle(cornerRadius: BulkheadMetrics.cardCornerRadius, style: .continuous))
-    }
-
-    private func healthspanCard(_ healthspan: HealthspanAssessment) -> some View {
-        VStack(alignment: .leading, spacing: 10) {
-            HStack {
-                Label("Healthspan Velocity", systemImage: "figure.walk.motion")
-                    .font(.subheadline.weight(.semibold))
-                Spacer()
-                Text("\(healthspan.paceLabel) (\(String(format: "%+.2f", healthspan.paceIndex)))")
-                    .font(.caption2.weight(.bold).monospacedDigit())
-                    .padding(.horizontal, 8)
-                    .padding(.vertical, 3)
-                    .background(paceColor(healthspan.paceIndex).opacity(0.18), in: Capsule())
-                    .foregroundStyle(paceColor(healthspan.paceIndex))
-            }
-
-            ForEach(healthspan.pillars) { pillar in
-                DisclosureGroup {
-                    Text(pillar.summary)
-                        .font(.subheadline)
-                        .foregroundStyle(.secondary)
-                        .frame(maxWidth: .infinity, alignment: .leading)
-                } label: {
-                    HStack {
-                        Text(pillarDisplayName(pillar.name))
-                            .font(.subheadline)
-                        Spacer()
-                        if let delta = pillar.deltaPercent {
-                            let color: Color = switch pillar.direction {
-                            case .positive: BulkheadPalette.gaugeEmerald
-                            case .negative: BulkheadPalette.marineBrass
-                            case .neutral: .secondary
-                            }
-                            Text(String(format: "%+.1f%%", delta))
-                                .font(.caption.weight(.semibold).monospacedDigit())
-                                .padding(.horizontal, 9).padding(.vertical, 4)
-                                .background(color.opacity(0.16), in: Capsule())
-                        }
-                    }
-                    .frame(minHeight: 38)
-                    .contentShape(Rectangle())
-                }
-            }
-        }
-        .padding(14)
-        .background(.regularMaterial, in: RoundedRectangle(cornerRadius: BulkheadMetrics.cardCornerRadius, style: .continuous))
-    }
-
-    private func personalRecordsCard(_ records: [CardioPersonalRecord]) -> some View {
-        VStack(alignment: .leading, spacing: 10) {
-            Label("Cardio Personal Records", systemImage: "trophy.fill")
-                .font(.subheadline.weight(.semibold))
-                .foregroundStyle(BulkheadPalette.marineBrass)
-
-            ForEach(records) { pr in
-                HStack {
-                    VStack(alignment: .leading, spacing: 2) {
-                        Text(recordCategoryTitle(pr.category))
-                            .font(.caption.weight(.semibold))
-                        Text("\(pr.activityType.capitalized) · \(pr.achievedAt.formatted(date: .abbreviated, time: .omitted))")
-                            .font(.caption2)
-                            .foregroundStyle(.secondary)
-                    }
-                    Spacer()
-                    Text(formatPR(pr))
-                        .font(.subheadline.weight(.bold).monospacedDigit())
-                }
-                .padding(.vertical, 2)
-            }
-        }
-        .padding(14)
-        .background(.regularMaterial, in: RoundedRectangle(cornerRadius: BulkheadMetrics.cardCornerRadius, style: .continuous))
+        .ballastCard(cornerRadius: 20, padding: 14)
     }
 
     private func paceColor(_ pace: Double) -> Color {
@@ -344,21 +536,14 @@ struct TrendsView: View {
         }
     }
 
-    private func recordCategoryTitle(_ raw: String) -> String {
+    private func pillarIcon(_ raw: String) -> String {
         switch raw.lowercased() {
-        case "fastest_5k_pace": return "Fastest 5K Pace"
-        case "fastest_10k_pace": return "Fastest 10K Pace"
-        case "highest_avg_power": return "Peak Running Power"
-        case "longest_distance": return "Longest Distance"
-        default: return raw.replacingOccurrences(of: "_", with: " ").capitalized
+        case "vo2max": return "heart.fill"
+        case "resting_heart_rate": return "waveform.path.ecg"
+        case "weekly_exercise": return "figure.run"
+        case "sleep_duration": return "moon.fill"
+        case "body_fat": return "scalemass.fill"
+        default: return "sparkles"
         }
-    }
-
-    private func formatPR(_ pr: CardioPersonalRecord) -> String {
-        if pr.unit == "sec/km" {
-            let total = Int(pr.value.rounded())
-            return String(format: "%d:%02d/km", total / 60, total % 60)
-        }
-        return String(format: "%.1f %@", pr.value, pr.unit)
     }
 }

@@ -35,9 +35,25 @@ extension TrainingCalendar {
         }
     }
 
+    func effectiveAgentGrant(_ agentID: String, config: BallastConfig, now: Date = Date()) -> AgentGrant? {
+        guard config.permitsAgent(agentID) else { return nil }
+        if let explicit = activeAgentGrant(agentID, now: now) {
+            guard agentID != AgentGrant.builtInID || explicit.provider == config.aiMode else { return nil }
+            return explicit.limited(to: config)
+        }
+        if agentID != AgentGrant.builtInID,
+           Self.validAgentID(agentID),
+           config.scopes.ballastMCP,
+           config.scopes.openMCPAccess,
+           agentGrants?[agentID] == nil {
+            return AgentGrant.openMCP(agentID: agentID).limited(to: config)
+        }
+        return nil
+    }
+
     func checkTrainingAccess(_ batch: TrainingBatch, config: BallastConfig, agentID: String,
                              grantID: UUID?, now: Date = Date()) throws {
-        let grant = activeAgentGrant(agentID, now: now)
+        let grant = effectiveAgentGrant(agentID, config: config, now: now)
         if agentID == AgentGrant.builtInID {
             guard let grant, grant.id == grantID, grant.provider == config.aiMode, config.aiMode != .off else {
                 throw TrainingError.invalid("grant", "Review assistant permissions for this provider.")

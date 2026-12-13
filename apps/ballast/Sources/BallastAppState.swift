@@ -34,11 +34,10 @@ final class BallastAppState {
     }
     private(set) var ready = false
     private(set) var features = BallastFeatures()
-    var tabs: [BallastTab] { features.tabs(journal: config.scopes.journal) }
-    var showScale = false
-    var scaleTrends = false
+    var tabs: [BallastTab] { features.tabs() }
     var externalAgentsEnabled: Bool { config.scopes.ballastMCP }
-    var inAppAgentEnabled: Bool { config.aiMode != .off }
+    // In-app AI (Sign in with ChatGPT / embedded assistant) is intentionally hidden while external MCP is the primary path.
+    var inAppAgentEnabled: Bool { false }
     var assistantTask: Task<BallastEphemeralAnswer, Never>?
     var reviewTask: Task<Void, Never>?
     var lastReview: BallastEphemeralAnswer?
@@ -60,6 +59,7 @@ final class BallastAppState {
     var cockpit: BallastCockpitSnapshot?
     var recoveryExplanation: RecoveryExplanation?
     var trendsReport: BallastTrendsReport?
+    var conditionsSnapshot: HealthConditionsSnapshot = HealthConditionsSnapshot()
     var journalEntries: [JournalEntry] = []
     var journalImpacts: [JournalTagImpact] = []
     var weightTagImpacts: [WeightTagImpact] = []
@@ -380,7 +380,10 @@ final class BallastAppState {
             lastFinish = await webhookDispatcher.lastSent()
         }
         drainReviews()
-        guard features.usesHealthSummary else { return }
+        guard features.usesHealthSummary else {
+            if features.training || config.aiEnabled { await refreshTraining() }
+            return
+        }
         if healthSetup == .locked { await restoreHealth(); return }
         if await consumeAgentSync() { return }
         if let outcome = await syncEngine.retryIfNeededOnUnlock() {
@@ -437,15 +440,12 @@ final class BallastAppState {
         switch BallastRoute(url) {
         case .tab(let tab):
             sheet = nil
-            if tab == .scale && features.scale && !tabs.contains(.scale) {
-                scaleTrends = false
-                showScale = true
-            } else { selectedTab = tabs.contains(tab) ? tab : (tabs.first ?? .today) }
+            selectedTab = tabs.contains(tab) ? tab : (tabs.first ?? .today)
         case .settings:
             sheet = .settings
         case .sync:
             sheet = nil
-            selectedTab = .today
+            selectedTab = tabs.contains(.today) ? .today : (tabs.first ?? .today)
             await syncNow()
         case nil:
             break
@@ -638,10 +638,71 @@ final class BallastAppState {
         await refreshLocalSnapshot()
     }
 
+    func setMCPEnabled(_ enabled: Bool) async {
+        await updateConfig(.init(
+            strengthScope: enabled,
+            ballastMCPScope: enabled,
+            macHealthBridgeScope: enabled,
+            openMCPAccessScope: enabled,
+            aiMode: .off
+        ))
+        if enabled {
+            if training.ownerID == nil {
+                try? await claimTraining()
+            }
+            if isICloudContainer {
+                cloudKitResult = await cloudKitCoordinator.ensurePrivateSubscription()
+                await syncEngine.setCloudKitSubscriptionActive(cloudKitResult.state == .active)
+            }
+            await refreshTraining()
+        }
+    }
+
+    func setRequireAgentApproval(_ required: Bool) async {
+        await updateConfig(.init(requireAgentApprovalScope: required))
+    }
+
+    func upsertCondition(id: UUID = UUID(), name: String, kind: HealthConditionKind, notes: String? = nil) async throws {
+        let router = commandRouter
+        let saved = try await Task.detached(priority: .userInitiated) {
+            try router.upsertHealthCondition(id: id, name: name, kind: kind, notes: notes)
+        }.value
+        conditionsSnapshot = saved
+    }
+
+    func deleteCondition(id: UUID) async throws {
+        let router = commandRouter
+        let saved = try await Task.detached(priority: .userInitiated) {
+            try router.deleteHealthCondition(id: id)
+        }.value
+        conditionsSnapshot = saved
+    }
+
+    func setConditionEpisode(
+        conditionID: UUID? = nil,
+        conditionName: String? = nil,
+        kind: HealthConditionKind = .chronic,
+        active: Bool,
+        severity: EpisodeSeverity = .moderate,
+        notes: String? = nil
+    ) async throws {
+        let router = commandRouter
+        let saved = try await Task.detached(priority: .userInitiated) {
+            try router.setConditionEpisode(
+                conditionID: conditionID,
+                conditionName: conditionName,
+                kind: kind,
+                active: active,
+                severity: severity,
+                notes: notes
+            )
+        }.value
+        conditionsSnapshot = saved
+    }
+
     func openBodyTrends() async {
-        if features.scale {
-            scaleTrends = true
-            showScale = true
+        if tabs.contains(.weight) {
+            selectedTab = .weight
         } else { openHealth() }
     }
 
@@ -907,7 +968,8 @@ final class BallastAppState {
             let nutrition = selected.nutrition == .health
                 ? (today?.cockpit.nutrition ?? (try? store.loadDailySummaries(days: 1, exactDay: nil).first?.nutrition))
                 : nil
-            return (status, loadedConfig, workouts, result, nutrition, supplements)
+            let conditions = (try? router.healthConditions()) ?? HealthConditionsSnapshot()
+            return (status, loadedConfig, workouts, result, nutrition, supplements, conditions)
         }.value
         guard read == snapshotRead, selected == features else { return }
         syncStatus = snapshot.0
@@ -921,6 +983,7 @@ final class BallastAppState {
         }
         if recentWorkouts != snapshot.2 { recentWorkouts = snapshot.2 }
         if workoutSupplements != snapshot.5 { workoutSupplements = snapshot.5 }
+        if conditionsSnapshot != snapshot.6 { conditionsSnapshot = snapshot.6 }
         healthNutrition = snapshot.4
         switch snapshot.3 {
         case .success(let today):

@@ -15,9 +15,10 @@ extension TrainingError {
 }
 
 extension TrainingBatch {
-    // A standing calendar grant cannot add permanent library entries.
-    func needsReview(grantID: UUID?, coveredByProgramme: Bool = false) -> Bool {
-        customExercises != nil || (grantID == nil && !coveredByProgramme)
+    // External MCP edits apply automatically by default; opt-in approval gates every batch.
+    func needsReview(grantID: UUID?, coveredByProgramme: Bool = false, requireApproval: Bool = false) -> Bool {
+        if requireApproval { return true }
+        return grantID == nil && !coveredByProgramme
     }
 
     func digest(agentID: String, grantID: UUID? = nil) throws -> String {
@@ -118,18 +119,26 @@ extension TrainingCalendar {
     static let agentActions = ["program", "put", "move", "skip", "cancel"]
     static let delegableActions = ["put", "move"]
 
-    func validateTrainingGrant(_ grantID: UUID?, agentID: String?, now: Date) throws {
+    func validateTrainingGrant(_ grantID: UUID?, agentID: String?, now: Date, config: BallastConfig? = nil) throws {
         guard let grantID else { return }
-        guard let agentID, let current = activeAgentGrant(agentID, now: now), current.id == grantID,
+        let resolved: AgentGrant?
+        if let agentID, let config {
+            resolved = effectiveAgentGrant(agentID, config: config, now: now)
+        } else if let agentID {
+            resolved = activeAgentGrant(agentID, now: now)
+        } else {
+            resolved = nil
+        }
+        guard let current = resolved, current.id == grantID,
               current.allows(.trainingRead, now: now), current.allows(.trainingWrite, now: now) else {
             throw TrainingError(code: "forbidden", field: "grant", message: "Training access changed or expired.")
         }
     }
 
     func applying(_ batch: TrainingBatch, agentID: String?, now: Date, workouts: [WorkoutDeltaRecord] = [],
-                  grantID: UUID? = nil) throws
+                  grantID: UUID? = nil, config: BallastConfig? = nil) throws
         -> (calendar: Self, preview: TrainingPreview) {
-        try validateTrainingGrant(grantID, agentID: agentID, now: now)
+        try validateTrainingGrant(grantID, agentID: agentID, now: now, config: config)
         guard revision == batch.baseRevision else {
             throw TrainingError.conflict("baseRevision", "Calendar changed. Refresh and review the new revision.")
         }
@@ -265,7 +274,11 @@ extension TrainingCalendar {
         next.revision += 1
         next.undo = TrainingUndo(revision: next.revision, programs: programs, before: original, created: created)
         if batch.customExercises != nil { next.undo?.previousLibrary = strengthLibrary }
-        preview.requiresApproval = batch.needsReview(grantID: grantID, coveredByProgramme: authorized)
+        preview.requiresApproval = batch.needsReview(
+            grantID: grantID,
+            coveredByProgramme: authorized,
+            requireApproval: agentID != nil && (config?.scopes.requireAgentApproval ?? false)
+        )
         return (next, preview)
     }
 

@@ -30,6 +30,8 @@ public struct BallastScopes: Codable, Equatable, Sendable {
     public var macHealthBridge: Bool
     public var privateWebhooks: Bool
     public var healthspan: Bool
+    public var requireAgentApproval: Bool
+    public var openMCPAccess: Bool
 
     public init(
         journal: Bool = true,
@@ -37,7 +39,9 @@ public struct BallastScopes: Codable, Equatable, Sendable {
         ballastMCP: Bool = false,
         macHealthBridge: Bool = false,
         privateWebhooks: Bool = false,
-        healthspan: Bool = true
+        healthspan: Bool = true,
+        requireAgentApproval: Bool = false,
+        openMCPAccess: Bool = false
     ) {
         self.journal = journal
         self.strength = strength
@@ -45,6 +49,8 @@ public struct BallastScopes: Codable, Equatable, Sendable {
         self.macHealthBridge = macHealthBridge
         self.privateWebhooks = privateWebhooks
         self.healthspan = healthspan
+        self.requireAgentApproval = requireAgentApproval
+        self.openMCPAccess = openMCPAccess
     }
 
     public init(from decoder: Decoder) throws {
@@ -55,6 +61,8 @@ public struct BallastScopes: Codable, Equatable, Sendable {
         macHealthBridge = try c.decodeIfPresent(Bool.self, forKey: .macHealthBridge) ?? false
         privateWebhooks = try c.decodeIfPresent(Bool.self, forKey: .privateWebhooks) ?? false
         healthspan = try c.decodeIfPresent(Bool.self, forKey: .healthspan) ?? true
+        requireAgentApproval = try c.decodeIfPresent(Bool.self, forKey: .requireAgentApproval) ?? false
+        openMCPAccess = try c.decodeIfPresent(Bool.self, forKey: .openMCPAccess) ?? false
     }
 }
 
@@ -113,11 +121,16 @@ public struct BallastConfig: Codable, Equatable, Sendable {
         if let v = patch.strengthScope { next.scopes.strength = v }
         if let v = patch.ballastMCPScope {
             next.scopes.ballastMCP = v
-            if !v { next.scopes.macHealthBridge = false }
+            if !v {
+                next.scopes.macHealthBridge = false
+                next.scopes.openMCPAccess = false
+            }
         }
         if let v = patch.macHealthBridgeScope { next.scopes.macHealthBridge = v && next.scopes.ballastMCP }
         if let v = patch.privateWebhooksScope { next.scopes.privateWebhooks = v }
         if let v = patch.healthspanScope { next.scopes.healthspan = v }
+        if let v = patch.requireAgentApprovalScope { next.scopes.requireAgentApproval = v }
+        if let v = patch.openMCPAccessScope { next.scopes.openMCPAccess = v && next.scopes.ballastMCP }
         if let v = patch.aiMode { next.aiMode = v }
         if let v = patch.sleepGoalHours { next.sleepGoalHours = max(4.0, min(12.0, v)) }
         if let v = patch.maxHeartRateBPM { next.maxHeartRateBPM = max(130.0, min(225.0, v)) }
@@ -139,6 +152,8 @@ public struct BallastConfigPatch: Codable, Equatable, Sendable {
     public var macHealthBridgeScope: Bool?
     public var privateWebhooksScope: Bool?
     public var healthspanScope: Bool?
+    public var requireAgentApprovalScope: Bool?
+    public var openMCPAccessScope: Bool?
     public var aiMode: BallastAIMode?
     public var features: BallastFeatures?
     public var sleepGoalHours: Double?
@@ -154,6 +169,8 @@ public struct BallastConfigPatch: Codable, Equatable, Sendable {
         macHealthBridgeScope: Bool? = nil,
         privateWebhooksScope: Bool? = nil,
         healthspanScope: Bool? = nil,
+        requireAgentApprovalScope: Bool? = nil,
+        openMCPAccessScope: Bool? = nil,
         aiMode: BallastAIMode? = nil,
         features: BallastFeatures? = nil,
         sleepGoalHours: Double? = nil,
@@ -169,6 +186,8 @@ public struct BallastConfigPatch: Codable, Equatable, Sendable {
         self.macHealthBridgeScope = macHealthBridgeScope
         self.privateWebhooksScope = privateWebhooksScope
         self.healthspanScope = healthspanScope
+        self.requireAgentApprovalScope = requireAgentApprovalScope
+        self.openMCPAccessScope = openMCPAccessScope
         self.aiMode = aiMode
         self.sleepGoalHours = sleepGoalHours
         self.maxHeartRateBPM = maxHeartRateBPM

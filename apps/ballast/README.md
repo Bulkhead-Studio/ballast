@@ -13,31 +13,29 @@ Keep the previous apps installed while you [verify the upgrade](../../infra/dryd
 
 ## Strength and running
 
-- In [Train](Sources/Views/TrainView.swift), use **+** to create a programme or add a session. Tap the week heading to switch programmes. Use **… → Copy Week** to repeat a week. [Programme](Sources/Views/TrainProgrammeView.swift) compares planned working sets, weekly muscle volume and timed running minutes. Recorded Apple Health workouts from any sport appear under **Recent Workouts**, where you can attach Ballast notes and tags.
-- In **New Strength Session → Add Exercise**, [search by name, muscle group or alias](Sources/Views/ExercisePicker.swift). Tap a picture for [details](Sources/Views/ExerciseDetail.swift) (muscles and estimated 1RM) or hold the row to add a favorite. **Choose Image or GIF** saves your own illustration locally.
-- Select **Sets Only** or **Sets and Apple Health** before tapping **Start Empty Lift** or **Start Lift**. [Log or correct](Sources/Views/LiftTable.swift) loads, reps, effort, misses and skips. You can swap or reorder exercises during the lift. Close and resume it, then choose **Finish Lift**. If you used another recorder, choose **Link Recorded Workout**.
+- In [Train](Sources/Views/TrainView.swift), tap the bottom-right **Start** button to launch the next planned workout (or **+** → **Start Empty Workout** for an ad-hoc lift, run, ride, walk, or swim). Tap the week heading to switch programs. [Program](Sources/Views/TrainProgrammeView.swift) compares planned working sets, weekly muscle volume, and timed running minutes. Cardio PRs, Training Load dials, and recorded Apple Health workouts all live in Train.
+- In **New Strength Session → Add Exercise**, [search and multi-select](Sources/Views/ExercisePicker.swift) by name, muscle group, or equipment. Tap `(i)` for [details](Sources/Views/ExerciseDetail.swift) (muscles and estimated 1RM). Gym stations stay hidden under **Gym Inventory (Optional)** unless configured.
+- [Lift controls](Sources/Views/LiftControls.swift) default to **Sets and Apple Health** (switchable to **Sets Only**). [Log or correct](Sources/Views/LiftTable.swift) loads, reps, effort, misses, and skips. Close and resume anytime, then choose **Finish Lift**.
 - For an offline lift, open Ballast on the paired Watch and choose **Prepare on Apple Watch** on iPhone. Once the title arrives, choose **Start with Health** or **Sets Only** on Watch. Finish there and let the log sync back.
-- In [Ballast on Watch](Watch/RunSessionView.swift), turn on **Save route** to record your path. Start one of [today’s supported outdoor runs](../../packages/BulkheadHealth/Sources/BulkheadHealth/WatchRun.swift) or **Open run**. Check pace, distance, heart rate and interval targets. A connected iPhone can [mirror the run](Shared/RunMirror.swift). Choose **Finish → Save Run** on Watch.
+- In [Ballast on Watch](Watch/RunSessionView.swift), turn on **Save route** to record your path. Start one of [today’s supported outdoor runs](../../packages/BulkheadHealth/Sources/BulkheadHealth/WatchRun.swift) or **Open run**. Check pace, distance, heart rate, and interval targets. A connected iPhone can [mirror the run](Shared/RunMirror.swift). Choose **Finish → Save Run** on Watch.
 - To use Apple’s Workout app, [set a time](Sources/Views/TrainSessionDetail.swift) and authorize WorkoutKit. Ballast schedules eligible sessions within seven days, subject to Watch capacity. Use one recorder per workout.
-- [Review Changes](Sources/Views/TrainProposalReview.swift) lets you edit a proposal before applying it. Manual sessions stay pinned until **Session Options → Allow Agent Edits**. New exercises require review. Use [Programme Changes](Sources/Views/TrainingReview.swift) for undo.
+- External MCP updates apply automatically by default with **Undo**; enable **Settings → Require approval for changes** to review proposals in [Program Changes](Sources/Views/TrainingReview.swift) first.
 
-## Recovery and sleep
+## Recovery, biology, and conditions
 
-[Today](Sources/Views/TodayCockpitView.swift) explains recovery, strain and sleep. Tap a score for its calculation or open **Day Log** for the timeline. [Trends](Sources/Views/TrendsView.swift) charts changes over time. Enable [Journal](Sources/Views/JournalView.swift) to compare next-day outcomes across habits. **Settings → Outlier Discovery** has separate switches for body measurements and overnight vitals.
+[Today](Sources/Views/TodayCockpitView.swift) pairs a scroll-reactive recovery horizon with Stress & Energy, a 2×3 Health Monitor grid, and today’s **Timeline**. [Biology](Sources/Views/TrendsView.swift) unifies Healthspan, [Medical Conditions](Sources/Views/ConditionsView.swift) (active episodes and allergies), body biomarkers (weight, lean mass, body fat), and physiology sparklines.
 
 ## Nutrition and smart scale
 
 - For a food log on its own, select **Nutrition → Points** and turn off all other features. Use the [dial](Nutrition/Views/Today/NutritionDialView.swift), a [widget](NutritionWidget/) or **Log Meal in Ballast** in Shortcuts. **Read Weight** and **Write Nutrition** are separate permissions. Exported calories and macros are estimates.
 - If you already log food elsewhere, choose **Nutrition → Apple Health** to read energy and protein totals. Use one food tracker per day for Health exports.
-- Turn on **Smart scale** for a [compatible Qingniu / Yolanda scale](Scale/Bluetooth/QNScaleDriver.swift). Open **Scale** or tap **Body Mass** on Today. Review [held weigh-ins](Scale/UI/HeldWeighInsSheet.swift) before saving them to Health.
+- Turn on **Smart scale** for a dedicated **Weight** tab with full [Tare controls](Scale/UI/ScaleDashboard.swift) for [compatible Qingniu / Yolanda scales](Scale/Bluetooth/QNScaleDriver.swift). Review [held weigh-ins](Scale/UI/HeldWeighInsSheet.swift) before saving them to Health.
 
-## AI and automations
+## External AI (MCP) and automations
 
-In [Settings](Sources/Views/BallastSettingsView.swift), **AI** controls coaching and agent access. Manual logging works with AI off. Choose **In-app assistant** and **Assistant permissions**, then tap **Ask Ballast**. Enable **External agents** separately to [pair a Mac client](../../tools/ballast-mcp/README.md), and turn on **Mirror Health to Mac** only if a Mac agent needs Apple Health snapshots via iCloud. Use **Rebuild Health Cache** under **Apple Health** to re-import fresh data without touching programmes or sets. Review the [data each provider receives](../../SECURITY.md#assistant-providers).
+In [Settings](Sources/Views/BallastSettingsView.swift), **Sync Apple Health** handles all Health permissions (including Medications) in one flow, and **Ballast MCP** enables [external MCP clients](../../tools/ballast-mcp/README.md) with one switch. Turn on **Require approval for changes** only if you want to manually approve agent edits before they apply. In-app ChatGPT sign-in is hidden while external MCP is stabilized. Review [data boundaries](../../SECURITY.md#assistant-providers).
 
-- **On-Device Only** requires an available Apple model. **Apple Private Cloud Compute** requires iOS 27 or later, availability and quota. **ChatGPT** uses OpenAI’s open-source sign-in flow (`chatgpt.tokens.use.direct`) by default with zero bundled credentials, or an optional pre-registered iOS client when configured at build time.
-- Under **Settings → Automations and diagnostics**, enable **Send a webhook** independently of AI. Choose **Workout finished** for IDs, sport and time, or **Full Health deltas** for workout records and daily summaries. Enter your private HTTPS URL, choose authentication, store any secret and turn on **Delivery enabled**. Tap **Save Endpoint**, then **Test Ping**. [Delivery and retries](../../SECURITY.md#webhooks).
-- Turn on **Review my programme** separately to request a read-only review after a lift or run. The selected assistant needs **Training calendar** access. Reviews run while Ballast is active and cannot edit the programme.
+- Under **Settings → Advanced & Diagnostics**, rebuild the local Health cache without touching programs or sets, or enable **Workout-finished webhook** independently of MCP. Enter your private HTTPS URL, choose authentication, store any secret in Keychain, and turn on **Delivery enabled**. Tap **Save Endpoint**, then **Test Ping**. [Delivery and retries](../../SECURITY.md#webhooks).
 
 ## Connect a workout automation
 

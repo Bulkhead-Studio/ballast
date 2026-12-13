@@ -71,6 +71,7 @@ final class LiftTests: XCTestCase {
         defer { app.terminate() }
         let session = try newLift(app, suffix: String(UUID().uuidString.prefix(6)))
         try tap(app.buttons["Push-up"])
+        try tap(app.buttons["Add 1 Exercise"])
         try tap(app.buttons["Save"])
         if !session.waitForExistence(timeout: 2) { app.swipeUp() }
         try tap(session)
@@ -122,6 +123,7 @@ final class LiftTests: XCTestCase {
         defer { app.terminate() }
         let session = try newLift(app, suffix: String(UUID().uuidString.prefix(6)))
         try tap(app.buttons["Push-up"])
+        try tap(app.buttons["Add 1 Exercise"])
         try tap(app.buttons.matching(NSPredicate(format: "label CONTAINS 'Push-up'")).firstMatch)
         try tap(app.buttons["Add Warm-Up"])
         try tap(app.navigationBars.buttons.element(boundBy: 0))
@@ -163,7 +165,9 @@ final class LiftTests: XCTestCase {
         capture("Picker")
         try tap(app.buttons["About Dumbbell bench press"])
         try tap(app.buttons["Add to Workout"])
+        try tap(app.buttons["Add 1 Exercise"])
         try tap(app.buttons.matching(NSPredicate(format: "label CONTAINS 'Dumbbell bench press'")).firstMatch)
+        try tap(app.buttons["Gym Inventory (Optional)"])
         try tap(app.buttons["Add Station"])
         for (key, value) in [("Gym", "East"), ("Station name", "Rack"), ("Separate with spaces", "20 25")] {
             let input = app.textFields[key]

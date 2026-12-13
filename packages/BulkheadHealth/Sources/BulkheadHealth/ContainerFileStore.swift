@@ -64,6 +64,8 @@ public protocol HealthContainerStore: Sendable {
     func loadGramSiblingContexts(days: Int?, exactDay: String?) throws -> [GramSiblingDailyContext]
     func saveMedicationsSnapshot(_ snapshot: MedicationsSnapshot) throws
     func loadMedicationsSnapshot() throws -> MedicationsSnapshot?
+    func saveHealthConditions(_ snapshot: HealthConditionsSnapshot) throws
+    func loadHealthConditions() throws -> HealthConditionsSnapshot?
     func saveWorkoutSupplement(_ supplement: WorkoutSupplement) throws
     func saveWorkoutSupplement(_ supplement: WorkoutSupplement, replacing previous: WorkoutSupplement?) throws
     func loadWorkoutSupplement(workoutID: UUID) throws -> WorkoutSupplement?
@@ -120,6 +122,8 @@ public extension HealthContainerStore {
     func loadBodyTrends() throws -> BodyTrendSnapshot? { nil }
     func saveMedicationsSnapshot(_ snapshot: MedicationsSnapshot) throws {}
     func loadMedicationsSnapshot() throws -> MedicationsSnapshot? { nil }
+    func saveHealthConditions(_ snapshot: HealthConditionsSnapshot) throws {}
+    func loadHealthConditions() throws -> HealthConditionsSnapshot? { nil }
     func saveWorkoutSupplement(_ supplement: WorkoutSupplement) throws {}
     func saveWorkoutSupplement(_ supplement: WorkoutSupplement, replacing previous: WorkoutSupplement?) throws {
         try saveWorkoutSupplement(supplement)
@@ -729,6 +733,21 @@ public final class CoordinatedContainerFileStore: HealthContainerStore, @uncheck
             .appendingPathComponent(BulkheadContainerLayout.medicationsSnapshotFilename)
         guard let data = try readData(from: fileURL) else { return nil }
         return try BulkheadHealthCodec.makeDecoder().decode(MedicationsSnapshot.self, from: data)
+    }
+
+    // MARK: - Medical Conditions & Active Episodes (Ballast-Owned iCloud Semantic Container)
+
+    public func saveHealthConditions(_ snapshot: HealthConditionsSnapshot) throws {
+        let fileURL = directoryURL(BulkheadContainerLayout.conditionsDirectory)
+            .appendingPathComponent(BulkheadContainerLayout.conditionsFilename)
+        try writeJSON(snapshot, to: fileURL)
+    }
+
+    public func loadHealthConditions() throws -> HealthConditionsSnapshot? {
+        let fileURL = directoryURL(BulkheadContainerLayout.conditionsDirectory)
+            .appendingPathComponent(BulkheadContainerLayout.conditionsFilename)
+        guard let data = try readData(from: fileURL) else { return nil }
+        return try BulkheadHealthCodec.makeDecoder().decode(HealthConditionsSnapshot.self, from: data)
     }
 
     // MARK: - Workout Supplements (Ballast-Owned Non-HealthKit Semantics in Semantic Container)

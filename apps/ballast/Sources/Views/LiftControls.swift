@@ -9,7 +9,7 @@ struct LiftStartButton: View {
     let state: BallastAppState
     let plannedID: UUID?
     let open: (UUID) -> Void
-    @AppStorage("ballast.lift.includeHealth") private var includeHealth = false
+    @AppStorage("ballast.lift.includeHealth") private var includeHealth = true
     @State private var failure: String?
     private var title: String { plannedID == nil ? "Start Empty Lift" : "Start Lift" }
 

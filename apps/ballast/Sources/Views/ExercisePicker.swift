@@ -1,6 +1,6 @@
-// ExercisePicker — Search, shortlist and create variants inside a Train draft.
+// ExercisePicker — Fast one-tap and multi-select exercise picker for Train drafts and live swaps.
 // INVARIANT: Identity is selected explicitly. Custom definitions commit with the session.
-// WHY: The equipment mark, station and one distinguishing cue work without any media asset.
+// WHY: Full-row tap targets and batch selection remove multi-sheet bounce when building workouts.
 
 import SwiftUI
 import BulkheadUI
@@ -10,17 +10,51 @@ struct ExercisePicker: View {
     @Binding var library: StrengthLibrary
     let calendar: TrainingCalendar
     var canCreate = true
-    let choose: (StrengthExercise) -> Void
+    private let multiSelectLimit: Int?
+    private let onComplete: ([StrengthExercise]) -> Void
+
     @Environment(\.dismiss) private var dismiss
-    @AppStorage("ballast.exerciseList") private var useList = false
+    @AppStorage("ballast.exerciseList") private var useList = true
     @Environment(\.dynamicTypeSize) private var typeSize
     @State private var query = ""
     @State private var gym: String?
     @State private var family: String?
+    @State private var selectedIDs: [String] = []
     @State private var creating = false
     @State private var editing: GymStation?
+    @State private var inspecting: LiftVariant?
+
+    init(
+        library: Binding<StrengthLibrary>,
+        calendar: TrainingCalendar,
+        canCreate: Bool = true,
+        choose: @escaping (StrengthExercise) -> Void
+    ) {
+        self._library = library
+        self.calendar = calendar
+        self.canCreate = canCreate
+        self.multiSelectLimit = nil
+        self.onComplete = { items in
+            if let first = items.first { choose(first) }
+        }
+    }
+
+    init(
+        library: Binding<StrengthLibrary>,
+        calendar: TrainingCalendar,
+        canCreate: Bool = true,
+        remainingSlots: Int,
+        chooseMultiple: @escaping ([StrengthExercise]) -> Void
+    ) {
+        self._library = library
+        self.calendar = calendar
+        self.canCreate = canCreate
+        self.multiSelectLimit = max(1, remainingSlots)
+        self.onComplete = chooseMultiple
+    }
 
     private var gyms: [String] { Set(library.stations.map(\.gym)).sorted() }
+    private var isMultiSelect: Bool { multiSelectLimit != nil }
 
     var body: some View {
         let recent = calendar.recentVariants(gym: gym)
@@ -28,23 +62,60 @@ struct ExercisePicker: View {
         NavigationStack {
             let grid = !useList && typeSize < .xxxLarge
             ScrollView {
-                families.padding(.bottom, 12)
-                if canCreate && !query.isEmpty {
-                    Button("Create “\(query)”", systemImage: "plus") { creating = true }
-                        .frame(minHeight: 44)
-                }
-                LazyVGrid(columns: Array(repeating: GridItem(.flexible(), spacing: 14), count: grid ? 2 : 1),
-                          alignment: .leading, spacing: grid ? 18 : 10) {
-                    ForEach(matches) { variant in
-                        tile(variant, grid: grid, recent: recent)
+                VStack(alignment: .leading, spacing: 12) {
+                    families
+                    if canCreate && !query.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                        Button {
+                            creating = true
+                        } label: {
+                            Label("Create “\(query)”", systemImage: "plus.circle.fill")
+                                .font(.subheadline.weight(.semibold))
+                                .frame(maxWidth: .infinity, minHeight: 44, alignment: .leading)
+                                .padding(.horizontal, 14)
+                                .background(BulkheadPalette.gaugeEmerald.opacity(0.14), in: RoundedRectangle(cornerRadius: 14, style: .continuous))
+                                .foregroundStyle(BulkheadPalette.gaugeEmerald)
+                        }
+                        .buttonStyle(.plain)
                     }
+                    LazyVGrid(
+                        columns: Array(repeating: GridItem(.flexible(), spacing: 12), count: grid ? 2 : 1),
+                        alignment: .leading,
+                        spacing: grid ? 14 : 8
+                    ) {
+                        ForEach(matches) { variant in
+                            tile(variant, grid: grid, recent: recent)
+                        }
+                    }
+                    if matches.isEmpty { ContentUnavailableView.search(text: query) }
                 }
-                if matches.isEmpty { ContentUnavailableView.search(text: query) }
+                .padding(.bottom, isMultiSelect && !selectedIDs.isEmpty ? 84 : 20)
             }
-            .contentMargins(.horizontal, 20, for: .scrollContent)
-            .navigationTitle(canCreate ? "Exercises" : "Swap Remaining Sets")
+            .contentMargins(.horizontal, 16, for: .scrollContent)
+            .background(Color(uiColor: .systemGroupedBackground))
+            .navigationTitle(canCreate ? "Add Exercises" : "Swap Remaining Sets")
             .navigationBarTitleDisplayMode(.inline)
-            .searchable(text: $query, prompt: "Name, muscle, alias or equipment")
+            .searchable(text: $query, placement: .navigationBarDrawer(displayMode: .always), prompt: "Search name, muscle, or equipment")
+            .safeAreaInset(edge: .bottom) {
+                if isMultiSelect && !selectedIDs.isEmpty {
+                    HStack(spacing: 12) {
+                        Button("Clear") { selectedIDs.removeAll() }
+                            .font(.subheadline.weight(.medium))
+                            .buttonStyle(.glass)
+                        Button {
+                            commitSelected()
+                        } label: {
+                            Text("Add \(selectedIDs.count) \(selectedIDs.count == 1 ? "Exercise" : "Exercises")")
+                                .font(.headline)
+                                .frame(maxWidth: .infinity, minHeight: 36)
+                        }
+                        .buttonStyle(.glassProminent)
+                        .tint(BulkheadPalette.gaugeEmerald)
+                    }
+                    .padding(.horizontal, 16)
+                    .padding(.vertical, 10)
+                    .background(.bar)
+                }
+            }
             .toolbar {
                 ToolbarItem(placement: .cancellationAction) { Button("Cancel") { dismiss() } }
                 ToolbarItem(placement: .primaryAction) {
@@ -52,23 +123,25 @@ struct ExercisePicker: View {
                         useList.toggle()
                     }
                 }
-                ToolbarItem(placement: .primaryAction) {
-                    Menu {
-                        Picker("Gym", selection: $gym) {
-                            Text("All Gyms").tag(String?.none)
-                            ForEach(gyms, id: \.self) { Text($0).tag(Optional($0)) }
-                        }
-                        if canCreate {
-                            Button("Add Station", systemImage: "plus") {
-                                editing = GymStation(gym: gym ?? "", name: "", kind: .dumbbell)
+                if !gyms.isEmpty {
+                    ToolbarItem(placement: .primaryAction) {
+                        Menu {
+                            Picker("Gym", selection: $gym) {
+                                Text("All Gyms").tag(String?.none)
+                                ForEach(gyms, id: \.self) { Text($0).tag(Optional($0)) }
                             }
-                            ForEach(library.stations.filter { gym == nil || $0.gym == gym }) { station in
-                                Button("\(station.gym) · \(station.name)", systemImage: "pencil") { editing = station }
+                            if canCreate {
+                                Button("Add Station", systemImage: "plus") {
+                                    editing = GymStation(gym: gym ?? "", name: "", kind: .dumbbell)
+                                }
+                                ForEach(library.stations.filter { gym == nil || $0.gym == gym }) { station in
+                                    Button("\(station.gym) · \(station.name)", systemImage: "pencil") { editing = station }
+                                }
                             }
+                        } label: {
+                            if let gym { Text(gym).lineLimit(1) }
+                            else { Label("Gym", systemImage: "building.2") }
                         }
-                    } label: {
-                        if let gym { Text(gym).lineLimit(1) }
-                        else { Label("Gym", systemImage: "building.2") }
                     }
                 }
                 if canCreate {
@@ -80,7 +153,12 @@ struct ExercisePicker: View {
             .sheet(isPresented: $creating) {
                 NewVariant(name: query) { variant in
                     library.custom.append(variant)
-                    pick(variant)
+                    if isMultiSelect {
+                        selectedIDs.append(variant.id)
+                        commitSelected()
+                    } else {
+                        pickSingle(variant)
+                    }
                 }
             }
             .sheet(item: $editing) { station in
@@ -90,20 +168,38 @@ struct ExercisePicker: View {
                     gym = new.gym
                 }
             }
+            .sheet(item: $inspecting) { variant in
+                NavigationStack {
+                    ExerciseDetail(
+                        exercise: variant.prescription(at: preferredStation(variant)),
+                        library: library,
+                        calendar: calendar,
+                        add: {
+                            inspecting = nil
+                            handleTap(variant)
+                        }
+                    )
+                    .toolbar {
+                        ToolbarItem(placement: .cancellationAction) {
+                            Button("Close") { inspecting = nil }
+                        }
+                    }
+                }
+            }
         }
         .onAppear { if gyms.count == 1 { gym = gyms.first } }
     }
 
     private var families: some View {
         ScrollView(.horizontal) {
-            HStack {
+            HStack(spacing: 8) {
                 ForEach(["All", "Push", "Pull", "Squat", "Hinge", "Core", "Other"], id: \.self) { name in
                     let selected = name == (family ?? "All")
                     Button(name) { family = name == "All" ? nil : name }
                         .font(.subheadline.weight(.semibold))
                         .foregroundStyle(selected ? Color(uiColor: .systemBackground) : .primary)
-                        .padding(.horizontal, 14).frame(minHeight: 40)
-                        .background(selected ? Color.primary : Color.secondary.opacity(0.12), in: Capsule())
+                        .padding(.horizontal, 14).frame(minHeight: 36)
+                        .background(selected ? Color.primary : Color.secondary.opacity(0.14), in: Capsule())
                         .buttonStyle(.plain)
                         .accessibilityAddTraits(selected ? .isSelected : [])
                 }
@@ -115,37 +211,112 @@ struct ExercisePicker: View {
     private func tile(_ variant: LiftVariant, grid: Bool, recent: [String]) -> some View {
         let station = preferredStation(variant)
         let favorite = library.favorites.contains(variant.id)
-        let layout = grid ? AnyLayout(VStackLayout(alignment: .leading, spacing: 7))
-            : AnyLayout(HStackLayout(spacing: 12))
-        return layout {
-            NavigationLink {
-                ExerciseDetail(exercise: variant.prescription(at: station), library: library,
-                               calendar: calendar, add: { pick(variant) })
-            } label: {
-                ExercisePortrait(variant: variant, library: library)
-                    .frame(width: grid ? nil : 88, height: grid ? 128 : 72)
-                    .clipShape(.rect(cornerRadius: grid ? 20 : 14))
-                    .contentShape(Rectangle())
-                    .overlay(alignment: .topTrailing) {
-                        if favorite { Image(systemName: "star.fill").foregroundStyle(.yellow).padding(8) }
+        let selectedIndex = selectedIDs.firstIndex(of: variant.id)
+        let isSelected = selectedIndex != nil
+
+        return Group {
+            if grid {
+                VStack(alignment: .leading, spacing: 8) {
+                    ZStack(alignment: .topTrailing) {
+                        Button { handleTap(variant) } label: {
+                            ExercisePortrait(variant: variant, library: library)
+                                .frame(height: 112)
+                                .clipShape(.rect(cornerRadius: 16))
+                        }
+                        .buttonStyle(.plain)
+
+                        Button { inspecting = variant } label: {
+                            Image(systemName: "info.circle.fill")
+                                .font(.callout)
+                                .foregroundStyle(.white.opacity(0.88))
+                                .padding(8)
+                        }
+                        .accessibilityLabel("About \(variant.name)")
                     }
-            }
-            .accessibilityLabel("About \(variant.name)")
-            Button { pick(variant) } label: {
-                HStack(spacing: 4) {
-                    VStack(alignment: .leading, spacing: 2) {
-                        Text(variant.name).font(grid ? .subheadline.bold() : .headline).foregroundStyle(.primary)
-                        Text(subtitle(variant, station, recent)).font(.caption).foregroundStyle(.secondary)
+
+                    Button { handleTap(variant) } label: {
+                        HStack(spacing: 6) {
+                            VStack(alignment: .leading, spacing: 2) {
+                                Text(variant.name).font(.subheadline.bold()).foregroundStyle(.primary).lineLimit(2)
+                                Text(subtitle(variant, station, recent)).font(.caption).foregroundStyle(.secondary).lineLimit(1)
+                            }
+                            Spacer(minLength: 0)
+                            selectionIndicator(isSelected: isSelected, index: selectedIndex)
+                        }
+                        .frame(minHeight: 40)
+                        .contentShape(Rectangle())
                     }
-                    Spacer(minLength: 0)
-                    Image(systemName: "plus.circle.fill").font(.title2).symbolRenderingMode(.hierarchical)
-                        .foregroundStyle(.tint)
-                }.frame(minHeight: 44).contentShape(Rectangle())
+                    .buttonStyle(.plain)
+                    .accessibilityLabel(variant.name)
+                    .accessibilityValue(subtitle(variant, station, recent))
+                }
+                .padding(10)
+                .background(
+                    isSelected ? BulkheadPalette.gaugeEmerald.opacity(0.14) : Color(uiColor: .secondarySystemGroupedBackground),
+                    in: RoundedRectangle(cornerRadius: 20, style: .continuous)
+                )
+                .overlay(
+                    RoundedRectangle(cornerRadius: 20, style: .continuous)
+                        .strokeBorder(isSelected ? BulkheadPalette.gaugeEmerald : Color.clear, lineWidth: 1.5)
+                )
+            } else {
+                HStack(spacing: 12) {
+                    Button { handleTap(variant) } label: {
+                        HStack(spacing: 12) {
+                            ExercisePortrait(variant: variant, library: library)
+                                .frame(width: 56, height: 56)
+                                .clipShape(.rect(cornerRadius: 12))
+                                .overlay(alignment: .topTrailing) {
+                                    if favorite {
+                                        Image(systemName: "star.fill")
+                                            .font(.caption2)
+                                            .foregroundStyle(.yellow)
+                                            .padding(4)
+                                    }
+                                }
+
+                            VStack(alignment: .leading, spacing: 3) {
+                                Text(variant.name)
+                                    .font(.subheadline.weight(.semibold))
+                                    .foregroundStyle(.primary)
+                                    .lineLimit(2)
+                                Text(subtitle(variant, station, recent))
+                                    .font(.caption)
+                                    .foregroundStyle(.secondary)
+                                    .lineLimit(1)
+                            }
+                            Spacer(minLength: 4)
+                            selectionIndicator(isSelected: isSelected, index: selectedIndex)
+                        }
+                        .frame(minHeight: 56)
+                        .contentShape(Rectangle())
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityLabel(variant.name)
+                    .accessibilityValue(subtitle(variant, station, recent))
+
+                    Button { inspecting = variant } label: {
+                        Image(systemName: "info.circle")
+                            .font(.body)
+                            .foregroundStyle(.secondary)
+                            .frame(width: 34, height: 44)
+                            .contentShape(Rectangle())
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityLabel("About \(variant.name)")
+                }
+                .padding(.horizontal, 12)
+                .padding(.vertical, 8)
+                .background(
+                    isSelected ? BulkheadPalette.gaugeEmerald.opacity(0.14) : Color(uiColor: .secondarySystemGroupedBackground),
+                    in: RoundedRectangle(cornerRadius: 16, style: .continuous)
+                )
+                .overlay(
+                    RoundedRectangle(cornerRadius: 16, style: .continuous)
+                        .strokeBorder(isSelected ? BulkheadPalette.gaugeEmerald : Color.clear, lineWidth: 1.5)
+                )
             }
-            .accessibilityLabel(variant.name)
-            .accessibilityValue(subtitle(variant, station, recent))
         }
-        .buttonStyle(.plain)
         .contextMenu {
             if canCreate {
                 Button(favorite ? "Unfavorite" : "Favorite", systemImage: favorite ? "star.slash" : "star") {
@@ -153,6 +324,29 @@ struct ExercisePicker: View {
                     else { library.favorites.insert(variant.id) }
                 }
             }
+            Button("Details", systemImage: "info.circle") { inspecting = variant }
+        }
+    }
+
+    @ViewBuilder
+    private func selectionIndicator(isSelected: Bool, index: Int?) -> some View {
+        if isMultiSelect {
+            if isSelected, let index {
+                Text("\(index + 1)")
+                    .font(.caption.bold().monospacedDigit())
+                    .foregroundStyle(.white)
+                    .frame(width: 26, height: 26)
+                    .background(BulkheadPalette.gaugeEmerald, in: .circle)
+            } else {
+                Image(systemName: "plus.circle")
+                    .font(.title3)
+                    .foregroundStyle(Color.secondary)
+            }
+        } else {
+            Image(systemName: "plus.circle.fill")
+                .font(.title2)
+                .symbolRenderingMode(.hierarchical)
+                .foregroundStyle(BulkheadPalette.gaugeEmerald)
         }
     }
 
@@ -162,19 +356,45 @@ struct ExercisePicker: View {
     }
 
     private func subtitle(_ v: LiftVariant, _ station: GymStation?, _ recent: [String]) -> String {
-        let basis = v.measure == .eachSide ? "Each side" : v.measure == .seconds ? "Timed" : v.family
+        let primary = v.primaryMuscles.first?.displayName
+        let basis = v.measure == .eachSide ? "Each side" : v.measure == .seconds ? "Timed" : (primary ?? v.family)
         return [station?.name ?? v.kind.rawValue.capitalized, basis, recent.contains(v.id) ? "Recent" : nil]
             .compactMap { $0 }.joined(separator: " · ")
     }
 
-    private func pick(_ variant: LiftVariant) {
+    private func buildPrescription(for variant: LiftVariant) -> StrengthExercise {
         let station = preferredStation(variant)
         var target = variant.prescription(at: station)
         if let previous = calendar.previousWork(for: target).last {
             target = previous.exercise
             target.group = nil
         }
-        choose(target)
+        return target
+    }
+
+    private func handleTap(_ variant: LiftVariant) {
+        if isMultiSelect {
+            if let idx = selectedIDs.firstIndex(of: variant.id) {
+                selectedIDs.remove(at: idx)
+            } else if selectedIDs.count < (multiSelectLimit ?? 64) {
+                selectedIDs.append(variant.id)
+            }
+        } else {
+            pickSingle(variant)
+        }
+    }
+
+    private func pickSingle(_ variant: LiftVariant) {
+        onComplete([buildPrescription(for: variant)])
+        dismiss()
+    }
+
+    private func commitSelected() {
+        let targets = selectedIDs.compactMap { id in
+            library.variant(id).map(buildPrescription(for:))
+        }
+        guard !targets.isEmpty else { return }
+        onComplete(targets)
         dismiss()
     }
 }
@@ -188,7 +408,7 @@ private struct ExercisePortrait: View {
     var body: some View {
         GeometryReader { box in
             ZStack {
-                Color(white: 0.047)
+                Color(white: 0.08)
                 if let image {
                     let ratio: CGFloat = ["bench.db", "pushup", "bridge", "plank", "leg.curl"].contains(variant.id) ? 1.95 : 1.36
                     let picture = Image(decorative: image, scale: 1).resizable()
@@ -200,7 +420,7 @@ private struct ExercisePortrait: View {
                             .clipped()
                     }
                 } else if let kind = Equipment(variant.prescription(), in: library) {
-                    TrainEquipmentGlyph(kind: kind, width: 42).foregroundStyle(.white)
+                    TrainEquipmentGlyph(kind: kind, width: 28).foregroundStyle(.white)
                 }
             }.frame(width: box.size.width, height: box.size.height)
         }
@@ -251,16 +471,19 @@ private struct NewVariant: View {
             .navigationTitle("Custom Exercise")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
-                Button("Add") {
-                    let primary = primaryMuscle.map { [$0] } ?? []
-                    let secondary = secondaryMuscle.flatMap { $0 == primaryMuscle ? nil : [$0] } ?? []
-                    let v = LiftVariant(UUID().uuidString, name.trimmingCharacters(in: .whitespacesAndNewlines),
-                                        "Other", equipment, measure, aliases: alias.isEmpty ? [] : [alias],
-                                        primaryMuscles: primary, secondaryMuscles: secondary)
-                    dismiss()
-                    save(v)
+                ToolbarItem(placement: .cancellationAction) { Button("Cancel") { dismiss() } }
+                ToolbarItem(placement: .confirmationAction) {
+                    Button("Add") {
+                        let primary = primaryMuscle.map { [$0] } ?? []
+                        let secondary = secondaryMuscle.flatMap { $0 == primaryMuscle ? nil : [$0] } ?? []
+                        let v = LiftVariant(UUID().uuidString, name.trimmingCharacters(in: .whitespacesAndNewlines),
+                                            "Other", equipment, measure, aliases: alias.isEmpty ? [] : [alias],
+                                            primaryMuscles: primary, secondaryMuscles: secondary)
+                        dismiss()
+                        save(v)
+                    }
+                    .disabled(name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || name.count > 120 || alias.count > 120)
                 }
-                .disabled(name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || name.count > 120 || alias.count > 120)
             }
         }
     }

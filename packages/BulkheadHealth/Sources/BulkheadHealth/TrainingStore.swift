@@ -139,8 +139,10 @@ extension BallastCommandRouter {
 
     public func trainingReviewSnapshot() throws -> (TrainingCalendar, (requests: [TrainingRequest], unreadable: Int)) {
         let calendar = try trainingCalendar()
+        let config = try getConfig()
         let mailbox = try visibleMailbox(in: calendar)
-        return (calendar, (mailbox.requests.filter { $0.batch.needsReview(grantID: $0.grantID) }, mailbox.unreadable))
+        let requireApproval = config.scopes.requireAgentApproval
+        return (calendar, (mailbox.requests.filter { $0.batch.needsReview(grantID: $0.grantID, requireApproval: requireApproval) }, mailbox.unreadable))
     }
 
     public func trainingMailbox() throws -> (requests: [TrainingRequest], unreadable: Int) {
@@ -160,13 +162,21 @@ extension BallastCommandRouter {
         guard manager.fileExists(atPath: requestsURL.path) else { return ([], 0) }
         var unreadable = 0
         var requests: [TrainingRequest] = []
+        var seenIDs = Set<UUID>()
         for url in try manager.contentsOfDirectory(at: requestsURL, includingPropertiesForKeys: nil) {
-            if url.lastPathComponent.hasSuffix(".json.icloud") {
-                let filename = String(url.deletingPathExtension().lastPathComponent.dropFirst())
+            let name = url.lastPathComponent
+            let candidateID: UUID?
+            if name.hasPrefix(".") && name.hasSuffix(".json.icloud") {
+                let filename = String(name.dropFirst().dropLast(".icloud".count))
+                let stem = String(filename.dropLast(".json".count))
                 try? manager.startDownloadingUbiquitousItem(at: requestsURL.appendingPathComponent(filename))
+                candidateID = UUID(uuidString: stem)
+            } else if url.pathExtension == "json" {
+                candidateID = UUID(uuidString: url.deletingPathExtension().lastPathComponent)
+            } else {
+                candidateID = nil
             }
-            guard url.pathExtension == "json", let id = UUID(uuidString: url.deletingPathExtension().lastPathComponent),
-                  !handled.contains(id) else { continue }
+            guard let id = candidateID, !handled.contains(id), seenIDs.insert(id).inserted else { continue }
             do {
                 if let item = try request(id) { requests.append(item) }
             } catch {
@@ -194,13 +204,11 @@ extension BallastCommandRouter {
         return calendar.statusExpirations(now: now)[agentID] != nil
     }
 
-    /// Only explicit, readable, phone-owned grants can authorize a delegated client.
+    /// Only explicit, readable, phone-owned grants (or single-switch open MCP mode) can authorize a delegated client.
     public func agentGrant(agentID: String, now: Date = Date()) -> AgentGrant? {
         guard let config = try? store.loadConfig(), config.permitsAgent(agentID),
               let calendar = try? trainingCalendar() else { return nil }
-        guard let grant = calendar.activeAgentGrant(agentID, now: now),
-              agentID != AgentGrant.builtInID || grant.provider == config.aiMode else { return nil }
-        return grant.limited(to: config)
+        return calendar.effectiveAgentGrant(agentID, config: config, now: now)
     }
 
     public func trainingReceipt(id: UUID, agentID: String) throws -> TrainingReceipt? {
@@ -216,7 +224,7 @@ extension BallastCommandRouter {
         let config = try checkedConfig(agentID, grantID: grantID)
         let calendar = try trainingCalendar()
         try calendar.checkTrainingAccess(batch, config: config, agentID: agentID, grantID: grantID)
-        return try calendar.applying(batch, agentID: agentID, now: Date(), grantID: grantID).preview
+        return try calendar.applying(batch, agentID: agentID, now: Date(), grantID: grantID, config: config).preview
     }
 
     public func submitTraining(_ batch: TrainingBatch, digest: String, agentID: String,
@@ -226,7 +234,7 @@ extension BallastCommandRouter {
         guard try batch.digest(agentID: agentID, grantID: grantID) == digest else { throw mismatch }
         let calendar = try trainingCalendar()
         // A replay may return an existing receipt without passing through applying(_:…).
-        try calendar.validateTrainingGrant(grantID, agentID: agentID, now: Date())
+        try calendar.validateTrainingGrant(grantID, agentID: agentID, now: Date(), config: config)
         try calendar.checkTrainingAccess(batch, config: config, agentID: agentID, grantID: grantID)
         if let previous = calendar.receipts.first(where: { $0.id == batch.id }) {
             guard previous.agentID == agentID, previous.digest == digest else { throw mismatch }
@@ -236,7 +244,7 @@ extension BallastCommandRouter {
             guard prior.digest == digest, prior.agentID == agentID else { throw mismatch }
             return prior.queued
         }
-        _ = try calendar.applying(batch, agentID: agentID, now: Date(), grantID: grantID)
+        _ = try calendar.applying(batch, agentID: agentID, now: Date(), grantID: grantID, config: config)
         let change = TrainingRequest(batch: batch, agentID: agentID, digest: digest, submittedAt: Date(), grantID: grantID)
         do {
             try trainingFiles.writeJSON(change, to: requestURL(batch.id), immutable: true)

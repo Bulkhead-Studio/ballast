@@ -33,7 +33,7 @@ struct TrainSessionDetail: View {
                         LabeledContent("Time Zone", value: slot.timeZone)
                     }
                     if let program = state.training.programs.first(where: { $0.id == slot.programID }) {
-                        LabeledContent("Programme", value: program.name)
+                        LabeledContent("Program", value: program.name)
                     }
                     if let status = entry.trainStatus { Text(status).foregroundStyle(.secondary) }
                     if let notes = slot.notes, !notes.isEmpty { Text(notes).font(.subheadline) }

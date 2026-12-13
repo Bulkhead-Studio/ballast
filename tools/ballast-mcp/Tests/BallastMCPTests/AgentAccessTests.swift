@@ -291,3 +291,53 @@ private struct AgentSession {
     #expect(router.agentGrant(agentID: id)?.allows(.trainingRead) == true)
     #expect(router.agentGrant(agentID: id)?.allows(.workoutsRead) == false)
 }
+
+@Test func singleSwitchOpenMCPAccessWorksWithoutManualAgentRegistrationAndConditionsRoundTrip() async throws {
+    let dir = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+    defer { try? FileManager.default.removeItem(at: dir) }
+    let store = CoordinatedContainerFileStore(rootURL: dir)
+    let router = BallastCommandRouter(store: store)
+    let client = AgentSession(store, "any-mcp-client", http: true)
+
+    // Closed by default when Ballast MCP is off.
+    #expect(try await client.names().isEmpty)
+
+    // Single-switch MCP enablement grants full feature-scoped access without registering an Agent ID.
+    _ = try router.updateConfig(.init(
+        strengthScope: true,
+        ballastMCPScope: true,
+        macHealthBridgeScope: true,
+        openMCPAccessScope: true
+    ))
+    let tools = try await client.names()
+    #expect(tools.contains("get_training_program"))
+    #expect(tools.contains("apply_training_change"))
+    #expect(tools.contains("get_health_conditions"))
+    #expect(tools.contains("log_condition_episode"))
+
+    // Medical condition & active episode round-trip (e.g., HS flare-up).
+    let logged = try await client.call("log_condition_episode", [
+        "condition_name": .string("Hidradenitis Suppurativa (HS)"),
+        "kind": .string("chronic"),
+        "active": .bool(true),
+        "severity": .string("moderate"),
+        "notes": .string("Mid-episode flare")
+    ])
+    #expect(logged.contains("Hidradenitis Suppurativa"))
+    #expect(logged.contains("Mid-episode flare"))
+
+    let fetched = try await client.call("get_health_conditions")
+    #expect(fetched.contains("Hidradenitis Suppurativa"))
+    let snapshot = try router.healthConditions()
+    #expect(snapshot.activeConditions.count == 1)
+
+    _ = try await client.call("log_condition_episode", [
+        "condition_name": .string("Hidradenitis Suppurativa (HS)"),
+        "active": .bool(false)
+    ])
+    #expect(try router.healthConditions().activeConditions.isEmpty)
+
+    // Turning Ballast MCP off immediately revokes open access.
+    _ = try router.updateConfig(.init(ballastMCPScope: false))
+    #expect(try await client.names().isEmpty)
+}

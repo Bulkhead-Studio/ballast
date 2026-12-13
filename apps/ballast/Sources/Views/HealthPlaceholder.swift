@@ -34,8 +34,10 @@ struct HealthPlaceholder: View {
                                             waitingForUnlock: state.waitingForUnlock,
                                             error: state.healthError ?? state.snapshotError)
         switch screen {
-        case .loading: ProgressView(nutrition ? "Loading nutrition…" : "Loading Today…")
-        case .syncing: ProgressView("Syncing Apple Health…")
+        case .loading:
+            BallastLoadingView(title: nutrition ? "Loading Nutrition" : "Loading Today")
+        case .syncing:
+            BallastLoadingView(title: "Syncing Apple Health", subtitle: "Updating sleep, recovery, and workouts")
         case .connect, .review:
             ContentUnavailableView {
                 Label(nutrition ? "Daily nutrition" : "Your daily check-in", systemImage: nutrition ? "fork.knife" : "heart.text.square")

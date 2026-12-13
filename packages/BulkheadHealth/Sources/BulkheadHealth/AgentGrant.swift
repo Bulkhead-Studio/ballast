@@ -3,6 +3,7 @@
 // WHY: The Mac authenticates a connection, while the writing app decides whether it can still act.
 
 import Foundation
+import CryptoKit
 
 public enum AgentCapability: String, CaseIterable, Codable, Hashable, Sendable {
     case privateAccess, trainingRead, trainingWrite, strengthRead, recoveryRead, workoutsRead, bodyRead
@@ -57,11 +58,23 @@ public struct AgentGrant: Codable, Equatable, Sendable, Identifiable {
     /// Only the managing phone binds an in-app grant to a provider.
     public internal(set) var provider: BallastAIMode?
 
-    public init(agentID: String, capabilities: Set<AgentCapability>, expiresAt: Date? = nil) {
-        self.id = UUID()
+    public init(id: UUID = UUID(), agentID: String, capabilities: Set<AgentCapability>, expiresAt: Date? = nil) {
+        self.id = id
         self.agentID = agentID
         self.capabilities = capabilities
         self.expiresAt = expiresAt
+    }
+
+    /// Deterministic full-access grant synthesized when the phone enables single-switch Ballast MCP mode.
+    public static func openMCP(agentID: String) -> AgentGrant {
+        var bytes = Array(SHA256.hash(data: Data("ballast.open-mcp.\(agentID)".utf8)).prefix(16))
+        bytes[6] = bytes[6] & 0x0f | 0x80
+        bytes[8] = bytes[8] & 0x3f | 0x80
+        let stableID = UUID(uuid: (
+            bytes[0], bytes[1], bytes[2], bytes[3], bytes[4], bytes[5], bytes[6], bytes[7],
+            bytes[8], bytes[9], bytes[10], bytes[11], bytes[12], bytes[13], bytes[14], bytes[15]
+        ))
+        return AgentGrant(id: stableID, agentID: agentID, capabilities: Set(AgentCapability.allCases), expiresAt: nil)
     }
 
     public func allows(_ capability: AgentCapability, now: Date = Date()) -> Bool {

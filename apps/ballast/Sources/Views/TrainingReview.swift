@@ -13,7 +13,7 @@ struct TrainingReviewButton: View {
 
     var body: some View {
         let count = state.trainingRequests.reduce(0) { $0 + $1.batch.actions.count }
-        let title = state.ownsCalendar ? (count == 0 ? "Programme Changes" : "Review \(count) " + (count == 1 ? "change" : "changes")) : "Manage on This iPhone"
+        let title = state.ownsCalendar ? (count == 0 ? "Program Changes" : "Review \(count) " + (count == 1 ? "change" : "changes")) : "Manage on This iPhone"
         Button {
             if prominent && state.ownsCalendar && state.trainingRequests.count == 1 && state.trainingUnreadable == 0 {
                 openRequest = state.trainingRequests.first
@@ -65,7 +65,6 @@ struct TrainingReviewSheet: View {
                         }
                 } else {
                     if state.config.aiEnabled { requests }
-                    if state.externalAgentsEnabled { permissions }
                     if state.training.canUndo(for: state.features) {
                         Button("Undo Last Calendar Edit", systemImage: "arrow.uturn.backward") {
                             undoRevision = state.training.revision
@@ -101,7 +100,7 @@ struct TrainingReviewSheet: View {
                 }
             }
             .disabled(busy)
-            .navigationTitle("Programme Changes")
+            .navigationTitle("Program Changes")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
                 ToolbarItem(placement: .confirmationAction) { Button("Done") { dismiss() } }

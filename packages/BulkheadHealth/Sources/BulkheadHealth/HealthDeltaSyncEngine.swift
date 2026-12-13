@@ -283,10 +283,16 @@ public actor HealthDeltaSyncEngine {
     }
 
     public func connect() async throws -> SyncRunOutcome {
-        guard try selection(containerStore.loadConfig()).usesHealthSummary, dataSource.isHealthDataAvailable() else {
+        let features = try selection(containerStore.loadConfig())
+        guard features.usesHealthSummary, dataSource.isHealthDataAvailable() else {
             throw HealthSyncError.healthKitUnavailable
         }
         try await dataSource.requestReadAuthorization()
+        // Chain iOS 26+ per-object medications authorization into the single Apple Health connect flow.
+        // If declined or unavailable, continue syncing cleanly and hide medications automatically.
+        if features.recovery {
+            try? await dataSource.requestMedicationPerObjectAuthorization()
+        }
 
         // An observer can fire during registration. Reserve the first full import before
         // installing the observers so their short refresh cannot displace it.

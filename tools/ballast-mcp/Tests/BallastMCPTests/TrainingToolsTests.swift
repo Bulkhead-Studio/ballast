@@ -456,6 +456,11 @@ private struct OfflineWatch: WatchWorkoutScheduling {
     _ = try router.updateConfig(.init(strengthScope: true))
     let bad = body.replacingOccurrences(of: "\"family\":", with: "\"media_url\":\"https://example.invalid\",\"family\":")
     _ = try await invoke(server, "preview_training_change", "{\(bad)}", fails: true)
+    // Default policy: authorized MCP changes (including custom exercises) auto-apply without approval.
+    let autoPreview = try await invoke(server, "preview_training_change", "{\(body)}")
+    #expect(autoPreview["requires_approval"] == .bool(false))
+    // When the optional Require approval toggle is enabled, changes pause for phone review and editing.
+    _ = try router.updateConfig(.init(requireAgentApprovalScope: true))
     let preview = try await invoke(server, "preview_training_change", "{\(body)}")
     #expect(preview["requires_approval"] == .bool(true))
     let digest = try #require(preview["digest"]?.stringValue)

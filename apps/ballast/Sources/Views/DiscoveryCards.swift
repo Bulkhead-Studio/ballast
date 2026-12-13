@@ -83,8 +83,7 @@ struct BodyTrendsCard: View {
                 .font(.subheadline.weight(.semibold))
                 .frame(minHeight: 30)
             }
-            .padding(14)
-            .background(.regularMaterial, in: .rect(cornerRadius: BulkheadMetrics.cardCornerRadius))
+            .ballastCard(cornerRadius: BulkheadMetrics.cardCornerRadius, padding: 14)
         }
     }
 }
@@ -140,8 +139,7 @@ struct VitalsPatternsCard: View {
                 .monospacedDigit()
             }
             .font(.subheadline)
-            .padding(14)
-            .background(.regularMaterial, in: .rect(cornerRadius: BulkheadMetrics.cardCornerRadius))
+            .ballastCard(cornerRadius: BulkheadMetrics.cardCornerRadius, padding: 14)
         }
     }
 

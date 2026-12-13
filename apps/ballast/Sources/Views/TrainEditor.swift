@@ -71,10 +71,10 @@ struct TrainProgramEditor: View {
 
     var body: some View {
         let isNew = !state.training.visiblePrograms(for: state.features).contains { $0.id == program.id }
-        TrainEditorForm(state: state, title: isNew ? "New Programme" : "Edit Programme", revision: revision,
+        TrainEditorForm(state: state, title: isNew ? "New Program" : "Edit Program", revision: revision,
                         canSave: !program.name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
                         actions: { [.program(program)] }, onSave: { onSave(program) }) {
-            TextField("Programme Name", text: $program.name)
+            TextField("Program Name", text: $program.name)
             TrainDayPicker(label: "Starts", day: $program.startDay)
             Stepper("Weeks · \(program.weeks)", value: $program.weeks, in: 1...52)
             LabeledContent("Ends", value: program.trainEndDay.trainWeekdayLabel)
@@ -183,7 +183,7 @@ struct TrainSessionEditor: View {
             Section {
                 TextField("Session Name", text: $draft.slot.title)
                 if !calendar.visiblePrograms(for: state.features).isEmpty {
-                    Picker("Programme", selection: $draft.slot.programID) {
+                    Picker("Program", selection: $draft.slot.programID) {
                         Text("Standalone").tag(UUID?.none)
                         ForEach(calendar.visiblePrograms(for: state.features)) { block in Text(block.name).tag(Optional(block.id)) }
                     }

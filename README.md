@@ -17,9 +17,9 @@
 |---|---|
 | [Strength](apps/ballast/README.md#strength-and-running) | Plan a week, start an empty lift or send a session to your Watch. Log sets, effort, muscle volume, and rest. |
 | [Running](apps/ballast/README.md#strength-and-running) | Record an outdoor run in Ballast on Watch, or schedule intervals in Apple’s Workout app with WorkoutKit. |
-| [Recovery and sleep](apps/ballast/README.md#recovery-and-sleep) | Review Apple Health readings, inspect transparent score math, and compare days with and without a habit. |
+| [Recovery and biology](apps/ballast/README.md#recovery-biology-and-conditions) | Review Apple Health readings, Healthspan velocity, transparent score math, and medical condition episodes. |
 | [Nutrition](apps/ballast/README.md#nutrition-and-smart-scale) | Read dietary totals from Health or track portions in points with widgets and Shortcuts. |
-| [Smart scale](apps/ballast/README.md#nutrition-and-smart-scale) | Pair a compatible Bluetooth scale, review unusual weigh-ins, and chart body measurements. |
+| [Smart scale](apps/ballast/README.md#nutrition-and-smart-scale) | Pair a compatible Bluetooth scale in a dedicated Weight tab, review unusual weigh-ins, and chart body measurements. |
 
 [Install Ballast](infra/drydock/README.md) · [Move an existing food log or scale](apps/ballast/README.md#moving-to-ballast) · [Read the app guide](apps/ballast/README.md)
 
@@ -27,9 +27,8 @@
 
 Ballast uses Apple Health and a private iCloud container when available. Bulkhead Studio runs no backend, analytics service, or AI subscription. [See where data goes](SECURITY.md) before enabling any connection.
 
-- [Ballast MCP](tools/ballast-mcp/README.md) supplies one tool contract for the in-app assistant and external agents on Mac. The managing iPhone controls what each client can read or change.
-- [In-app AI](apps/ballast/README.md#ai-and-automations) supports self-serve open-source Sign in with ChatGPT, Apple Private Cloud Compute, or on-device Apple models, with zero bundled credentials.
-- [Workout automations](apps/ballast/README.md#connect-a-workout-automation) can notify your own HTTPS endpoint after a lift or run, or trigger a read-only programme review.
+- [Ballast MCP](tools/ballast-mcp/README.md) supplies one tool contract for external AI agents over stdio or private Tailscale HTTPS, controlled by one switch on iPhone.
+- [Workout automations](apps/ballast/README.md#external-ai-mcp-and-automations) can notify your own private HTTPS endpoint after a completed lift or run.
 
 ## Repository layout
 

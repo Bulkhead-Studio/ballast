@@ -1,6 +1,6 @@
-// LiftTable — Render the frozen plan and actual work in the same columns.
+// LiftTable — Render the frozen plan and actual work in a centered, tactile card grid.
 // INVARIANT: A row retains its own exercise after a swap. Only a checkmark confirms work.
-// WHY: The set number offers a one-time skip, leaving the prescription intact.
+// WHY: Centered circular set badges, rounded numeric pills, and superset connectors keep live logging effortless.
 
 import SwiftUI
 import BulkheadHealth
@@ -84,7 +84,7 @@ struct LiftBlock: Identifiable {
 }
 
 struct LiftTable: View {
-    static let spacing: CGFloat = 12
+    static let spacing: CGFloat = 14
     let block: LiftBlock
     let log: LiftRecord
     let next: LiftTarget?
@@ -96,6 +96,7 @@ struct LiftTable: View {
     let swap: () -> Void
     let change: (LiftChange.Kind) -> Void
     @Environment(\.dynamicTypeSize) private var size
+    @Environment(\.colorScheme) private var scheme
     private var library: StrengthLibrary { calendar.strengthLibrary }
     private var exercise: StrengthExercise { block.exercise }
     private var variant: LiftVariant? { library.variant(exercise.variantID) }
@@ -104,68 +105,168 @@ struct LiftTable: View {
     private var current: Bool { block.lines.contains { $0.target != nil && $0.target?.id == next?.id } }
     private var readOnly: Bool { log.owner == .watch }
 
+    private var subtitleText: String? {
+        var parts: [String] = []
+        if let kind = variant?.kind { parts.append(kind.rawValue.capitalized) }
+        if let primary = variant?.primaryMuscles.first { parts.append(primary.displayName) }
+        if let station = library.station(exercise.stationID) { parts.append("\(station.gym) · \(station.name)") }
+        return parts.isEmpty ? nil : parts.joined(separator: " · ")
+    }
+
     var body: some View {
         let previous = calendar.previousWork(for: exercise, excluding: sessionID)
+        let suggestion = calendar.suggestion(for: exercise)
+        let dark = scheme == .dark
+
         VStack(spacing: 0) {
-            header.padding(.horizontal, 12)
+            header
+                .padding(.horizontal, 14)
+                .padding(.top, 10)
+                .padding(.bottom, 6)
+
             if size < .xxLarge { columns }
-            ForEach(block.lines) { line in
-                let prior = line.warmup ? nil : previous.last { $0.round == line.round }
-                let active = line.target != nil && line.target?.id == next?.id
-                VStack(spacing: 0) {
-                    values(line, prior: prior, active: active)
-                    if let result = line.row?.performance, result.segments.count > 1 || result.effort != nil ||
-                        result.segments.contains(where: { $0.misses > 0 || $0.partials > 0 }) {
-                        Text(result.label(line.exercise, library))
-                            .font(.footnote).foregroundStyle(.secondary).padding(.horizontal).padding(.bottom, 8)
+
+            VStack(spacing: 4) {
+                ForEach(block.lines) { line in
+                    let prior = line.warmup ? nil : previous.last { $0.round == line.round }
+                    let active = line.target != nil && line.target?.id == next?.id
+                    VStack(spacing: 0) {
+                        values(line, prior: prior, active: active)
+                        if let result = line.row?.performance, result.segments.count > 1 || result.effort != nil ||
+                            result.segments.contains(where: { $0.misses > 0 || $0.partials > 0 }) {
+                            Text(result.label(line.exercise, library))
+                                .font(.footnote).foregroundStyle(.secondary)
+                                .frame(maxWidth: .infinity, alignment: .leading)
+                                .padding(.horizontal, 16)
+                                .padding(.bottom, 6)
+                        }
                     }
-                }
-                .background {
-                    if active {
-                        RoundedRectangle(cornerRadius: 14, style: .continuous)
-                            .fill(ink.opacity(0.15)).padding(.horizontal, 5)
+                    .background {
+                        if active {
+                            RoundedRectangle(cornerRadius: 14, style: .continuous)
+                                .fill(ink.opacity(dark ? 0.18 : 0.12))
+                                .padding(.horizontal, 6)
+                        }
                     }
+                    .id(line.id)
                 }
-                .id(line.id)
             }
+            .padding(.bottom, 6)
+
             if let live = block.live, live.sets < 100 {
-                Button {
-                    var updated = live
-                    updated.sets += 1
-                    commit(.exercise(index: block.index, target: updated, library: nil))
-                } label: {
-                    Label("Add Set", systemImage: "plus").font(.subheadline.weight(.semibold))
-                        .frame(maxWidth: .infinity, minHeight: 44).contentShape(Rectangle())
+                Divider().padding(.horizontal, 14)
+                HStack(spacing: 0) {
+                    if let suggestion {
+                        HStack(spacing: 5) {
+                            Image(systemName: "chart.line.uptrend.xyaxis")
+                                .font(.caption)
+                                .foregroundStyle(ink)
+                            Text(suggestion.kind == .hold ? "Hold" : "Next")
+                                .font(.caption.weight(.semibold))
+                                .foregroundStyle(.secondary)
+                        }
+                        .frame(maxWidth: .infinity, minHeight: 44)
+                        Divider().frame(height: 20)
+                    }
+                    Button {
+                        var updated = live
+                        updated.sets += 1
+                        commit(.exercise(index: block.index, target: updated, library: nil))
+                    } label: {
+                        Label("Add Set", systemImage: "plus")
+                            .font(.subheadline.weight(.semibold))
+                            .foregroundStyle(ink)
+                            .frame(maxWidth: .infinity, minHeight: 44)
+                            .contentShape(Rectangle())
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityLabel("Add Set, \(exercise.name)")
                 }
-                .accessibilityLabel("Add Set, \(exercise.name)")
             }
         }
-        .padding(.vertical, 6)
-        .background(Color(uiColor: .secondarySystemGroupedBackground), in: .rect(cornerRadius: 24))
-        .overlay(alignment: .bottomLeading) {
+        .background(
+            dark ? Color(red: 0.125, green: 0.133, blue: 0.152) : Color(uiColor: .secondarySystemGroupedBackground),
+            in: RoundedRectangle(cornerRadius: 22, style: .continuous)
+        )
+        .overlay(
+            RoundedRectangle(cornerRadius: 22, style: .continuous)
+                .strokeBorder(
+                    block.groupLabel != nil
+                        ? Color.blue.opacity(dark ? 0.45 : 0.35)
+                        : (dark ? Color.white.opacity(0.08) : Color.black.opacity(0.06)),
+                    lineWidth: block.groupLabel != nil ? 1.2 : 0.8
+                )
+        )
+        .shadow(color: dark ? .clear : Color.black.opacity(0.04), radius: 8, x: 0, y: 3)
+        .overlay(alignment: .bottom) {
             if block.joinsNext {
-                Rectangle().fill(ink).frame(width: 3, height: Self.spacing)
-                    .padding(.leading, 26).offset(y: Self.spacing).accessibilityHidden(true)
+                ZStack {
+                    Rectangle()
+                        .fill(Color.blue.opacity(0.55))
+                        .frame(width: 2, height: Self.spacing + 12)
+                    Image(systemName: "link")
+                        .font(.caption2.bold())
+                        .foregroundStyle(.white)
+                        .frame(width: 24, height: 24)
+                        .background(Color.blue, in: .circle)
+                }
+                .offset(y: Self.spacing / 2 + 6)
+                .accessibilityHidden(true)
             }
         }
     }
 
     private var header: some View {
-        HStack(spacing: 8) {
-            if let groupLabel = block.groupLabel { Text(groupLabel).foregroundStyle(ink).font(.subheadline.bold()) }
+        HStack(spacing: 10) {
             NavigationLink {
                 ExerciseDetail(exercise: exercise, library: library, calendar: calendar, excluding: sessionID)
             } label: {
-                HStack(spacing: 8) {
-                    if let kind = Equipment(exercise, in: library) {
-                        TrainEquipmentGlyph(kind: kind, width: 22).foregroundStyle(current ? ink : Color.secondary)
+                HStack(spacing: 10) {
+                    ZStack {
+                        RoundedRectangle(cornerRadius: 11, style: .continuous)
+                            .fill(current ? ink.opacity(0.16) : Color.primary.opacity(scheme == .dark ? 0.08 : 0.06))
+                            .frame(width: 40, height: 40)
+                        if let kind = Equipment(exercise, in: library) {
+                            TrainEquipmentGlyph(kind: kind, width: 22)
+                                .foregroundStyle(current ? ink : Color.secondary)
+                        } else {
+                            Image(systemName: "dumbbell.fill")
+                                .font(.callout)
+                                .foregroundStyle(current ? ink : Color.secondary)
+                        }
                     }
-                    Text(exercise.name).font(.headline)
-                    if variant != nil { Image(systemName: "chevron.right").font(.caption2.bold()).foregroundStyle(.tertiary) }
-                }.frame(minHeight: 44).contentShape(Rectangle())
+
+                    VStack(alignment: .leading, spacing: 2) {
+                        HStack(spacing: 6) {
+                            if let groupLabel = block.groupLabel {
+                                Text(groupLabel)
+                                    .font(.caption2.bold())
+                                    .padding(.horizontal, 6)
+                                    .padding(.vertical, 2)
+                                    .background(Color.blue.opacity(0.18), in: Capsule())
+                                    .foregroundStyle(.blue)
+                            }
+                            Text(exercise.name)
+                                .font(.headline)
+                                .foregroundStyle(.primary)
+                                .lineLimit(2)
+                        }
+                        if let subtitleText {
+                            Text(subtitleText)
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                                .lineLimit(1)
+                        }
+                    }
+                }
+                .frame(minHeight: 44, alignment: .leading)
+                .contentShape(Rectangle())
             }
-            .buttonStyle(.plain).disabled(variant == nil)
-            Spacer(minLength: 0)
+            .buttonStyle(.plain)
+            .disabled(variant == nil)
+
+            Spacer(minLength: 4)
+
             if block.live != nil {
                 Menu {
                     if current, let next {
@@ -178,8 +279,15 @@ struct LiftTable: View {
                     Button("Edit Exercise", systemImage: "pencil") { change(.edit(block.index)) }
                     Button("Reorder Exercises", systemImage: "arrow.up.arrow.down") { change(.reorder) }
                 } label: {
-                    Image(systemName: "ellipsis").frame(width: 44, height: 44).contentShape(Rectangle())
-                }.accessibilityLabel(current ? "Exercise Options" : "Options, \(exercise.name)")
+                    Image(systemName: "ellipsis")
+                        .font(.subheadline.weight(.semibold))
+                        .foregroundStyle(.secondary)
+                        .frame(width: 36, height: 36)
+                        .background(Color.primary.opacity(scheme == .dark ? 0.08 : 0.05), in: .circle)
+                        .frame(width: 44, height: 44)
+                        .contentShape(Rectangle())
+                }
+                .accessibilityLabel(current ? "Exercise Options" : "Options, \(exercise.name)")
             }
         }
     }
@@ -190,21 +298,20 @@ struct LiftTable: View {
     }
 
     private var columns: some View {
-        HStack(spacing: 4) {
-            Text("Set").frame(width: 44)
-            Text("Previous").frame(maxWidth: .infinity)
+        HStack(spacing: 8) {
+            Text("SET").frame(width: 44, alignment: .center)
+            Text("PREVIOUS").frame(maxWidth: .infinity, alignment: .center)
             if loaded {
-                HStack(spacing: 3) {
-                    if let kind = variant?.kind {
-                        TrainEquipmentGlyph(kind: kind == .barbell ? .barbell : (kind == .dumbbell ? .dumbbell : .stack), width: 16)
-                    }
-                    Text(unit)
-                }.frame(width: 76)
+                Text(unit.uppercased()).frame(width: 78, alignment: .center)
             }
-            Text(exercise.seconds != nil ? "Sec" : (variant?.measure == .eachSide ? "Per side" : "Reps")).frame(width: 60)
-            Image(systemName: "checkmark").frame(width: 44).accessibilityHidden(true)
+            Text(exercise.seconds != nil ? "SEC" : (variant?.measure == .eachSide ? "SIDE" : "REPS"))
+                .frame(width: 64, alignment: .center)
+            Image(systemName: "checkmark").frame(width: 44, alignment: .center).accessibilityHidden(true)
         }
-        .font(.caption.weight(.medium)).foregroundStyle(.secondary).padding(.vertical, 5).padding(.horizontal, 6)
+        .font(.caption2.weight(.semibold))
+        .foregroundStyle(.secondary)
+        .padding(.vertical, 6)
+        .padding(.horizontal, 10)
     }
 
     private func values(_ line: LiftLine, prior: LiftRow?, active: Bool) -> some View {
@@ -212,42 +319,72 @@ struct LiftTable: View {
         let action = line.skipped ? "Restore" : "Adjust"
         let details = line.skipped ? "Skipped" : actual?.label(line.exercise, library) ?? line.exercise.compactTarget(library)
         let canRestore = line.skipped && !readOnly && line.row.map { log.canRestore($0) } == true
-        return HStack(spacing: 4) {
-            let badge = Text(line.warmup ? "W" : "\(line.round)")
-                .font(.subheadline.weight(active ? .bold : .medium))
-                .foregroundStyle(line.warmup ? BulkheadPalette.marineBrass : (active ? Color.primary : Color.secondary))
-                .frame(width: 44).frame(minHeight: 44).contentShape(Rectangle())
+        let dark = scheme == .dark
+
+        return HStack(spacing: 8) {
+            let badge = ZStack {
+                Circle()
+                    .fill(
+                        line.warmup
+                            ? BulkheadPalette.marineBrass.opacity(0.18)
+                            : (active ? ink.opacity(0.22) : Color.primary.opacity(dark ? 0.08 : 0.06))
+                    )
+                    .frame(width: 30, height: 30)
+                if line.warmup {
+                    Image(systemName: "flame.fill")
+                        .font(.caption.bold())
+                        .foregroundStyle(BulkheadPalette.marineBrass)
+                } else {
+                    Text("\(line.round)")
+                        .font(.footnote.weight(active ? .bold : .semibold).monospacedDigit())
+                        .foregroundStyle(active ? ink : Color.secondary)
+                }
+            }
+            .frame(width: 44, height: 44)
+            .contentShape(Rectangle())
+
             if let target = line.target, !readOnly {
                 Menu {
                     Button("Skip Set", systemImage: "forward.end") { commit(.skipSet(target.id)) }
                     Button("Adjust", systemImage: "slider.horizontal.3") { edit(line) }
-                } label: { badge }.accessibilityLabel("Options for \(line.title), \(exercise.name)")
+                } label: { badge }
+                    .accessibilityLabel("Options for \(line.title), \(exercise.name)")
             } else { badge }
+
             Button {
                 if let row = line.row, line.skipped { commit(.restoreSkip(row.id)) }
                 else { edit(line) }
             } label: {
                 if line.skipped {
-                    HStack {
+                    HStack(spacing: 6) {
                         Text("Skipped").foregroundStyle(.secondary)
-                        if canRestore { Text("Restore").foregroundStyle(ink) }
-                    }.frame(maxWidth: .infinity, minHeight: 44).contentShape(Rectangle())
+                        if canRestore { Text("Restore").foregroundStyle(ink).fontWeight(.semibold) }
+                    }
+                    .frame(maxWidth: .infinity, minHeight: 44)
+                    .contentShape(Rectangle())
                 } else if size >= .xxLarge {
                     VStack(alignment: .leading) {
                         Text(details)
                         if let prior { Text("Previous · \(short(prior))").foregroundStyle(.secondary).font(.footnote) }
-                    }.frame(maxWidth: .infinity, minHeight: 44, alignment: .leading)
+                    }
+                    .frame(maxWidth: .infinity, minHeight: 44, alignment: .leading)
                 } else {
-                    HStack(spacing: 4) {
-                        Text(prior.map(short) ?? "–").foregroundStyle(.secondary).frame(maxWidth: .infinity)
+                    HStack(spacing: 8) {
+                        Text(prior.map(short) ?? "–")
+                            .font(.footnote.monospacedDigit())
+                            .foregroundStyle(.secondary)
+                            .lineLimit(1)
+                            .minimumScaleFactor(0.75)
+                            .frame(maxWidth: .infinity, alignment: .center)
                         if loaded {
                             let amount = actual == nil ? line.exercise.load : actual?.segments.first?.load
-                            cell(amount?.formatted() ?? "–", width: 76, filled: actual == nil, active: active)
+                            pillCell(amount?.formatted() ?? "–", width: 78, logged: actual != nil, active: active)
                         }
                         let count = actual?.segments.first?.count ?? line.exercise.seconds ?? line.exercise.minReps
-                        cell("\(count)", width: 60, filled: actual == nil, active: active)
+                        pillCell("\(count)", width: 64, logged: actual != nil, active: active)
                     }
-                    .frame(maxWidth: .infinity, minHeight: 44).contentShape(Rectangle())
+                    .frame(maxWidth: .infinity, minHeight: 44)
+                    .contentShape(Rectangle())
                 }
             }
             .buttonStyle(.plain)
@@ -255,31 +392,46 @@ struct LiftTable: View {
             .accessibilityValue(line.row == nil ? details : "")
             .accessibilityHint(line.skipped ? "Restore skipped set" : "Edit set")
             .disabled(readOnly || (line.skipped && !canRestore))
+
             Button {
                 if let target = line.target { confirm(target) }
                 else if let row = line.row, line.skipped { commit(.restoreSkip(row.id)) }
                 else { edit(line) }
             } label: {
                 Image(systemName: line.skipped ? "forward.end" : (actual == nil ? "circle" : "checkmark.circle.fill"))
-                    .font(.system(size: line.skipped ? 18 : 27, weight: active ? .semibold : .regular))
+                    .font(.system(size: line.skipped ? 18 : 26, weight: active ? .semibold : .regular))
                     .foregroundStyle(actual != nil || active ? ink : Color(uiColor: .tertiaryLabel))
-                    .frame(width: 44).frame(minHeight: 44).contentShape(Rectangle())
+                    .frame(width: 44, height: 44)
+                    .contentShape(Rectangle())
             }
             .buttonStyle(.plain)
             .accessibilityLabel(active ? "Log Set" : "\(line.skipped ? "Restore" : actual == nil ? "Log" : "Correct") \(line.title), \(exercise.name)")
             .accessibilityValue(details)
             .disabled(readOnly || (line.skipped && !canRestore))
         }
-        .font(.subheadline.monospacedDigit()).padding(.horizontal, 6)
+        .font(.subheadline.monospacedDigit())
+        .padding(.horizontal, 10)
     }
 
-    private func cell(_ number: String, width: CGFloat, filled: Bool, active: Bool) -> some View {
-        Text(number)
-            .font(.body.weight(active ? .bold : .medium).monospacedDigit())
-            .lineLimit(1).minimumScaleFactor(0.75)
-            .frame(width: width).frame(minHeight: 32)
-            .background(filled ? Color(uiColor: active ? .secondarySystemGroupedBackground : .tertiarySystemFill) : .clear,
-                        in: .rect(cornerRadius: 9))
+    private func pillCell(_ number: String, width: CGFloat, logged: Bool, active: Bool) -> some View {
+        let dark = scheme == .dark
+        return Text(number)
+            .font(.system(.body, design: .rounded, weight: active || logged ? .bold : .medium))
+            .monospacedDigit()
+            .foregroundStyle(logged ? .primary : (active ? .primary : .secondary))
+            .lineLimit(1)
+            .minimumScaleFactor(0.75)
+            .frame(width: width, height: 34, alignment: .center)
+            .background(
+                logged
+                    ? ink.opacity(dark ? 0.18 : 0.12)
+                    : Color.primary.opacity(dark ? (active ? 0.12 : 0.07) : (active ? 0.08 : 0.045)),
+                in: RoundedRectangle(cornerRadius: 10, style: .continuous)
+            )
+            .overlay(
+                RoundedRectangle(cornerRadius: 10, style: .continuous)
+                    .strokeBorder(active && !logged ? ink.opacity(0.45) : Color.clear, lineWidth: 1)
+            )
     }
 
     private func short(_ row: LiftRow) -> String {

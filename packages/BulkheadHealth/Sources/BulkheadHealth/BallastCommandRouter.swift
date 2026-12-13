@@ -116,6 +116,7 @@ public struct BallastCommandRouter: Sendable {
               current.allows(.settingsRead), current.allows(.settingsWrite),
               patch.journalScope == nil, patch.strengthScope == nil, patch.ballastMCPScope == nil,
               patch.macHealthBridgeScope == nil, patch.privateWebhooksScope == nil, patch.healthspanScope == nil,
+              patch.requireAgentApprovalScope == nil, patch.openMCPAccessScope == nil,
               patch.features == nil, patch.aiMode == nil else {
             throw TrainingError.invalid("preferences", "Only the managing phone can change permissions.")
         }
@@ -243,6 +244,105 @@ public struct BallastCommandRouter: Sendable {
             medications: filteredMeds,
             recentDoses: filteredDoses
         )
+    }
+
+    // MARK: - Medical Conditions & Active Episodes
+
+    public func healthConditions() throws -> HealthConditionsSnapshot {
+        try store.loadHealthConditions() ?? HealthConditionsSnapshot()
+    }
+
+    @discardableResult
+    public func saveHealthConditions(_ snapshot: HealthConditionsSnapshot, now: Date = Date()) throws -> HealthConditionsSnapshot {
+        var next = snapshot
+        next.updatedAt = now
+        try store.saveHealthConditions(next)
+        return next
+    }
+
+    @discardableResult
+    public func upsertHealthCondition(
+        id: UUID = UUID(),
+        name: String,
+        kind: HealthConditionKind = .chronic,
+        notes: String? = nil,
+        now: Date = Date()
+    ) throws -> HealthConditionsSnapshot {
+        let trimmed = name.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty, trimmed.count <= 120 else {
+            throw TrainingError.invalid("name", "Condition name must be 1–120 characters.")
+        }
+        var snapshot = try healthConditions()
+        let cleanNotes = notes?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let resolvedNotes = (cleanNotes?.isEmpty == false) ? cleanNotes : nil
+        if let index = snapshot.conditions.firstIndex(where: { $0.id == id || $0.name.caseInsensitiveCompare(trimmed) == .orderedSame }) {
+            snapshot.conditions[index].name = trimmed
+            snapshot.conditions[index].kind = kind
+            if notes != nil { snapshot.conditions[index].notes = resolvedNotes }
+            snapshot.conditions[index].updatedAt = now
+        } else {
+            snapshot.conditions.append(HealthCondition(id: id, name: trimmed, kind: kind, notes: resolvedNotes, updatedAt: now))
+        }
+        return try saveHealthConditions(snapshot, now: now)
+    }
+
+    @discardableResult
+    public func deleteHealthCondition(id: UUID, now: Date = Date()) throws -> HealthConditionsSnapshot {
+        var snapshot = try healthConditions()
+        snapshot.conditions.removeAll { $0.id == id }
+        return try saveHealthConditions(snapshot, now: now)
+    }
+
+    @discardableResult
+    public func setConditionEpisode(
+        conditionID: UUID? = nil,
+        conditionName: String? = nil,
+        kind: HealthConditionKind = .chronic,
+        active: Bool,
+        severity: EpisodeSeverity = .moderate,
+        notes: String? = nil,
+        now: Date = Date()
+    ) throws -> HealthConditionsSnapshot {
+        var snapshot = try healthConditions()
+        let idx: Int
+        if let conditionID, let found = snapshot.conditions.firstIndex(where: { $0.id == conditionID }) {
+            idx = found
+        } else if let conditionName {
+            let trimmed = conditionName.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !trimmed.isEmpty, trimmed.count <= 120 else {
+                throw TrainingError.invalid("condition", "Supply a condition name or ID.")
+            }
+            if let found = snapshot.conditions.firstIndex(where: { $0.name.caseInsensitiveCompare(trimmed) == .orderedSame }) {
+                idx = found
+            } else {
+                snapshot.conditions.append(HealthCondition(name: trimmed, kind: kind, updatedAt: now))
+                idx = snapshot.conditions.count - 1
+            }
+        } else {
+            throw TrainingError.invalid("condition", "Supply a condition ID or name.")
+        }
+
+        let cleanNotes = notes?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let resolvedNotes = (cleanNotes?.isEmpty == false) ? cleanNotes : nil
+
+        if active {
+            if let activeIdx = snapshot.conditions[idx].episodes.firstIndex(where: { $0.isActive }) {
+                snapshot.conditions[idx].episodes[activeIdx].severity = severity
+                if notes != nil { snapshot.conditions[idx].episodes[activeIdx].notes = resolvedNotes }
+            } else {
+                snapshot.conditions[idx].episodes.insert(
+                    ConditionEpisode(startedAt: now, endedAt: nil, severity: severity, notes: resolvedNotes),
+                    at: 0
+                )
+            }
+        } else {
+            for eIdx in snapshot.conditions[idx].episodes.indices where snapshot.conditions[idx].episodes[eIdx].isActive {
+                snapshot.conditions[idx].episodes[eIdx].endedAt = now
+                if let resolvedNotes { snapshot.conditions[idx].episodes[eIdx].notes = resolvedNotes }
+            }
+        }
+        snapshot.conditions[idx].updatedAt = now
+        return try saveHealthConditions(snapshot, now: now)
     }
 
     // MARK: - Raw HealthKit Deltas & Sync Status

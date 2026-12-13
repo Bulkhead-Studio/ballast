@@ -12,7 +12,7 @@ import BulkheadUI
 import BulkheadHealth
 
 enum BallastTab: CaseIterable, Hashable, Sendable {
-    case today, train, trends, journal, nutrition, scale
+    case today, train, weight, biology, nutrition
 }
 
 enum DailyDetail: String {
@@ -37,10 +37,9 @@ enum BallastRoute: Equatable {
         let token = host.isEmpty ? url.pathComponents.dropFirst().first ?? "" : host
         switch token.lowercased() {
         case "nutrition": self = .tab(.nutrition)
-        case "scale": self = .tab(.scale)
+        case "scale", "weight": self = .tab(.weight)
         case "train", "watch", "plans": self = .tab(.train)
-        case "trends", "healthspan": self = .tab(.trends)
-        case "journal", "habits": self = .tab(.journal)
+        case "trends", "healthspan", "biology", "journal", "habits", "conditions": self = .tab(.biology)
         case "settings", "scopes", "ballast-mcp": self = .settings
         case "sync": self = .sync
         default: self = .tab(.today)
@@ -143,7 +142,9 @@ struct BallastApp: App {
                         .onReceive(NotificationCenter.default.publisher(for: UIApplication.protectedDataDidBecomeAvailableNotification)) { _ in
                             Task { await state.onProtectedDataAvailable() }
                         }
-                } else { ProgressView("Opening Ballast") }
+                } else {
+                    BallastLoadingView(title: "Opening Ballast")
+                }
             }
             .tint(BulkheadPalette.gaugeEmerald)
             .task {
@@ -173,14 +174,13 @@ enum BallastOnboarding {
 }
 
 extension BallastFeatures {
-    func tabs(journal: Bool) -> [BallastTab] {
+    func tabs() -> [BallastTab] {
         var result: [BallastTab] = []
         if recovery { result.append(.today) }
         if training { result.append(.train) }
+        if scale { result.append(.weight) }
+        if recovery { result.append(.biology) }
         if nutrition != .off { result.append(.nutrition) }
-        if scale && !recovery { result.append(.scale) }
-        if recovery { result.append(.trends) }
-        if journal && recovery { result.append(.journal) }
         return result
     }
 }
@@ -193,19 +193,21 @@ struct BallastRootView: View {
     var body: some View {
         Group {
             if !state.ready {
-                ProgressView("Opening Ballast")
+                BallastLoadingView(title: "Opening Ballast")
             } else if state.tabs.count == 1, let tab = state.tabs.first {
                 screen(tab)
             } else {
                 TabView(selection: $state.selectedTab) {
                     ForEach(state.tabs, id: \.self) { tab in
-                        screen(tab)
-                            .tabItem { Label(tab.label, systemImage: tab.icon) }
-                            .tag(tab)
+                        Tab(tab.label, systemImage: tab.icon, value: tab) {
+                            screen(tab)
+                        }
                     }
                 }
+                .tabBarMinimizeBehavior(.onScrollDown)
             }
         }
+        .animation(.easeInOut(duration: 0.25), value: state.ready)
         .safeAreaInset(edge: .bottom, spacing: 0) { if state.features.running { RunMirrorView() } }
         .sheet(item: $state.sheet, onDismiss: {
             guard connectAfterWelcome else { return }
@@ -232,16 +234,9 @@ struct BallastRootView: View {
                 }
             }
         }
-        .fullScreenCover(isPresented: $state.showScale) {
-            if state.features.scale {
-                ScaleRootView(initialTab: state.scaleTrends ? .trends : .scale, close: { state.showScale = false })
-            }
-        }
         .onReceive(NotificationCenter.default.publisher(for: .openScaleReview)) { _ in
-            guard state.features.scale else { return }
-            state.scaleTrends = false
-            if state.tabs.contains(.scale) { state.selectedTab = .scale }
-            else { state.showScale = true }
+            guard state.features.scale, state.tabs.contains(.weight) else { return }
+            state.selectedTab = .weight
         }
         .onChange(of: state.ready, initial: true) { _, ready in
             guard ready, !hasSeenWelcome, state.sheet == nil,
@@ -254,12 +249,11 @@ struct BallastRootView: View {
         switch tab {
         case .today: TodayCockpitView(state: state)
         case .train: TrainView(state: state)
-        case .trends: TrendsView(state: state)
-        case .journal: JournalView(state: state)
-        case .scale: ScaleRootView(embedded: state.tabs.count > 1, openAppSettings: state.openSettings)
+        case .weight: ScaleRootView(embedded: state.tabs.count > 1, openAppSettings: state.openSettings)
+        case .biology: TrendsView(state: state)
         case .nutrition:
             if state.features.nutrition == .points {
-                NutritionRootView(openAppSettings: state.openSettings, estimateMeal: state.inAppAgentEnabled ? state.estimateMeal : nil)
+                NutritionRootView(openAppSettings: state.openSettings, estimateMeal: nil)
             } else {
                 ReadNutritionView(state: state)
             }
@@ -272,19 +266,17 @@ private extension BallastTab {
         switch self {
         case .today: "Today"
         case .train: "Train"
-        case .trends: "Trends"
-        case .journal: "Journal"
-        case .scale: "Scale"
+        case .weight: "Weight"
+        case .biology: "Biology"
         case .nutrition: "Nutrition"
         }
     }
     var icon: String {
         switch self {
         case .today: "gauge.with.dots.needle.67percent"
-        case .train: "figure.mixed.cardio"
-        case .trends: "chart.xyaxis.line"
-        case .journal: "book.closed.fill"
-        case .scale: "scalemass.fill"
+        case .train: "figure.strengthtraining.traditional"
+        case .weight: "scalemass.fill"
+        case .biology: "heart.fill"
         case .nutrition: "fork.knife"
         }
     }

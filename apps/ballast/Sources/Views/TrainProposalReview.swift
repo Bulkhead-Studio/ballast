@@ -52,9 +52,9 @@ struct TrainProposalReview: View {
                     if let program = action.program, action.kind == .program {
                         Section {
                             if let prior = state.training.programs.first(where: { $0.id == program.id }) {
-                                programme(prior, label: "Previous programme")
+                                programme(prior, label: "Previous program")
                             }
-                            programme(program, label: "Programme")
+                            programme(program, label: "Program")
                         }
                     } else if let id = action.slot?.id ?? action.id {
                         if let proposed = draft.proposed[id] {

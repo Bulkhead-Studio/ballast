@@ -166,16 +166,19 @@ struct ScaleDashboard: View {
     var body: some View {
         Group {
             if embedded {
-                // A mixed setup already has Ballast’s tab bar.
-                VStack(spacing: 0) {
-                    Picker("Scale view", selection: $navigation.selectedTab) {
+                // Full Tare experience embedded inside Ballast's Weight tab.
+                ZStack(alignment: .top) {
+                    page(navigation.selectedTab)
+                        .safeAreaPadding(.top, 46)
+
+                    Picker("Weight view", selection: $navigation.selectedTab) {
                         Text("Scale").tag(ScaleTab.scale)
                         Text("Trends").tag(ScaleTab.trends)
                         Text("History").tag(ScaleTab.history)
                     }
                     .pickerStyle(.segmented)
-                    .padding(.horizontal)
-                    page(navigation.selectedTab)
+                    .padding(.horizontal, 16)
+                    .padding(.top, 6)
                 }
             } else {
                 TabView(selection: $navigation.selectedTab) {

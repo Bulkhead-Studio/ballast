@@ -28,8 +28,8 @@ struct TrainStrengthFields: View {
             Button("Add Exercise", systemImage: "plus") { adding = true }
                 .disabled(exercises.count >= 64)
                 .sheet(isPresented: $adding) {
-                    ExercisePicker(library: $library, calendar: calendar) {
-                        exercises.append(TrainExercise(target: $0))
+                    ExercisePicker(library: $library, calendar: calendar, remainingSlots: max(1, 64 - exercises.count)) { added in
+                        exercises.append(contentsOf: added.map { TrainExercise(target: $0) })
                     }
                 }
         }
@@ -248,28 +248,33 @@ struct LiftPrescription: View {
     }
 
     @ViewBuilder private func equipment(_ variant: LiftVariant) -> some View {
-        Picker("Station", selection: Binding(get: { exercise.stationID }, set: { id in
-            exercise.stationID = id
-            if let station = library.station(id) {
-                if station.unit != exercise.unit { exercise.clearLoads() }
-                exercise.unit = station.unit
-            }
-        })) {
-            Text("Unspecified").tag(UUID?.none)
-            ForEach(library.stations.filter { $0.kind == variant.kind }) { station in
-                Text("\(station.gym) · \(station.name)").tag(Optional(station.id))
-            }
-        }
-        Button("Add Station", systemImage: "plus") { adding = true }
-            .sheet(isPresented: $adding) {
-                StationEditor(station: GymStation(gym: "", name: "", kind: variant.kind, unit: exercise.unit),
-                              existing: false, fixedKind: true) { station in
-                    library.stations.append(station)
-                    if exercise.unit != station.unit { exercise.clearLoads() }
-                    exercise.stationID = station.id
+        let matchingStations = library.stations.filter { $0.kind == variant.kind }
+        if !matchingStations.isEmpty || exercise.stationID != nil {
+            Picker("Gym Equipment", selection: Binding(get: { exercise.stationID }, set: { id in
+                exercise.stationID = id
+                if let station = library.station(id) {
+                    if station.unit != exercise.unit { exercise.clearLoads() }
                     exercise.unit = station.unit
                 }
+            })) {
+                Text("Standard").tag(UUID?.none)
+                ForEach(matchingStations) { station in
+                    Text("\(station.gym) · \(station.name)").tag(Optional(station.id))
+                }
             }
+        }
+        DisclosureGroup("Gym Inventory (Optional)") {
+            Button("Add Station", systemImage: "plus") { adding = true }
+        }
+        .sheet(isPresented: $adding) {
+            StationEditor(station: GymStation(gym: "", name: "", kind: variant.kind, unit: exercise.unit),
+                          existing: false, fixedKind: true) { station in
+                library.stations.append(station)
+                if exercise.unit != station.unit { exercise.clearLoads() }
+                exercise.stationID = station.id
+                exercise.unit = station.unit
+            }
+        }
     }
 
     private var progression: some View {

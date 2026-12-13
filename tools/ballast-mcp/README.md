@@ -4,12 +4,10 @@
 
 ## Pair a Mac agent
 
-1. On the managing iPhone, open **Settings**, enable **AI** and **External agents**, then choose **Agents → Add Agent**. Turn on **Mirror Health to Mac** only if the Mac client needs workouts, vitals or daily summaries via iCloud. For a Mac client alone, set **In-app assistant** to **Off** after enabling external agents.
-2. Enter a unique, case-sensitive ID such as `coach`. Choose [permissions](../../apps/ballast/Sources/Views/AgentAccessView.swift) and an optional expiration. Authorized changes can run automatically. **Private HTTP** and **Medications** require separate grants. [Check where your client processes data](../../SECURITY.md#ballast-mcp).
-3. From this directory run `swift build -c release`. Set your stdio client’s command to the absolute path of `.build/release/ballast-mcp` and its arguments to `["--agent-id", "coach"]`. To select the container explicitly, add `--container <Documents-directory>` or set `BALLAST_MCP_CONTAINER_DIR`.
-4. Refresh the client’s tool list. If empty, check the agent ID, expiry, selected features and iCloud sync. Review **Recent Actions** or revoke access on iPhone. Stop the Mac worker for immediate cutoff.
-
-**Change Status Access** separately allows a private HTTP client to call only `get_training_change_status` for its existing proposals for up to 24 hours. A new grant replaces prior status and programme permissions for that ID.
+1. On the managing iPhone, open **Settings** and turn on **Ballast MCP**. By default, program changes (including custom exercises) auto-apply with Undo; toggle **Require approval for changes** only if you want manual review. Turning **Ballast MCP** off immediately revokes access and purges mirrored Health snapshots.
+2. From this directory run `swift build -c release`. Set your stdio client’s command to the absolute path of `.build/release/ballast-mcp` and its arguments to `["--agent-id", "coach"]` (or any valid agent ID). To select the container explicitly, add `--container <Documents-directory>` or set `BALLAST_MCP_CONTAINER_DIR`.
+3. Refresh the client’s tool list. Use `get_health_conditions` and `log_condition_episode` for medical condition/episode context. [Check where your client processes data](../../SECURITY.md#ballast-mcp).
+4. Stop the Mac worker or switch **Ballast MCP** off on iPhone for immediate cutoff.
 
 ## Private Streamable HTTP
 
@@ -50,7 +48,7 @@ For [workout automations](../../apps/ballast/README.md#connect-a-workout-automat
 
 - Enable **Share Strength Log & Gyms** in Settings, then grant **Training calendar** and **Strength log and gyms** to the client. This grants access to gym inventory and actual sets. Agents with **Manage training** can prescribe work but cannot log a performed set.
 - Search `get_strength_context` by name, muscle group or gym; pass `from_day` and `through_day` for planned vs performed weekly muscle volume (`1.0` primary, `0.5` secondary). Use the returned variant and station IDs in a preview. Supply a session or variant ID for history and follow the next offset. A skipped set has no performance.
-- For new movements, put `custom_exercises` beside `actions` with a fresh UUID `id`, `name`, `family`, equipment `kind`, `measure`, `aliases`, and optional `primary_muscles`/`secondary_muscles`. Use that ID as `variant_id` in the same batch. New exercises always require review. Definitions exclude URLs and attachments.
+- For new movements, put `custom_exercises` beside `actions` with a fresh UUID `id`, `name`, `family`, equipment `kind`, `measure`, `aliases`, and optional `primary_muscles`/`secondary_muscles`. Use that ID as `variant_id` in the same batch. Changes auto-apply unless **Require approval for changes** is enabled. Definitions exclude URLs and attachments.
 - `sets` counts work only. Optional `warmups` include a `count` in reps or seconds and optional `load` and `rest_seconds`. For supersets, `transition_seconds` overrides rest within a round. A zero duration turns that rest off.
 
 ## Verification

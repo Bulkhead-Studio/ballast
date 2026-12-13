@@ -27,20 +27,19 @@ final class FeatureSelectionTests: XCTestCase {
         let settings = app.buttons["Settings"]
         XCTAssertTrue(settings.waitForExistence(timeout: 8))
         settings.tap()
-        let ai = app.switches["ai.master"].firstMatch
-        XCTAssertTrue(ai.waitForExistence(timeout: 4))
-        if ai.value as? String == "1" { try toggle("ai.master", on: app) }
-        let link = app.buttons["Automations and diagnostics"]
+        let mcp = app.switches["mcp.master"].firstMatch
+        XCTAssertTrue(mcp.waitForExistence(timeout: 4))
+        if mcp.value as? String == "1" { try toggle("mcp.master", on: app) }
+        let link = app.buttons["Advanced & Diagnostics"]
         XCTAssertTrue(link.waitForExistence(timeout: 4))
         link.tap()
-        XCTAssertFalse(app.switches["Review my programme"].firstMatch.exists)
-        try toggle("Send a webhook", on: app)
+        try toggle("Workout-finished webhook", on: app)
         let delivery = app.switches["Delivery enabled"].firstMatch
         XCTAssertTrue(delivery.waitForExistence(timeout: 5))
         XCTAssertEqual(delivery.value as? String, "0")
         XCTAssertTrue(app.secureTextFields["Private HTTPS webhook URL"].exists)
         capture("Finish settings", app)
-        try toggle("Send a webhook", on: app)
+        try toggle("Workout-finished webhook", on: app)
         XCTAssertTrue(delivery.waitForNonExistence(timeout: 5))
     }
 
@@ -71,7 +70,7 @@ final class FeatureSelectionTests: XCTestCase {
         settings.tap()
         let features = app.buttons["Features"]
         XCTAssertTrue(features.waitForExistence(timeout: 4))
-        XCTAssertFalse(app.buttons["Reconnect Apple Health"].exists)
+        XCTAssertFalse(app.buttons["Sync Apple Health"].exists)
         features.tap()
         for label in ["Strength", "Running", "Recovery and sleep"] { try toggle(label, on: app) }
         picker.coordinate(withNormalizedOffset: CGVector(dx: 0.86, dy: 0.5)).tap()

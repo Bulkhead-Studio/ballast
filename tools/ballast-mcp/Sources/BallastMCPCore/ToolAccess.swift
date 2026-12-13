@@ -25,6 +25,8 @@ extension BallastMCPServer {
         case "annotate_workout": return caps.isSuperset(of: [.workoutsRead, .trainingWrite])
         case "get_body_trends": return caps.contains(.bodyRead)
         case "get_medications": return caps.contains(.medicationsRead)
+        case "get_health_conditions": return caps.contains(.recoveryRead)
+        case "log_condition_episode": return caps.isSuperset(of: [.recoveryRead, .journalWrite])
         case "get_ballast_config", "get_sync_status": return caps.contains(.settingsRead)
         case "request_ballast_sync": return caps.contains(.sync)
         case "set_ballast_config": return caps.isSuperset(of: [.settingsRead, .settingsWrite])
