@@ -161,7 +161,7 @@ public enum MuscleVolumeEngine: Sendable {
         for row in lift.rows where !row.isWarmup {
             guard let perf = row.performance, perf.segments.contains(where: { $0.count > 0 }) else { continue }
             guard let variant = library.variant(row.exercise.variantID) else { continue }
-            let hard = isHardEffort(perf.effort)
+            let hard = isHardEffort(perf.effort, setKind: perf.setKind)
             let tonnage = setTonnageKg(exercise: row.exercise, performance: perf, variant: variant)
             accumulator.add(primary: variant.primaryMuscles, secondary: variant.secondaryMuscles,
                             sets: 1, hard: hard, tonnageKg: tonnage)
@@ -201,7 +201,7 @@ public enum MuscleVolumeEngine: Sendable {
                     guard let perf = row.performance, perf.segments.contains(where: { $0.count > 0 }) else { continue }
                     performedCount += 1
                     guard let variant = library.variant(row.exercise.variantID) else { continue }
-                    let hard = isHardEffort(perf.effort)
+                    let hard = isHardEffort(perf.effort, setKind: perf.setKind)
                     let tonnage = setTonnageKg(exercise: row.exercise, performance: perf, variant: variant)
                     performed.add(primary: variant.primaryMuscles, secondary: variant.secondaryMuscles,
                                   sets: 1, hard: hard, tonnageKg: tonnage)
@@ -219,7 +219,8 @@ public enum MuscleVolumeEngine: Sendable {
         )
     }
 
-    private static func isHardEffort(_ effort: SetEffort?) -> Bool {
+    private static func isHardEffort(_ effort: SetEffort?, setKind: LiftSetKind = .normal) -> Bool {
+        if setKind == .failure { return true }
         switch effort {
         case .rpe(let value): value >= 7.0
         case .rir(let value): value <= 3.0

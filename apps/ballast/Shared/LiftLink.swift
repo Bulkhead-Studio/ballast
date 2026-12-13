@@ -1,10 +1,79 @@
-// LiftLink — Exchange only the current reservation and a bounded unacknowledged prefix.
+// LiftLink — Exchange reservations, bounded unacknowledged prefixes, and live phone-to-Watch lift packets.
 // INVARIANT: WatchConnectivity delivery is never a commit. Only the persisted journal is.
-// WHY: The latest context must be enough to resume after either process is suspended.
+// WHY: The latest context must be enough to resume after either process is suspended, while live packets keep wrist UX instant.
 
 import Foundation
 import WatchConnectivity
 import BulkheadHealth
+
+struct PhoneLiveLift: Codable, Equatable, Sendable {
+    let execution: UUID
+    let sessionID: UUID
+    let title: String
+    let startedAt: Date
+    let recordsHealth: Bool
+    let loggedSets: Int
+    let totalSets: Int
+    let exerciseName: String?
+    let setLabel: String?
+    let setDetail: String?
+    let setKind: LiftSetKind?
+    let targetID: LiftSetID?
+    let restUntil: Date?
+
+    static func make(from entry: TrainingEntry, library: StrengthLibrary) -> PhoneLiveLift? {
+        guard let log = entry.lift, log.active, log.owner == .phone else { return nil }
+        let logged = log.rows.count { $0.performance != nil }
+        let remaining = log.remaining
+        let next = remaining.first
+        let kind = next.map { log.pendingSetKind(for: $0) }
+        let setLabel: String? = next.map { target in
+            switch kind ?? .normal {
+            case .warmup: target.isWarmup ? "Warm-up \(target.round)" : "Warm-up"
+            case .failure: "Failure · Set \(target.round)/\(target.exercise.sets)"
+            case .dropSet: "Drop Set · Set \(target.round)/\(target.exercise.sets)"
+            case .normal: "Set \(target.round) of \(target.exercise.sets)"
+            }
+        }
+        let setDetail: String? = next.map { target in
+            let e = target.exercise
+            let variant = library.variant(e.variantID)
+            let basis = variant?.kind == .dumbbell ? (e.pairTotal == true ? " pair" : " each")
+                : (variant?.kind == .assistance ? " assist" : "")
+            let amount = e.load.map { "\($0.formatted()) \(e.unit)\(basis) × " } ?? ""
+            let unit = e.seconds != nil ? "s" : (variant?.measure == .eachSide ? " / side" : " reps")
+            return amount + "\(e.seconds ?? e.minReps)" + unit
+        }
+        return PhoneLiveLift(
+            execution: log.id,
+            sessionID: entry.id,
+            title: entry.slot.title,
+            startedAt: log.startedAt,
+            recordsHealth: log.recordsHealth == true,
+            loggedSets: logged,
+            totalSets: logged + remaining.count,
+            exerciseName: next?.exercise.name,
+            setLabel: setLabel,
+            setDetail: setDetail,
+            setKind: kind,
+            targetID: next?.id,
+            restUntil: log.restUntil
+        )
+    }
+}
+
+enum LiftMirrorPacket: Codable, Equatable, Sendable {
+    // Watch -> iPhone
+    case metrics(execution: UUID?, bpm: Double?, activeKcal: Double?, state: String)
+    case logCurrentSet(execution: UUID, targetID: LiftSetID)
+    case skipCurrentSet(execution: UUID, targetID: LiftSetID)
+    case endRest(execution: UUID)
+    case healthUnavailable(execution: UUID?)
+    // iPhone -> Watch
+    case snapshot(PhoneLiveLift)
+    case finish(execution: UUID, at: Date)
+    case discard(execution: UUID)
+}
 
 struct WatchReport: Codable, Sendable {
     let device: UUID
@@ -18,25 +87,53 @@ struct PhoneReport: Codable, Sendable {
     let running: Bool?
     let strength: Bool?
     let runs: [WatchRunPlan]?
+    let liveLift: PhoneLiveLift?
+    let endedCompanion: UUID?
+    let endedCompanionAt: Date?
+    let discardedCompanion: UUID?
 
-    init(offer: WatchOffer?, released: UUID?, features: BallastFeatures = .init(running: false),
-         training: TrainingCalendar = .init()) {
+    init(
+        offer: WatchOffer?,
+        released: UUID?,
+        features: BallastFeatures = .init(running: false),
+        training: TrainingCalendar = .init(),
+        liveLift: PhoneLiveLift? = nil,
+        endedCompanion: UUID? = nil,
+        endedCompanionAt: Date? = nil,
+        discardedCompanion: UUID? = nil
+    ) {
         self.offer = offer
         self.released = released
         running = features.running
         strength = features.strength
         runs = features.running ? WatchRunPlan.upcoming(in: training) : []
+        self.liveLift = liveLift
+        self.endedCompanion = endedCompanion
+        self.endedCompanionAt = endedCompanionAt
+        self.discardedCompanion = discardedCompanion
     }
 }
 
 @MainActor
 final class LiftLink: NSObject, WCSessionDelegate {
     private var received: ((Data?) -> Void)?
+    private var onLivePacket: ((LiftMirrorPacket) -> Void)?
     private let key = "ballast.lift.v1"
 
-    func activate(_ handler: @escaping (Data?) -> Void) {
+    #if os(iOS)
+    var isWatchPaired: Bool {
+        WCSession.isSupported() && WCSession.default.activationState == .activated && WCSession.default.isPaired
+    }
+
+    var isWatchAppAvailable: Bool {
+        isWatchPaired && WCSession.default.isWatchAppInstalled
+    }
+    #endif
+
+    func activate(_ handler: @escaping (Data?) -> Void, livePacket: ((LiftMirrorPacket) -> Void)? = nil) {
         guard WCSession.isSupported() else { return }
         received = handler
+        onLivePacket = livePacket
         WCSession.default.delegate = self
         WCSession.default.activate()
     }
@@ -53,11 +150,24 @@ final class LiftLink: NSObject, WCSessionDelegate {
     func publish<T: Encodable>(_ report: T) throws {
         guard WCSession.isSupported(), WCSession.default.activationState == .activated else { return }
         let session = WCSession.default
+        #if os(iOS)
+        guard session.isPaired && session.isWatchAppInstalled else { return }
+        #endif
         let encoder = JSONEncoder()
         encoder.outputFormatting = .sortedKeys
         let data = try encoder.encode(report)
         guard session.applicationContext[key] as? Data != data else { return }
         try session.updateApplicationContext([key: data])
+    }
+
+    func sendPacket(_ packet: LiftMirrorPacket) {
+        guard WCSession.isSupported(), WCSession.default.activationState == .activated else { return }
+        let session = WCSession.default
+        #if os(iOS)
+        guard session.isPaired && session.isWatchAppInstalled else { return }
+        #endif
+        guard session.isReachable, let data = try? JSONEncoder().encode(packet), data.count < 16_384 else { return }
+        session.sendMessageData(data, replyHandler: nil, errorHandler: nil)
     }
 
     nonisolated func session(_ session: WCSession, activationDidCompleteWith state: WCSessionActivationState,
@@ -67,6 +177,12 @@ final class LiftLink: NSObject, WCSessionDelegate {
 
     nonisolated func session(_ session: WCSession, didReceiveApplicationContext applicationContext: [String: Any]) {
         Task { @MainActor in self.refresh() }
+    }
+
+    nonisolated func session(_ session: WCSession, didReceiveMessageData messageData: Data) {
+        guard messageData.count < 16_384,
+              let packet = try? JSONDecoder().decode(LiftMirrorPacket.self, from: messageData) else { return }
+        Task { @MainActor in self.onLivePacket?(packet) }
     }
 
     nonisolated func sessionReachabilityDidChange(_ session: WCSession) {

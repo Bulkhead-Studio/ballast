@@ -7,30 +7,58 @@ import BulkheadHealth
 import BulkheadUI
 
 enum LiftAnchor: Hashable {
-    case pending(LiftSetID)
-    case logged(UUID)
+    case slot(LiftSetID)
+    case extra(UUID)
 }
 
 struct LiftLine: Identifiable {
     private let source: Source
-    private enum Source { case actual(LiftRow), pending(LiftTarget) }
+    private enum Source { case actual(LiftRow), pending(LiftTarget, LiftSetKind) }
+    var displayNumber: Int = 1
+
     init(_ row: LiftRow) { source = .actual(row) }
-    init(_ target: LiftTarget) { source = .pending(target) }
+    init(_ target: LiftTarget, kind: LiftSetKind) { source = .pending(target, kind) }
+
     var exercise: StrengthExercise {
-        switch source { case .actual(let row): row.exercise; case .pending(let target): target.exercise }
+        switch source { case .actual(let row): row.exercise; case .pending(let target, _): target.exercise }
     }
     var row: LiftRow? { if case .actual(let row) = source { return row }; return nil }
-    var target: LiftTarget? { if case .pending(let target) = source { return target }; return nil }
+    var target: LiftTarget? { if case .pending(let target, _) = source { return target }; return nil }
     var round: Int { row?.round ?? target?.round ?? 0 }
-    var warmup: Bool { row?.isWarmup ?? target?.isWarmup ?? false }
-    var id: LiftAnchor {
-        switch source { case .actual(let row): .logged(row.id); case .pending(let target): .pending(target.id) }
+    var setKind: LiftSetKind {
+        switch source {
+        case .actual(let row): row.setKind
+        case .pending(_, let kind): kind
+        }
     }
-    var title: String { warmup ? "Warm-up \(round)" : "Set \(round)" }
+    var warmup: Bool { setKind == .warmup }
+    var id: LiftAnchor {
+        switch source {
+        case .actual(let row):
+            if let slot = row.slotID { return .slot(slot) }
+            return .extra(row.id)
+        case .pending(let target, _):
+            return .slot(target.id)
+        }
+    }
+    var title: String {
+        switch setKind {
+        case .warmup: "Warm-up \(round)"
+        case .failure: "Failure Set \(displayNumber)"
+        case .dropSet: "Drop Set \(displayNumber)"
+        case .normal: "Set \(displayNumber)"
+        }
+    }
     var skipped: Bool { row != nil && row?.performance == nil }
     var order: Int {
-        if warmup && (row == nil || row?.plannedWarmup == true) { return round }
-        return 1000 + round * 2 + (warmup ? 0 : 1)
+        switch source {
+        case .pending(let target, _):
+            return target.isWarmup ? target.round : 1000 + target.round * 2 + 1
+        case .actual(let row):
+            if row.plannedWarmup == true { return row.round }
+            if row.slotID == nil && row.isWarmup { return 1000 + row.round * 2 }
+            return 1000 + row.round * 2 + 1
+        }
     }
 }
 
@@ -55,9 +83,18 @@ struct LiftBlock: Identifiable {
             if let position = locations[block.id] { blocks[position].lines.append(line) }
         }
         for row in log.rows { append(row.index, LiftLine(row)) }
-        for item in remaining { append(item.index, LiftLine(item)) }
+        for item in remaining { append(item.index, LiftLine(item, kind: log.pendingSetKind(for: item))) }
         for i in blocks.indices {
             blocks[i].lines.sort { $0.order < $1.order }
+            var workingIndex = 0
+            for j in blocks[i].lines.indices {
+                if !blocks[i].lines[j].warmup {
+                    workingIndex += 1
+                    blocks[i].lines[j].displayNumber = workingIndex
+                } else {
+                    blocks[i].lines[j].displayNumber = blocks[i].lines[j].round
+                }
+            }
         }
         let order = log.executionOrder
         let exercises = log.liveExercises
@@ -322,33 +359,55 @@ struct LiftTable: View {
         let dark = scheme == .dark
 
         return HStack(spacing: 8) {
-            let badge = ZStack {
-                Circle()
-                    .fill(
-                        line.warmup
-                            ? BulkheadPalette.marineBrass.opacity(0.18)
-                            : (active ? ink.opacity(0.22) : Color.primary.opacity(dark ? 0.08 : 0.06))
-                    )
-                    .frame(width: 30, height: 30)
-                if line.warmup {
-                    Image(systemName: "flame.fill")
-                        .font(.caption.bold())
-                        .foregroundStyle(BulkheadPalette.marineBrass)
-                } else {
-                    Text("\(line.round)")
-                        .font(.footnote.weight(active ? .bold : .semibold).monospacedDigit())
-                        .foregroundStyle(active ? ink : Color.secondary)
-                }
-            }
-            .frame(width: 44, height: 44)
-            .contentShape(Rectangle())
+            let badge = setBadge(for: line, active: active, logged: actual != nil, dark: dark)
 
             if let target = line.target, !readOnly {
                 Menu {
-                    Button("Skip Set", systemImage: "forward.end") { commit(.skipSet(target.id)) }
-                    Button("Adjust", systemImage: "slider.horizontal.3") { edit(line) }
+                    Section("Set Type") {
+                        ForEach(LiftSetKind.allCases, id: \.self) { kind in
+                            Button {
+                                commit(.setKind(target.id, kind))
+                            } label: {
+                                Label(
+                                    setTypeMenuTitle(kind),
+                                    systemImage: line.setKind == kind ? "checkmark" : setTypeMenuIcon(kind)
+                                )
+                            }
+                        }
+                    }
+                    Divider()
+                    Button("Adjust Load / Reps", systemImage: "slider.horizontal.3") { edit(line) }
+                    Button("Skip Set", systemImage: "forward.end", role: .destructive) { commit(.skipSet(target.id)) }
                 } label: { badge }
-                    .accessibilityLabel("Options for \(line.title), \(exercise.name)")
+                    .accessibilityLabel("Set type for \(line.title), \(exercise.name)")
+                    .accessibilityValue(line.setKind.displayName)
+            } else if let row = line.row, let perf = row.performance, !readOnly {
+                Menu {
+                    Section("Set Type") {
+                        ForEach(LiftSetKind.allCases, id: \.self) { kind in
+                            if row.slotID != nil || kind == .warmup {
+                                Button {
+                                    var updated = perf
+                                    updated.setKind = kind
+                                    commit(.correct(row.id, updated))
+                                } label: {
+                                    Label(
+                                        setTypeMenuTitle(kind),
+                                        systemImage: line.setKind == kind ? "checkmark" : setTypeMenuIcon(kind)
+                                    )
+                                }
+                            }
+                        }
+                    }
+                    Divider()
+                    Button("Edit Set", systemImage: "slider.horizontal.3") { edit(line) }
+                } label: { badge }
+                    .accessibilityLabel("Set type for \(line.title), \(exercise.name)")
+                    .accessibilityValue(line.setKind.displayName)
+            } else if let row = line.row, line.skipped, canRestore {
+                Button { commit(.restoreSkip(row.id)) } label: { badge }
+                    .buttonStyle(.plain)
+                    .accessibilityLabel("Restore \(line.title), \(exercise.name)")
             } else { badge }
 
             Button {
@@ -411,6 +470,54 @@ struct LiftTable: View {
         }
         .font(.subheadline.monospacedDigit())
         .padding(.horizontal, 10)
+    }
+
+    private func setBadge(for line: LiftLine, active: Bool, logged: Bool, dark: Bool) -> some View {
+        let tint: Color = switch line.setKind {
+        case .warmup: Color.orange
+        case .failure: Color.red
+        case .dropSet: Color.blue
+        case .normal: (active || logged) ? ink : Color.secondary
+        }
+        let fill: Color = switch line.setKind {
+        case .warmup: Color.orange.opacity(dark ? 0.24 : 0.16)
+        case .failure: Color.red.opacity(dark ? 0.24 : 0.16)
+        case .dropSet: Color.blue.opacity(dark ? 0.24 : 0.16)
+        case .normal:
+            if active { ink.opacity(0.22) }
+            else if logged { ink.opacity(dark ? 0.18 : 0.12) }
+            else { Color.primary.opacity(dark ? 0.08 : 0.06) }
+        }
+        let text = line.setKind.badgeLetter ?? "\(line.displayNumber)"
+        return ZStack {
+            Circle()
+                .fill(fill)
+                .frame(width: 30, height: 30)
+            Text(text)
+                .font(.system(.footnote, design: .rounded, weight: (line.setKind != .normal || active || logged) ? .bold : .semibold))
+                .monospacedDigit()
+                .foregroundStyle(tint)
+        }
+        .frame(width: 44, height: 44)
+        .contentShape(Rectangle())
+    }
+
+    private func setTypeMenuTitle(_ kind: LiftSetKind) -> String {
+        switch kind {
+        case .normal: "Normal"
+        case .warmup: "Warm-up (W)"
+        case .failure: "Failure (F)"
+        case .dropSet: "Drop Set (D)"
+        }
+    }
+
+    private func setTypeMenuIcon(_ kind: LiftSetKind) -> String {
+        switch kind {
+        case .normal: "number.circle"
+        case .warmup: "flame.fill"
+        case .failure: "bolt.fill"
+        case .dropSet: "arrow.down.circle.fill"
+        }
     }
 
     private func pillCell(_ number: String, width: CGFloat, logged: Bool, active: Bool) -> some View {

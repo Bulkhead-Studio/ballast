@@ -11,7 +11,6 @@ struct TrainSessionDetail: View {
     let id: UUID
     let onSave: (TrainingSlot) -> Void
     @Environment(\.dismiss) private var dismiss
-    @State private var logging = false
     @State private var setAsideRevision: Int?
     @State private var moving = false
     @State private var editing: TrainingSlot?
@@ -59,7 +58,6 @@ struct TrainSessionDetail: View {
             }
         }
         .disabled(busy)
-        .sheet(isPresented: $logging) { LiftLogger(state: state, sessionID: id) }
         .sheet(isPresented: $moving) {
             if let entry { TrainReschedule(state: state, entry: entry, onSave: onSave) }
         }
@@ -142,7 +140,7 @@ struct TrainSessionDetail: View {
         Section {
             if let log = entry.lift {
                 Button(log.owner == .phone && log.finishedAt == nil ? "Resume Lift" : "View Log", systemImage: "list.bullet.clipboard") {
-                    logging = true
+                    state.openActiveLift(id)
                 }
                 if log.owner == .watch && log.finishedAt == nil {
                     if log.setAside == true {
@@ -194,7 +192,7 @@ struct TrainSessionDetail: View {
                         }
                     }
                 }
-                LiftStartButton(state: state, plannedID: id) { _ in logging = true }
+                LiftStartButton(state: state, plannedID: id) { startedID in state.openActiveLift(startedID) }
             }
         }
     }

@@ -16,6 +16,7 @@ struct LiftLogger: View {
     @State private var endedRest: Date?
     @State private var swapping = false
     @State private var busy = false
+    @State private var finishingLift = false
     @State private var failure: String?
     @State private var workoutEffort: Int?
     private var library: StrengthLibrary { state.training.strengthLibrary }
@@ -28,23 +29,18 @@ struct LiftLogger: View {
         let remaining = log?.remaining ?? []
         let next = remaining.first
         let count = log?.rows.count { $0.performance != nil } ?? 0
+        let recorder = LiftHealthRecorder.shared
         return NavigationStack {
             ScrollViewReader { reader in
                 ScrollView {
                     if let log {
                         LazyVStack(spacing: LiftTable.spacing) {
                             if log.recordsHealth == true, log.active {
-                                if LiftHealthRecorder.shared.execution == log.id {
-                                    Label("Recording in Apple Health", systemImage: "heart.fill")
-                                        .font(.footnote).foregroundStyle(.secondary)
-                                } else {
-                                    Label("Health recording interrupted. Your sets are still saved.", systemImage: "exclamationmark.triangle")
-                                        .font(.footnote).foregroundStyle(.orange)
-                                }
+                                healthRecordingBanner(for: log, recorder: recorder)
                             }
                             if let next {
                                 Button {
-                                    withAnimation { reader.scrollTo(LiftAnchor.pending(next.id), anchor: .center) }
+                                    withAnimation(.snappy) { reader.scrollTo(LiftAnchor.slot(next.id), anchor: .center) }
                                 } label: {
                                     context(next, log)
                                 }.buttonStyle(.plain)
@@ -53,10 +49,10 @@ struct LiftLogger: View {
                                 LiftTable(block: block, log: log, next: next, calendar: state.training, sessionID: sessionID,
                                           edit: { line in
                                     editing = SetDraft(revision: revision, exercise: line.exercise, library: library,
-                                                       row: line.row, warmup: line.warmup, position: line.target?.id)
+                                                       row: line.row, kind: line.setKind, position: line.target?.id)
                                 }, confirm: { target in
                                     let draft = SetDraft(revision: revision, exercise: target.exercise, library: library,
-                                                         warmup: target.isWarmup)
+                                                         kind: log.pendingSetKind(for: target))
                                     commit(.recordSet(target.id, draft.result), revision)
                                 }, commit: { commit($0, revision) }, swap: { swapping = true },
                                 change: { change = .init(kind: $0, log: log, calendar: state.training) })
@@ -115,13 +111,16 @@ struct LiftLogger: View {
                         } else if log.owner == .phone {
                             addExercise(log).buttonStyle(.glass)
                         }
-                    }.padding(.horizontal, 16)
+                    }
+                    .frame(minHeight: 48)
+                    .padding(.horizontal, 16)
                 }
             }
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
                 ToolbarItem(placement: .cancellationAction) {
-                    Button("Close", systemImage: "chevron.down") { dismiss() }
+                    Button("Minimize", systemImage: "chevron.down") { dismiss() }
+                        .accessibilityLabel("Minimize Lift")
                 }
                 if let log {
                     ToolbarItem(placement: .principal) {
@@ -138,15 +137,14 @@ struct LiftLogger: View {
                         }
                     }
                     if log.owner == .phone {
-                        if log.canUndo {
-                            ToolbarItem(placement: .primaryAction) {
-                                Button("Undo", systemImage: "arrow.uturn.backward") { commit(.undo, revision) }
-                            }
-                        }
-                        if log.finishedAt == nil {
-                            ToolbarItem(placement: .confirmationAction) {
+                        ToolbarItemGroup(placement: .topBarTrailing) {
+                            Button("Undo", systemImage: "arrow.uturn.backward") { commit(.undo, revision) }
+                                .disabled(!log.canUndo)
+                                .opacity(log.canUndo ? 1 : 0.35)
+                            if log.finishedAt == nil {
                                 if next == nil && count > 0 {
                                     Button("Finish") { commit(.finish(effort: workoutEffort), revision, close: true) }
+                                        .disabled(finishingLift)
                                         .accessibilityLabel("Finish Lift")
                                 } else {
                                     Menu("Lift Options", systemImage: "ellipsis") {
@@ -158,6 +156,7 @@ struct LiftLogger: View {
                                             Button("Finish Early", systemImage: "flag.checkered") { finishing = true }
                                         }
                                     }
+                                    .disabled(finishingLift)
                                 }
                             }
                         }
@@ -187,8 +186,46 @@ struct LiftLogger: View {
                 Button("OK", role: .cancel) {}
             } message: { Text(failure ?? "") }
         }
-        .disabled(busy)
-        .interactiveDismissDisabled(busy)
+        .interactiveDismissDisabled(finishingLift)
+    }
+
+    @ViewBuilder
+    private func healthRecordingBanner(for log: LiftRecord, recorder: LiftHealthRecorder) -> some View {
+        if recorder.isWatchConnected(execution: log.id) {
+            HStack(spacing: 8) {
+                Image(systemName: "applewatch")
+                    .foregroundStyle(BulkheadPalette.gaugeEmerald)
+                Text("Apple Watch")
+                    .font(.footnote.weight(.semibold))
+                if let bpm = recorder.liveHeartRateBPM {
+                    Text("·").foregroundStyle(.tertiary)
+                    Label("\(Int(bpm.rounded())) bpm", systemImage: "heart.fill")
+                        .font(.footnote.weight(.semibold).monospacedDigit())
+                        .foregroundStyle(.red)
+                }
+                if let kcal = recorder.liveActiveKcal, kcal >= 1 {
+                    Text("·").foregroundStyle(.tertiary)
+                    Text("\(Int(kcal.rounded())) kcal")
+                        .font(.footnote.monospacedDigit())
+                        .foregroundStyle(.secondary)
+                }
+            }
+            .padding(.horizontal, 12)
+            .padding(.vertical, 6)
+            .background(Color.primary.opacity(0.06), in: Capsule())
+        } else if recorder.isWatchConnecting(execution: log.id) {
+            Label("Connecting to Apple Watch…", systemImage: "applewatch")
+                .font(.footnote)
+                .foregroundStyle(.secondary)
+        } else if recorder.execution == log.id {
+            Label("Recording in Apple Health", systemImage: "heart.fill")
+                .font(.footnote)
+                .foregroundStyle(.secondary)
+        } else {
+            Label("Health recording interrupted. Your sets are still saved.", systemImage: "exclamationmark.triangle")
+                .font(.footnote)
+                .foregroundStyle(.orange)
+        }
     }
 
     private func addExercise(_ log: LiftRecord) -> some View {
@@ -203,6 +240,7 @@ struct LiftLogger: View {
 
     private func context(_ next: LiftTarget, _ log: LiftRecord) -> some View {
         let e = next.exercise
+        let kind = log.pendingSetKind(for: next)
         let group = e.group.flatMap { $0.isEmpty ? nil : $0 }
         let cues = [
             e.seconds == nil && e.minReps != e.maxReps ? "\(e.minReps)–\(e.maxReps) reps" : nil,
@@ -212,7 +250,7 @@ struct LiftLogger: View {
         return VStack(alignment: .leading, spacing: 3) {
             HStack(spacing: 6) {
                 if group != nil { Label("Superset", systemImage: "link").font(.subheadline.weight(.semibold)) }
-                Text(next.setLabel).font(.subheadline.weight(.semibold))
+                Text(next.setLabel(kind: kind)).font(.subheadline.weight(.semibold))
                 Spacer(minLength: 0)
                 if let rest = log.restSeconds(after: next), rest > 0 {
                     Label("\(rest)s", systemImage: "timer").font(.subheadline).foregroundStyle(.tint)
@@ -221,7 +259,7 @@ struct LiftLogger: View {
             if !cues.isEmpty {
                 Text(cues.joined(separator: " · ")).font(.footnote).foregroundStyle(.secondary)
             }
-            if !next.isWarmup, let advice = state.training.suggestion(for: e, excluding: sessionID), advice.kind != .hold {
+            if kind != .warmup, let advice = state.training.suggestion(for: e, excluding: sessionID), advice.kind != .hold {
                 Text(advice.reason).font(.footnote).foregroundStyle(.secondary)
             }
         }.padding(.horizontal, 5).frame(minHeight: 44).contentShape(Rectangle())
@@ -230,18 +268,30 @@ struct LiftLogger: View {
     private func commit(_ action: LiftAction, _ revision: Int, close: Bool = false) {
         guard !busy else { return }
         busy = true
+        if close { finishingLift = true }
         let original = log
         let operation = LiftOperation(sessionID: sessionID, revision: revision, action: action)
         Task {
-            defer { busy = false }
+            defer {
+                busy = false
+                if close { finishingLift = false }
+            }
             do {
                 try await state.performLift(operation)
                 if close, let original, original.recordsHealth == true {
-                    if action == .discardEmpty { LiftHealthRecorder.shared.discard(original.id) }
-                    else if let end = log?.finishedAt {
-                        do { try await LiftHealthRecorder.shared.finish(original.id, at: end) }
-                        catch { state.trainingError = "Sets saved. Check Apple Health before linking a workout." }
+                    if action == .discardEmpty {
+                        LiftHealthRecorder.shared.discard(original.id)
+                        state.notifyCompanionLiftEnded(execution: original.id, finishedAt: nil, discarded: true)
+                    } else if let end = log?.finishedAt {
+                        do {
+                            try await LiftHealthRecorder.shared.finish(original.id, at: end)
+                            state.notifyCompanionLiftEnded(execution: original.id, finishedAt: end, discarded: false)
+                        } catch {
+                            state.trainingError = "Sets saved. Check Apple Health before linking a workout."
+                        }
                     }
+                } else if close, let original {
+                    state.notifyCompanionLiftEnded(execution: original.id, finishedAt: log?.finishedAt, discarded: action == .discardEmpty)
                 }
                 if close { dismiss() }
             } catch { failure = error.localizedDescription }
@@ -269,8 +319,20 @@ extension SetPerformance {
 }
 
 private extension LiftTarget {
-    var setLabel: String {
-        isWarmup ? "Warm-up \(round) of \(exercise.warmups?.count ?? 0)" : "Set \(round) of \(exercise.sets)"
+    func setLabel(kind: LiftSetKind) -> String {
+        switch kind {
+        case .warmup:
+            if isWarmup, let count = exercise.warmups?.count, count > 0 {
+                return "Warm-up \(round) of \(count)"
+            }
+            return "Warm-up"
+        case .failure:
+            return "Failure · Set \(round) of \(exercise.sets)"
+        case .dropSet:
+            return "Drop Set · Set \(round) of \(exercise.sets)"
+        case .normal:
+            return "Set \(round) of \(exercise.sets)"
+        }
     }
 }
 
@@ -280,18 +342,18 @@ private struct SetDraft: Identifiable {
     let exercise: StrengthExercise
     var position: LiftSetID?
     let correcting: UUID?
-    let plannedWarmup: Bool
+    let isExtraWarmup: Bool
     var result: SetPerformance
 
-    init(revision: Int, exercise: StrengthExercise, library: StrengthLibrary, row: LiftRow? = nil, warmup: Bool = false, position: LiftSetID? = nil) {
+    init(revision: Int, exercise: StrengthExercise, library: StrengthLibrary, row: LiftRow? = nil, kind: LiftSetKind = .normal, position: LiftSetID? = nil) {
         self.position = position
-        self.plannedWarmup = warmup
         self.revision = revision
         self.exercise = exercise
         self.correcting = row?.id
+        self.isExtraWarmup = row != nil && row?.slotID == nil && row?.isWarmup == true
         let sides: [SetSegment.Side?] = library.variant(exercise.variantID)?.measure == .eachSide ? [.left, .right] : [nil]
         let parts = sides.map { SetSegment(load: exercise.load, count: exercise.seconds ?? exercise.minReps, side: $0) }
-        result = row?.performance ?? SetPerformance(segments: parts, warmup: warmup)
+        result = row?.performance ?? SetPerformance(segments: parts, kind: kind)
     }
 }
 
@@ -308,16 +370,23 @@ private struct SetEditor: View {
         NavigationStack {
             Form {
                 Section(draft.exercise.name) {
-                    if draft.correcting == nil && !draft.plannedWarmup {
-                        Toggle("Warm-up", isOn: $draft.result.warmup)
-                        if let suggestion, suggestion.kind != .hold, !draft.result.warmup {
-                            let load = suggestion.load.map { draft.exercise.weight($0, library) + " × " } ?? ""
-                            let suffix = draft.exercise.seconds == nil ? "reps" : "sec"
-                            Button("Use suggestion · \(load)\(suggestion.count) \(suffix)") {
-                                for i in draft.result.segments.indices {
-                                    draft.result.segments[i].count = suggestion.count
-                                    draft.result.segments[i].load = suggestion.load
-                                }
+                    if !draft.isExtraWarmup {
+                        Picker("Set Type", selection: Binding(
+                            get: { draft.result.setKind },
+                            set: { draft.result.setKind = $0 }
+                        )) {
+                            ForEach(LiftSetKind.allCases, id: \.self) { kind in
+                                Text(kind.displayName).tag(kind)
+                            }
+                        }
+                    }
+                    if draft.correcting == nil, let suggestion, suggestion.kind != .hold, !draft.result.warmup {
+                        let load = suggestion.load.map { draft.exercise.weight($0, library) + " × " } ?? ""
+                        let suffix = draft.exercise.seconds == nil ? "reps" : "sec"
+                        Button("Use suggestion · \(load)\(suggestion.count) \(suffix)") {
+                            for i in draft.result.segments.indices {
+                                draft.result.segments[i].count = suggestion.count
+                                draft.result.segments[i].load = suggestion.load
                             }
                         }
                     }

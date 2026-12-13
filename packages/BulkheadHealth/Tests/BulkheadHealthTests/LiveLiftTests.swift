@@ -124,6 +124,67 @@ import WorkoutKit
         try perform(.discardEmpty)
         #expect(calendar.entries.isEmpty)
     }
+
+    @Test func setKindsSupportHevyStyleWarmupFailureAndDropSetsWithBackwardCompatibility() throws {
+        var calendar = TrainingCalendar()
+        var bench = try #require(StrengthLibrary().variant("bench.bar")?.prescription())
+        bench.sets = 3
+        bench.load = 80
+        let slot = TrainingSlot(day: "2026-12-13", title: "Push", activity: "strength_training", exercises: [bench])
+        calendar.entries = [.init(slot: slot)]
+        func perform(_ action: LiftAction) throws {
+            try calendar.performLift(.init(sessionID: slot.id, revision: calendar.revision, action: action), now: now)
+        }
+        try perform(.start)
+        let pending = try #require(calendar.entries[0].lift?.remaining)
+        #expect(pending.count == 3)
+
+        // Tag set 1 as Warm-up, set 2 as Failure, set 3 as Drop Set before logging.
+        try perform(.setKind(pending[0].id, .warmup))
+        try perform(.setKind(pending[1].id, .failure))
+        try perform(.setKind(pending[2].id, .dropSet))
+        let tagged = try #require(calendar.entries[0].lift)
+        #expect(tagged.pendingSetKind(for: pending[0]) == .warmup)
+        #expect(tagged.pendingSetKind(for: pending[1]) == .failure)
+        #expect(tagged.pendingSetKind(for: pending[2]) == .dropSet)
+
+        // Log each set with its chosen kind; set 1 (warmup) consumes slot 1 cleanly.
+        try perform(.recordSet(pending[0].id, .init(segments: [.init(load: 40, count: 10)], kind: .warmup)))
+        try perform(.recordSet(pending[1].id, .init(segments: [.init(load: 80, count: 8)], kind: .failure)))
+        try perform(.recordSet(pending[2].id, .init(segments: [.init(load: 80, count: 8), .init(load: 60, count: 6)], kind: .dropSet)))
+
+        let log = try #require(calendar.entries[0].lift)
+        #expect(log.remaining.isEmpty)
+        #expect(log.rows.map(\.setKind) == [.warmup, .failure, .dropSet])
+        #expect(log.rows[0].isWarmup)
+        #expect(!log.rows[1].isWarmup)
+        #expect(!log.rows[2].isWarmup)
+        #expect(log.matches(calendar.entries[0]))
+
+        // Muscle volume excludes warmup, counts failure + drop set as working sets, and counts failure as hard set.
+        let volume = MuscleVolumeEngine.workoutVolume(lift: log, library: calendar.strengthLibrary)
+        let chest = try #require(volume.first { $0.muscle == .chest })
+        #expect(chest.directSets == 2)
+        #expect(chest.hardSets == 1.0)
+
+        // Switching set type on an already-logged set preserves slot ownership and round-trips through JSON.
+        var flipped = try #require(log.rows[1].performance)
+        flipped.setKind = .warmup
+        try perform(.correct(log.rows[1].id, flipped))
+        var reloaded = try JSONDecoder().decode(TrainingCalendar.self, from: JSONEncoder().encode(calendar))
+        let afterFlip = try #require(reloaded.entries[0].lift)
+        #expect(afterFlip.remaining.isEmpty)
+        #expect(afterFlip.rows[1].setKind == .warmup)
+        #expect(afterFlip.matches(reloaded.entries[0]))
+        try reloaded.performLift(.init(sessionID: slot.id, revision: reloaded.revision, action: .undo), now: now)
+        #expect(reloaded.entries[0].lift?.rows[1].setKind == .failure)
+
+        // Legacy SetPerformance JSON without a "kind" key still decodes cleanly.
+        let legacyWarmup = try JSONDecoder().decode(SetPerformance.self, from: Data(#"{"segments":[{"count":10,"partials":0,"misses":0}],"warmup":true}"#.utf8))
+        #expect(legacyWarmup.setKind == .warmup && legacyWarmup.warmup)
+        let legacyNormal = try JSONDecoder().decode(SetPerformance.self, from: Data(#"{"segments":[{"count":8,"partials":0,"misses":0}],"warmup":false}"#.utf8))
+        #expect(legacyNormal.setKind == .normal && !legacyNormal.warmup && legacyNormal.kind == nil)
+    }
 }
 
 private struct NoWatch: WatchWorkoutScheduling {

@@ -23,18 +23,9 @@ struct TrainView: View {
     @State private var copying = false
     @State private var expandedWorkoutID: UUID?
     @State private var editingWorkoutSupplement: WorkoutDeltaRecord?
-    @State private var liveSlot: TrainingSlot?
-    @State private var presentedExecution: UUID?
     @State private var startingQuick = false
 
-    private var restorable: TrainingEntry? {
-        guard state.features.strength, state.ownsCalendar, state.selectedTab == .train else { return nil }
-        return state.training.entries.first { $0.lift?.active == true && $0.lift?.owner == .phone }
-    }
-
-    private var activeLiftEntry: TrainingEntry? {
-        state.training.entries.first { $0.lift?.active == true }
-    }
+    private var activeLiftEntry: TrainingEntry? { state.activeLiftEntry }
 
     private var nextPlannedEntry: TrainingEntry? {
         let currentDay = today
@@ -122,7 +113,13 @@ struct TrainView: View {
             ZStack(alignment: .bottomTrailing) {
                 List {
                     Section {
-                        Picker("Train view", selection: $overview) {
+                        Picker("Train view", selection: Binding(
+                            get: { overview },
+                            set: { nextOverview in
+                                if nextOverview && program == nil { chooseDefaultProgram() }
+                                overview = nextOverview
+                            }
+                        )) {
                             Text("Week").tag(false)
                             Text("Program").tag(true)
                         }
@@ -130,9 +127,6 @@ struct TrainView: View {
                         .listRowInsets(EdgeInsets())
                         .listRowBackground(Color.clear)
                         .listRowSeparator(.hidden)
-                        .onChange(of: overview) { _, showing in
-                            if showing && program == nil { chooseDefaultProgram() }
-                        }
                         if !overview {
                             weekHeader.listRowBackground(Color.clear).listRowSeparator(.hidden)
                                 .listRowInsets(EdgeInsets(top: 4, leading: 0, bottom: 4, trailing: 0))
@@ -166,10 +160,15 @@ struct TrainView: View {
                     }
 
                     if overview {
-                        if let program {
+                        let resolvedProgram = program ?? Self.preferredProgram(
+                            in: state.training.visiblePrograms(for: state.features),
+                            entries: state.training.entries,
+                            on: selectedDay ?? today
+                        )
+                        if let resolvedProgram {
                             TrainProgrammeView(
                                 state: state,
-                                program: program,
+                                program: resolvedProgram,
                                 week: week.number ?? 1,
                                 select: { programID = $0.id; selectedDay = nil },
                                 focus: { selectedDay = $0 },
@@ -232,13 +231,12 @@ struct TrainView: View {
                         updateToast(revision: rev)
                             .transition(.move(edge: .bottom).combined(with: .opacity))
                     }
-                    if state.ownsCalendar && (activeLiftEntry != nil || nextPlannedEntry != nil || state.features.strength) {
+                    if state.ownsCalendar && activeLiftEntry == nil && (nextPlannedEntry != nil || state.features.strength) {
                         floatingPlayButton
                     }
                 }
                 .padding(.trailing, 18)
-                .padding(.bottom, 16)
-                .animation(.snappy, value: showUpdateToast)
+                .padding(.bottom, activeLiftEntry != nil ? 76 : 16)
             }
             .confirmationDialog("Undo the last edit and update the Watch schedule?", isPresented: Binding(
                 get: { undoRevision != nil }, set: { if !$0 { undoRevision = nil } }
@@ -281,9 +279,6 @@ struct TrainView: View {
                 }
             }
             .refreshable { await state.refreshTraining() }
-            .sheet(item: $liveSlot) { slot in
-                LiftLogger(state: state, sessionID: slot.id)
-            }
             .sheet(item: $newSlot) { slot in
                 TrainSessionEditor(state: state, slot: slot, isNew: true, onSave: focus)
             }
@@ -315,22 +310,15 @@ struct TrainView: View {
         .onAppear { focusFromToday() }
         .task(id: freshReceiptRevision) {
             guard let rev = freshReceiptRevision else {
-                showUpdateToast = false
+                withAnimation(.snappy) { showUpdateToast = false }
                 return
             }
-            showUpdateToast = true
+            withAnimation(.snappy) { showUpdateToast = true }
             try? await Task.sleep(for: .seconds(6))
             if !Task.isCancelled && freshReceiptRevision == rev {
                 dismissedReceiptRevision = rev
-                showUpdateToast = false
+                withAnimation(.snappy) { showUpdateToast = false }
             }
-        }
-        .onChange(of: restorable?.lift?.id, initial: true) { _, execution in
-            guard let execution, execution != presentedExecution, let entry = restorable else { return }
-            presentedExecution = execution
-            // A normal start presents its own sheet. Only auto-open on recovery.
-            guard path.isEmpty, liveSlot == nil, !LiftHealthRecorder.shared.starting else { return }
-            liveSlot = entry.slot
         }
         .onChange(of: state.training.visiblePrograms(for: state.features), initial: true) { _, programs in
             if !initialScopeChosen && !programs.isEmpty {
@@ -386,11 +374,7 @@ struct TrainView: View {
 
     private func launchPrimaryWorkout(active: TrainingEntry?, next: TrainingEntry?) {
         if let active {
-            if active.lift?.owner == .phone {
-                liveSlot = active.slot
-            } else {
-                path.append(active.id)
-            }
+            state.openActiveLift(active.id)
             return
         }
         guard let next else {
@@ -417,7 +401,7 @@ struct TrainView: View {
                     revision: revision,
                     health: includeHealth
                 )
-                liveSlot = state.training.entries.first(where: { $0.id == id })?.slot ?? entry.slot
+                state.openActiveLift(id)
             } catch {
                 state.trainingError = error.localizedDescription
             }
@@ -439,7 +423,7 @@ struct TrainView: View {
                 )
                 programID = nil
                 selectedDay = nil
-                liveSlot = state.training.entries.first(where: { $0.id == id })?.slot
+                state.openActiveLift(id)
             } catch {
                 state.trainingError = error.localizedDescription
             }
@@ -485,8 +469,8 @@ struct TrainView: View {
             : slot.trainSummary
 
         return Button {
-            if isActive && entry.lift?.owner == .phone {
-                liveSlot = slot
+            if isActive {
+                state.openActiveLift(entry.id)
             } else {
                 path.append(entry.id)
             }

@@ -86,7 +86,9 @@ struct TrendsView: View {
                     }
                     .background(Color(uiColor: .systemGroupedBackground))
                 } else if state.trendsReport == nil && !state.trendsUnavailable && state.snapshotError == nil {
-                    BallastLoadingView(title: "Loading Biology")
+                    ProgressView()
+                        .frame(maxWidth: .infinity, maxHeight: .infinity)
+                        .background(Color(uiColor: .systemGroupedBackground))
                 } else {
                     ScrollView {
                         VStack(spacing: 16) {

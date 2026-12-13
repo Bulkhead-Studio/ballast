@@ -195,20 +195,22 @@ struct BallastRootView: View {
             if !state.ready {
                 BallastLoadingView(title: "Opening Ballast")
             } else if state.tabs.count == 1, let tab = state.tabs.first {
-                screen(tab)
+                tabContent(tab)
             } else {
                 TabView(selection: $state.selectedTab) {
                     ForEach(state.tabs, id: \.self) { tab in
                         Tab(tab.label, systemImage: tab.icon, value: tab) {
-                            screen(tab)
+                            tabContent(tab)
                         }
                     }
                 }
                 .tabBarMinimizeBehavior(.onScrollDown)
             }
         }
-        .animation(.easeInOut(duration: 0.25), value: state.ready)
         .safeAreaInset(edge: .bottom, spacing: 0) { if state.features.running { RunMirrorView() } }
+        .sheet(item: $state.presentedLift) { target in
+            LiftLogger(state: state, sessionID: target.id)
+        }
         .sheet(item: $state.sheet, onDismiss: {
             guard connectAfterWelcome else { return }
             connectAfterWelcome = false
@@ -243,6 +245,13 @@ struct BallastRootView: View {
                   ProcessInfo.processInfo.environment["XCTestConfigurationFilePath"] == nil else { return }
             state.sheet = .welcome
         }
+    }
+
+    @ViewBuilder private func tabContent(_ tab: BallastTab) -> some View {
+        screen(tab)
+            .overlay(alignment: .bottomTrailing) {
+                ActiveLiftBubble(state: state)
+            }
     }
 
     @ViewBuilder private func screen(_ tab: BallastTab) -> some View {

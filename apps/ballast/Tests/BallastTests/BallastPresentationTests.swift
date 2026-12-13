@@ -211,3 +211,57 @@ import BulkheadHealth
     #expect(state.canEditHabits)
     #expect(state.journalEntries.first?.tags.map(\.tag) == ["caffeine"])
 }
+
+@Test func liftTableKeepsSlotStableIdentityAndRenumbersWorkingSetsAroundWarmups() throws {
+    var calendar = TrainingCalendar()
+    var squat = try #require(StrengthLibrary().variant("squat.back")?.prescription())
+    squat.sets = 3
+    squat.load = 100
+    let slot = TrainingSlot(day: "2026-12-13", title: "Legs", activity: "strength_training", exercises: [squat])
+    calendar.entries = [.init(slot: slot)]
+    let now = Date()
+    try calendar.performLift(.init(sessionID: slot.id, revision: 0, action: .start), now: now)
+    let firstTarget = try #require(calendar.entries[0].lift?.remaining.first)
+    try calendar.performLift(.init(sessionID: slot.id, revision: 1, action: .setKind(firstTarget.id, .warmup)), now: now)
+
+    let beforeLog = try #require(calendar.entries[0].lift)
+    let blocksBefore = LiftBlock.make(beforeLog, remaining: beforeLog.remaining)
+    let linesBefore = try #require(blocksBefore.first?.lines)
+    #expect(linesBefore.map(\.setKind) == [.warmup, .normal, .normal])
+    #expect(linesBefore[1].displayNumber == 1)
+    #expect(linesBefore[2].displayNumber == 2)
+    let firstAnchorBefore = linesBefore[0].id
+
+    // Logging the warmup set keeps the exact same SwiftUI slot identity (zero row teardown/flash).
+    try calendar.performLift(.init(sessionID: slot.id, revision: 2, action: .recordSet(firstTarget.id, .init(segments: [.init(load: 60, count: 8)], kind: .warmup))), now: now)
+    let afterLog = try #require(calendar.entries[0].lift)
+    let blocksAfter = LiftBlock.make(afterLog, remaining: afterLog.remaining)
+    let linesAfter = try #require(blocksAfter.first?.lines)
+    #expect(linesAfter[0].id == firstAnchorBefore)
+    #expect(linesAfter[1].displayNumber == 1)
+    #expect(linesAfter[2].displayNumber == 2)
+}
+
+@Test func phoneLiveLiftAndMirrorPacketRoundTripForWatchCompanion() throws {
+    var calendar = TrainingCalendar()
+    var deadlift = try #require(StrengthLibrary().variant("hinge.deadlift")?.prescription())
+    deadlift.sets = 2
+    deadlift.load = 120
+    let slot = TrainingSlot(day: "2026-12-13", title: "L1 — Deadlift", activity: "strength_training", exercises: [deadlift])
+    calendar.entries = [.init(slot: slot)]
+    let now = Date()
+    try calendar.performLift(.init(sessionID: slot.id, revision: 0, action: .startWithHealth), now: now)
+    let nextTarget = try #require(calendar.entries[0].lift?.remaining.first)
+    try calendar.performLift(.init(sessionID: slot.id, revision: 1, action: .setKind(nextTarget.id, .failure)), now: now)
+
+    let live = try #require(PhoneLiveLift.make(from: calendar.entries[0], library: calendar.strengthLibrary))
+    #expect(live.title == "L1 — Deadlift")
+    #expect(live.recordsHealth)
+    #expect(live.loggedSets == 0 && live.totalSets == 2)
+    #expect(live.setKind == .failure)
+    #expect(live.targetID == nextTarget.id)
+
+    let encoded = try JSONEncoder().encode(LiftMirrorPacket.snapshot(live))
+    let decoded = try JSONDecoder().decode(LiftMirrorPacket.self, from: encoded)
+    #expect(decoded == .snapshot(live))
+}

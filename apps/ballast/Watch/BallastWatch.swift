@@ -3,6 +3,7 @@
 // WHY: The runner can leave the phone behind and reconcile the original log later.
 
 import SwiftUI
+import HealthKit
 import BulkheadHealth
 import WatchKit
 
@@ -10,6 +11,9 @@ import WatchKit
 final class WatchLifecycle: NSObject, WKApplicationDelegate {
     let state = WatchState()
     func handleActiveWorkoutRecovery() { Task { await state.activate() } }
+    func handle(_ workoutConfiguration: HKWorkoutConfiguration) {
+        Task { await state.handlePhoneLaunchedWorkout(workoutConfiguration) }
+    }
 }
 
 @main
@@ -22,6 +26,8 @@ struct BallastWatch: App {
             NavigationStack {
                 if state.run.active {
                     RunSessionView(recorder: state.run)
+                } else if state.companion.active {
+                    WatchCompanionLiftView(companion: state.companion)
                 } else {
                     WatchLiftView(state: state).id(state.journal.offer?.execution)
                 }
@@ -31,10 +37,10 @@ struct BallastWatch: App {
             .onChange(of: phase) { _, new in
                 if new == .active { Task { await state.activate() } }
             }
-            .alert("Ballast", isPresented: Binding(get: { state.problem != nil || state.run.message != nil },
-                                                     set: { _ in state.problem = nil; state.run.message = nil })) {
+            .alert("Ballast", isPresented: Binding(get: { state.problem != nil || state.run.message != nil || state.companion.message != nil },
+                                                     set: { _ in state.problem = nil; state.run.message = nil; state.companion.message = nil })) {
                 Button("OK", role: .cancel) {}
-            } message: { Text(state.problem ?? state.run.message ?? "") }
+            } message: { Text(state.problem ?? state.run.message ?? state.companion.message ?? "") }
         }
     }
 }

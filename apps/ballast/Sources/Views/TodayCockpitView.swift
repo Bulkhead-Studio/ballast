@@ -133,7 +133,6 @@ struct TodayCockpitView: View {
             }
             .refreshable { await state.syncNow() }
         }
-        .animation(.snappy, value: state.isSyncing)
     }
 
     private var adaptiveRow: AnyLayout {

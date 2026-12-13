@@ -3,6 +3,7 @@
 // WHY: Losing a connection never revokes a reservation or creates a second Health writer.
 
 import SwiftUI
+import HealthKit
 import BulkheadHealth
 
 @MainActor @Observable
@@ -17,6 +18,8 @@ final class WatchState {
     }
     private var state = Snapshot()
     let run = RunRecorder()
+    let companion = WatchCompanionLift()
+    private var lastPhoneLiveLift: PhoneLiveLift?
     var running: Bool { state.running == true }
     var strength: Bool { state.strength != false }
     var runs: [WatchRunPlan] {
@@ -51,9 +54,18 @@ final class WatchState {
                 if let log = journal.log { try? await workout.recover(for: log.id); workout.discard() }
                 interrupted()
             }
-            if !recordingHealth { await run.recover() }
+            if !recordingHealth {
+                await companion.recover()
+                if !companion.active { await run.recover() }
+            }
+            companion.sendViaLink = { [weak self] packet in
+                self?.link.sendPacket(packet)
+            }
             ready = true
-            link.activate { [weak self] data in self?.receive(data) }
+            link.activate(
+                { [weak self] data in self?.receive(data) },
+                livePacket: { [weak self] packet in self?.receiveLivePacket(packet) }
+            )
         } catch { problem = "Couldn’t read the saved lift. Unlock your Watch and retry." }
     }
 
@@ -67,6 +79,32 @@ final class WatchState {
         next.health = .interrupted
         try? save(next)
         problem = "Check Apple Health. Ballast won’t save this workout again. Set logging is still available."
+    }
+
+    func handlePhoneLaunchedWorkout(_ configuration: HKWorkoutConfiguration) async {
+        await activate()
+        if configuration.activityType == .running {
+            await startRun(plan: runs.first, includeRoute: configuration.locationType != .indoor)
+            return
+        }
+        guard !run.active, !journal.started || journal.complete else { return }
+        await companion.startFromPhone(configuration: configuration, currentSnapshot: lastPhoneLiveLift)
+    }
+
+    private func receiveLivePacket(_ packet: LiftMirrorPacket) {
+        switch packet {
+        case .snapshot(let lift):
+            lastPhoneLiveLift = lift
+            Task { await companion.applySnapshot(lift) }
+        case .finish(let exec, let end):
+            if lastPhoneLiveLift?.execution == exec { lastPhoneLiveLift = nil }
+            Task { await companion.finishFromPhone(execution: exec, at: end) }
+        case .discard(let exec):
+            if lastPhoneLiveLift?.execution == exec { lastPhoneLiveLift = nil }
+            companion.discardFromPhone(execution: exec)
+        default:
+            break
+        }
     }
 
     private func receive(_ data: Data?) {
@@ -86,6 +124,20 @@ final class WatchState {
                     try next.journal.accept(offer)
                 }
                 try save(next)
+
+                if let discarded = reply.discardedCompanion {
+                    if lastPhoneLiveLift?.execution == discarded { lastPhoneLiveLift = nil }
+                    companion.discardFromPhone(execution: discarded)
+                } else if let ended = reply.endedCompanion {
+                    if lastPhoneLiveLift?.execution == ended { lastPhoneLiveLift = nil }
+                    Task { await companion.finishFromPhone(execution: ended, at: reply.endedCompanionAt ?? Date()) }
+                }
+                if let live = reply.liveLift {
+                    lastPhoneLiveLift = live
+                    if companion.active || !journal.started {
+                        Task { await companion.applySnapshot(live) }
+                    }
+                }
             }
             publish()
         } catch { problem = "Your lift is still here. Open Ballast on iPhone and retry sync." }

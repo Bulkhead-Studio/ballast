@@ -180,6 +180,7 @@ extension BallastMCPServer {
                 item["execution_id"] = .string(log.id.uuidString)
                 item["skipped"] = .bool(row.performance == nil)
                 item["warmup"] = .bool(row.isWarmup)
+                item["set_type"] = .string(row.setKind.rawValue)
                 if log.plan.indices.contains(row.index) {
                     item["planned"] = try wire(log.plan[row.index])
                 } else {

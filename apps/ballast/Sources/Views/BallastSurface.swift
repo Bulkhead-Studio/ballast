@@ -141,6 +141,63 @@ struct SyncStatusPill: View {
     }
 }
 
+// MARK: - Floating Active Workout Resume Bubble (Persistent Across All Tabs)
+
+struct ActiveLiftBubble: View {
+    let state: BallastAppState
+
+    var body: some View {
+        if let entry = state.activeLiftEntry,
+           let lift = entry.lift,
+           state.presentedLift == nil {
+            let logged = lift.rows.count { $0.performance != nil }
+            let remaining = lift.remaining.count
+            let total = logged + remaining
+            let recorder = LiftHealthRecorder.shared
+
+            Button {
+                state.openActiveLift(entry.id)
+            } label: {
+                HStack(spacing: 8) {
+                    Circle()
+                        .fill(Color.white)
+                        .frame(width: 7, height: 7)
+                    Image(systemName: lift.owner == .watch ? "applewatch" : "play.fill")
+                        .font(.caption.weight(.bold))
+                    Text(lift.startedAt, style: .timer)
+                        .font(.system(.subheadline, design: .rounded, weight: .bold))
+                        .monospacedDigit()
+                    if let bpm = recorder.liveHeartRateBPM, recorder.isWatchConnected(execution: lift.id) {
+                        Text("·").opacity(0.75)
+                        HStack(spacing: 3) {
+                            Image(systemName: "heart.fill")
+                                .font(.caption2)
+                            Text("\(Int(bpm.rounded()))")
+                                .font(.system(.caption, design: .rounded, weight: .bold))
+                                .monospacedDigit()
+                        }
+                    } else if total > 0 {
+                        Text("·").opacity(0.75)
+                        Text("\(logged)/\(total)")
+                            .font(.system(.caption, design: .rounded, weight: .bold))
+                            .monospacedDigit()
+                    }
+                }
+                .foregroundStyle(.white)
+                .padding(.horizontal, 16)
+                .frame(height: 48)
+                .background(BulkheadPalette.gaugeEmerald, in: Capsule())
+                .shadow(color: BulkheadPalette.gaugeEmerald.opacity(0.38), radius: 12, x: 0, y: 5)
+            }
+            .buttonStyle(.plain)
+            .padding(.trailing, 18)
+            .padding(.bottom, 16)
+            .accessibilityLabel("Resume \(entry.slot.title)")
+            .accessibilityHint("Reopens your active workout session")
+        }
+    }
+}
+
 // MARK: - Segmented Energy Battery Bar
 
 struct SegmentedEnergyBar: View {

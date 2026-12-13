@@ -37,10 +37,17 @@ final class RunMirror: NSObject, HKWorkoutSessionDelegate {
     func activate() {
         store.workoutSessionMirroringStartHandler = { [weak self] session in
             Task { @MainActor in
-                guard let self, session.workoutConfiguration.activityType == .running else { return }
-                self.session = session
-                self.metrics = nil
-                session.delegate = self
+                switch session.workoutConfiguration.activityType {
+                case .running:
+                    guard let self else { return }
+                    self.session = session
+                    self.metrics = nil
+                    session.delegate = self
+                case .traditionalStrengthTraining, .functionalStrengthTraining:
+                    LiftHealthRecorder.shared.attachMirroredWatchSession(session)
+                default:
+                    break
+                }
             }
         }
     }
