@@ -4,7 +4,6 @@ import Testing
 
 @Test func vesselDisplayNamesAndContainerLayoutAreCanonical() {
     #expect(BulkheadVessel.ballast.displayName == "Ballast")
-    #expect(BulkheadVessel.messanen.displayName == "Messanen")
     #expect(BulkheadContainerLayout.schemaVersion == 1)
     #expect(BulkheadContainerLayout.ubiquityContainerIdentifier() == "iCloud.studio.bulkhead.dev.ballast")
     #expect(BulkheadContainerLayout.gramMealsInboxDirectory == "inbox/gram-meals")

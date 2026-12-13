@@ -1,7 +1,6 @@
 // Copy to Config/LocalSigning.xcconfig (gitignored — NEVER commit your real Team ID or personal prefix).
 DEVELOPMENT_TEAM = YOUR_APPLE_TEAM_ID
 BULKHEAD_BUNDLE_ID_PREFIX = com.example.bulkhead
-MESSANEN_BUNDLE_ID_PREFIX = $(BULKHEAD_BUNDLE_ID_PREFIX).messanen
 
 // Optional: headless App Store Connect API provisioning (choose EITHER 1Password CLI OR local .p8 path).
 // For headless 1Password runs, place a read-only Service Account token at ~/.config/drydock/op-service-account-token (chmod 600),

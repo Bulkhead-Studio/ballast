@@ -1,6 +1,6 @@
-// BulkheadOnboardingSheet.swift — Shared lightweight iOS 26/27 Liquid Glass welcome guide across Bulkhead Studio apps.
+// BulkheadOnboardingSheet.swift — Shared lightweight iOS 26/27 Liquid Glass welcome guide for Ballast.
 // INVARIANT: Zero network calls, zero blocking multi-step quizzes, re-launchable anytime from Settings, Dark/Light native.
-// WHY: Gives Tare, Gram, Ballast, and Messanen one unmistakable, calm first-launch welcome without duplicating boilerplate.
+// WHY: Gives Ballast one unmistakable, calm first-launch welcome without duplicating boilerplate.
 
 import SwiftUI
 

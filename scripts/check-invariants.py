@@ -173,63 +173,6 @@ def check_offline_features_zero_network(root: Path) -> tuple[str, str]:
     return "pass", f"Scale, Nutrition & NutritionWidget zero-network ok ({swift_count} .swift files)"
 
 
-def check_messanen_zero_network(root: Path) -> tuple[str, str]:
-    messanen_dir = root / "apps" / "messanen"
-    if not messanen_dir.is_dir():
-        return "pass", "no apps/messanen"
-    forbidden = re.compile(r"\b(URLSession|AuthenticationServices|import\s+Network)\b")
-    hits: list[str] = []
-    swift_count = 0
-    for rel in git_tracked_files(root):
-        if not rel.startswith("apps/messanen/") or not rel.endswith(".swift"):
-            continue
-        p = root / rel
-        if not p.is_file() or p.is_symlink():
-            continue
-        swift_count += 1
-        for idx, line in enumerate(p.read_text(encoding="utf-8", errors="replace").splitlines(), 1):
-            stripped = line.lstrip()
-            if stripped.startswith("//") or stripped.startswith("*"):
-                continue
-            m = forbidden.search(line)
-            if m:
-                hits.append(f"{rel}:{idx} ({m.group(1)})")
-    if hits:
-        return "fail", f"Messanen must stay 100% zero-network; found {', '.join(hits[:5])} -> remove network/OAuth code and use on-device MessanenAI/MessanenCore"
-    return "pass", f"apps/messanen zero-network ok ({swift_count} .swift files)"
-
-
-def check_messanen_no_classification_ui(root: Path) -> tuple[str, str]:
-    messanen_dir = root / "apps" / "messanen"
-    if not messanen_dir.is_dir():
-        return "pass", "no apps/messanen"
-    forbidden = re.compile(r"com\.apple\.identitylookup\.classification-ui|\bILClassificationUIExtensionViewController\b")
-    hits: list[str] = []
-    scanned = 0
-    for rel in git_tracked_files(root):
-        if not rel.startswith("apps/messanen/") or not (rel.endswith(".plist") or rel.endswith(".swift")):
-            continue
-        p = root / rel
-        if not p.is_file() or p.is_symlink():
-            continue
-        scanned += 1
-        for idx, line in enumerate(p.read_text(encoding="utf-8", errors="replace").splitlines(), 1):
-            if rel.endswith(".swift") and line.lstrip().startswith(("//", "*")):
-                continue
-            m = forbidden.search(line)
-            if m:
-                hits.append(f"{rel}:{idx} ({m.group(0)})")
-    if hits:
-        return (
-            "fail",
-            f"zero-network Messanen cannot embed ILClassificationUIExtension (found {', '.join(hits[:5])}): "
-            "iOS classification-ui Seatbelt blocks App Group files (513), Keychain (-25291), UserDefaults (cfprefsd), "
-            "UIPasteboard, and openURL, and disables Messages swipe-left 'Delete and Report Spam' -> "
-            "use Control Center / in-app Paste & Block Sender instead",
-        )
-    return "pass", f"apps/messanen has no zero-server classification-ui extension ({scanned} files)"
-
-
 # Exact product and import boundaries. Test targets do not ship in the app.
 OFFLINE_MODULES = {
     "apps/ballast/Scale": {"BulkheadCore", "BulkheadSignals", "BulkheadUI", "Charts", "CoreBluetooth",
@@ -686,7 +629,7 @@ def selftest_controls(root: Path) -> tuple[str, str]:
             r = run_cmd(["bash", str(gate), "--self-test"])
             if r.returncode != 0:
                 errors.append(f"{name} --self-test failed: {(r.stderr or r.stdout).strip()}")
-    # 2. Verify syntax, Makefile & Messanen invariants catch synthetic defects
+    # 2. Verify syntax, Makefile & Ballast invariants catch synthetic defects
     with tempfile.TemporaryDirectory() as td:
         p = Path(td)
         (p / "bad.py").write_text("def broken(:\n    pass\n", encoding="utf-8")
@@ -703,18 +646,6 @@ def selftest_controls(root: Path) -> tuple[str, str]:
         st_feature_net, _ = check_offline_features_zero_network(p)
         if st_feature_net != "fail":
             errors.append("check_offline_features_zero_network missed Scale URLSession/Network")
-        bad_swift = p / "apps" / "messanen" / "App" / "BadNet.swift"
-        bad_swift.parent.mkdir(parents=True, exist_ok=True)
-        bad_swift.write_text("import Foundation\nlet s = URLSession.shared\n", encoding="utf-8")
-        st_net, _ = check_messanen_zero_network(p)
-        if st_net != "fail":
-            errors.append("check_messanen_zero_network missed URLSession.shared")
-        bad_plist = p / "apps" / "messanen" / "ReporterExtension" / "Info.plist"
-        bad_plist.parent.mkdir(parents=True, exist_ok=True)
-        bad_plist.write_text("<plist><dict><string>com.apple.identitylookup.classification-ui</string></dict></plist>\n", encoding="utf-8")
-        st_cls, _ = check_messanen_no_classification_ui(p)
-        if st_cls != "fail":
-            errors.append("check_messanen_no_classification_ui missed classification-ui plist")
         bad_xc = p / "Config" / "Base.xcconfig"
         bad_xc.parent.mkdir(parents=True, exist_ok=True)
         bad_xc.write_text(
@@ -768,7 +699,7 @@ def selftest_controls(root: Path) -> tuple[str, str]:
             errors.append("check_ballast_icloud_scope missed missing INFOPLIST_PREPROCESS")
     if errors:
         return "fail", "; ".join(errors)
-    return "pass", "self-tests ok (docs, private, syntax, makefile, xcconfig-override-order, ballast-icloud-scope, offline-features-zero-network, messanen-zero-network, messanen-no-classification-ui, feature-dependency-closure positive and negative controls)"
+    return "pass", "self-tests ok (docs, private, syntax, makefile, xcconfig-override-order, ballast-icloud-scope, offline-features-zero-network, feature-dependency-closure positive and negative controls)"
 
 
 def main() -> int:
@@ -789,8 +720,6 @@ def main() -> int:
         ("ballast-icloud-scope", check_ballast_icloud_scope),
         ("feature-dependency-closure", check_feature_closure),
         ("offline-features-zero-network", check_offline_features_zero_network),
-        ("messanen-zero-network", check_messanen_zero_network),
-        ("messanen-no-classification-ui", check_messanen_no_classification_ui),
     ]
     if args.self_test:
         suite.append(("self-test:controls", selftest_controls))

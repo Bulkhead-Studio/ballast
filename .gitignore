@@ -15,4 +15,3 @@ LocalSigning.xcconfig
 *.p12
 *.p8
 *.mobileprovision
-apps/messanen/data/

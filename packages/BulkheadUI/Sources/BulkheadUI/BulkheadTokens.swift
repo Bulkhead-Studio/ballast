@@ -1,6 +1,6 @@
 // BulkheadUI — Shared Naval Metal + Liquid Glass design tokens & typography metrics.
 // INVARIANT: Semantic tokens only; adapt cleanly to Dark and Light modes and Dynamic Type.
-// WHY: Gives Tare, Ballast, Gram, and Messanen one unmistakable hardware-grade visual language.
+// WHY: Gives Ballast and its embedded modules one unmistakable hardware-grade visual language.
 
 import SwiftUI
 

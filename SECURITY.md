@@ -1,6 +1,6 @@
 # Security and privacy
 
-Bulkhead Studio operates no app backend, user accounts, analytics pipeline or crash collector. Ballast can share data through Apple services, a chosen assistant, a trusted Mac client or a webhook. Each connection has its own controls. [Messanen](apps/messanen/README.md) filters messages on device.
+Bulkhead Studio operates no app backend, user accounts, analytics pipeline, or crash collector. Ballast can share data through Apple services, a chosen assistant, a trusted Mac client, or a user-configured webhook; each connection has its own explicit controls.
 
 ## Storage and access
 
@@ -67,4 +67,4 @@ Before App Store distribution, review app-managed health snapshots and third-par
 
 ## Reporting
 
-Report security issues privately through GitHub Security Advisories for `bulkhead-studio/ios`. Use synthetic examples and remove identifying data.
+Report security issues privately through GitHub Security Advisories for `Bulkhead-Studio/ballast`. Use synthetic examples and remove identifying data.
