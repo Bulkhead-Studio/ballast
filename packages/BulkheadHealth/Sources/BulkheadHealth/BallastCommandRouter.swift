@@ -117,13 +117,19 @@ public struct BallastCommandRouter: Sendable {
         var writeError: Error?
         var result = BallastConfig()
         let coordinator = NSFileCoordinator()
-        coordinator.coordinate(writingItemAt: file, options: .forReplacing, error: &coordinatorError) { coordinatedURL in
+        coordinator.coordinate(writingItemAt: file, options: [], error: &coordinatorError) { coordinatedURL in
             do {
                 let current: BallastConfig
                 if FileManager.default.fileExists(atPath: coordinatedURL.path) {
                     let data = try Data(contentsOf: coordinatedURL)
                     current = try BulkheadHealthCodec.makeDecoder().decode(BallastConfig.self, from: data)
                 } else {
+                    let stub = CoordinatedContainerFileStore.placeholderURL(for: coordinatedURL)
+                    if FileManager.default.fileExists(atPath: stub.path) {
+                        do { try FileManager.default.startDownloadingUbiquitousItem(at: stub) }
+                        catch { try? FileManager.default.startDownloadingUbiquitousItem(at: file) }
+                        throw TrainingError.conflict("config", "Waiting for configuration to download from iCloud.")
+                    }
                     current = BallastConfig()
                 }
                 let updated = current.applying(patch, now: stamped)

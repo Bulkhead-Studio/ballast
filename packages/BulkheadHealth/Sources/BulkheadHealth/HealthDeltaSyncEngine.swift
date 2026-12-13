@@ -207,7 +207,7 @@ private extension BallastFeatures {
     // Recovery uses workouts from every activity for strain. Training alone reads its sports only.
     var workoutActivities: [HKWorkoutActivityType]? {
         if recovery { return nil }
-        var types: [HKWorkoutActivityType] = running ? [.running] : []
+        var types: [HKWorkoutActivityType] = running ? [.running, .cycling, .walking, .swimming] : []
         if strength { types += [.traditionalStrengthTraining, .functionalStrengthTraining] }
         return types
     }
@@ -473,7 +473,7 @@ public actor HealthDeltaSyncEngine {
         let deletedIDs = Set(batch.deletedExternalIDs)
         let workouts = batch.workouts.filter { workout in
             !workout.matchesDeletionIDs(deletedIDs) &&
-            (features.recovery || WorkoutFinish(workout).map(features.allows) == true)
+            (features.recovery || features.includes(workout))
         }
         for workout in workouts {
             try checkSelection(features)

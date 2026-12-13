@@ -142,12 +142,10 @@ final class WatchCompanionLift: NSObject, HKWorkoutSessionDelegate, HKLiveWorkou
                 createdSession.end()
                 createdSession.associatedWorkoutBuilder().discardWorkout()
             }
-            if generation == sessionGeneration {
-                recordingHealth = false
-                session = nil
-                clearActivePersistencePreservingRetired()
-            }
             let exec = liveLift?.execution ?? requestedExec
+            if generation == sessionGeneration {
+                clearActiveState()
+            }
             sendViaLink?(.healthUnavailable(execution: exec))
             onHealthUnavailable?(exec)
         }
@@ -295,20 +293,32 @@ final class WatchCompanionLift: NSObject, HKWorkoutSessionDelegate, HKLiveWorkou
         await finishSessionLocked(execution: execution ?? currentExec, at: date, allowUnbound: false)
     }
 
-    func discardFromPhone(execution: UUID?, endedAt: Date = Date(), activeLiveExecution: UUID? = nil) async {
+    func discardFromPhone(
+        execution: UUID?,
+        endedAt: Date = Date(),
+        activeLiveExecution: UUID? = nil,
+        fromMirroredSession: Bool = false
+    ) async {
         await serialized { [self] in
             self.discardFromPhoneLocked(
                 execution: execution,
                 endedAt: endedAt,
-                activeLiveExecution: activeLiveExecution
+                activeLiveExecution: activeLiveExecution,
+                fromMirroredSession: fromMirroredSession
             )
         }
     }
 
-    private func discardFromPhoneLocked(execution: UUID?, endedAt: Date, activeLiveExecution: UUID?) {
+    private func discardFromPhoneLocked(
+        execution: UUID?,
+        endedAt: Date,
+        activeLiveExecution: UUID?,
+        fromMirroredSession: Bool = false
+    ) {
         loadRetiredIfNeeded()
-        if let execution, isRetired(execution) { return }
         let currentExec = liveLift?.execution ?? attachedMetadataExecution ?? persisted?.execution
+        let allowMirroredOverride = fromMirroredSession && session != nil && (currentExec == nil || currentExec == execution)
+        if !allowMirroredOverride, let execution, isRetired(execution) { return }
         if let execution {
             if let currentExec, currentExec != execution {
                 rememberRetired(execution)
@@ -319,7 +329,10 @@ final class WatchCompanionLift: NSObject, HKWorkoutSessionDelegate, HKLiveWorkou
                     rememberRetired(execution)
                     return
                 }
-                if let startedAt = persisted?.startedAt, endedAt < startedAt {
+                // Skip endedAt < startedAt when phone is explicitly discarding the current live lift
+                // or delivering directly over this active mirrored session (e.g., watchdog fallback + slow cold Watch start).
+                if !fromMirroredSession && activeLiveExecution != execution,
+                   let startedAt = persisted?.startedAt, endedAt < startedAt {
                     rememberRetired(execution)
                     return
                 }
@@ -559,7 +572,7 @@ final class WatchCompanionLift: NSObject, HKWorkoutSessionDelegate, HKLiveWorkou
                 case .finish(let exec, let end):
                     await self.finishFromPhone(execution: exec, at: end)
                 case .discard(let exec):
-                    await self.discardFromPhone(execution: exec)
+                    await self.discardFromPhone(execution: exec, fromMirroredSession: true)
                 default:
                     break
                 }

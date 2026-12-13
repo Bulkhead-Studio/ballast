@@ -473,6 +473,10 @@ struct ScaleDashboard: View {
                             .padding(.top, 4)
                         }
                     }
+                } else if !engine.hasLoadedInitialArchive && engine.phase != .pairing {
+                    ProgressView()
+                        .controlSize(.large)
+                        .tint(accentColor)
                 } else {
                     Image(systemName: "scalemass.fill")
                         .font(.system(size: 48, weight: .light))

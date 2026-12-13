@@ -255,7 +255,7 @@ struct TrendsView: View {
                 if state.tabs.contains(.weight) {
                     Button("Open Weight") { state.selectedTab = .weight }
                         .font(.caption.weight(.semibold))
-                        .foregroundStyle(BulkheadPalette.gaugeEmerald)
+                        .foregroundStyle(BallastInk.emerald(for: scheme))
                 }
             }
             .padding(.horizontal, 2)
@@ -478,7 +478,7 @@ struct TrendsView: View {
                 if let latestHRV = hrvPoints.last?.hrvMs {
                     Text("\(Int(latestHRV.rounded())) ms")
                         .font(.caption.weight(.bold).monospacedDigit())
-                        .foregroundStyle(BulkheadPalette.gaugeEmerald)
+                        .foregroundStyle(BallastInk.emerald(for: scheme))
                 }
             }
 

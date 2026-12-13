@@ -334,4 +334,29 @@ private struct FeatureFixture {
     #expect(throws: TrainingError.self) {
         _ = try router.trainingCalendar()
     }
+
+    // Evicted ballast-config.json refuses to silently overwrite with a blank default BallastConfig.
+    let configDir = dir.appendingPathComponent("config", isDirectory: true)
+    try FileManager.default.createDirectory(at: configDir, withIntermediateDirectories: true)
+    let configStub = configDir.appendingPathComponent(".ballast-config.json.icloud")
+    try Data("stub".utf8).write(to: configStub)
+    #expect(throws: TrainingError.self) {
+        _ = try router.updateConfig(.init(sleepGoalHours: 8.0))
+    }
+    #expect(!FileManager.default.fileExists(atPath: configDir.appendingPathComponent("ballast-config.json").path))
+}
+
+@Test func nonRunningCardioWorkoutsSyncWhenRunningIsEnabledWithoutRecovery() async throws {
+    let f = FeatureFixture()
+    defer { f.remove() }
+    try f.configure(.init(recovery: false, strength: false, running: true))
+    let ride = f.workout("cycling")
+    let swim = f.workout("swimming")
+    let lift = f.workout("strength_training")
+    let receiver = FeatureReceiver(f.store, f.anchors)
+    let source = FeatureReader(workouts: [ride, swim, lift])
+    let result = await f.engine(source, receiver: receiver).syncNow(now: f.now)
+    #expect(result.status.lastError == nil)
+    #expect(Set(result.syncedWorkouts.map(\.id)) == Set([ride.id, swim.id]))
+    #expect(await receiver.received.isEmpty)
 }

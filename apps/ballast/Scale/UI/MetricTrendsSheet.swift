@@ -61,6 +61,8 @@ struct MetricTrendsSheet: View {
             let range: TrendWindowRange
             let pageOffset: Int
             let monthKey: Int?
+            let weightGoal: WeightGoal
+            let outlierSettings: TrendOutlierSettings
         }
         var key: Key?
         var value: MetricTrendsSnapshot?
@@ -126,7 +128,9 @@ struct MetricTrendsSheet: View {
             metric: selectedMetric,
             range: selectedRange,
             pageOffset: pageOffset,
-            monthKey: selectedMonthKey
+            monthKey: selectedMonthKey,
+            weightGoal: engine.weightGoal,
+            outlierSettings: engine.outlierSettings
         )
         if frameCache.key == key, let cached = frameCache.value {
             return cached
@@ -303,7 +307,9 @@ struct MetricTrendsSheet: View {
             metric: selectedMetric,
             range: selectedRange,
             pageOffset: pageOffset,
-            monthKey: selectedMonthKey
+            monthKey: selectedMonthKey,
+            weightGoal: engine.weightGoal,
+            outlierSettings: engine.outlierSettings
         )
         if !hasLoadedSnapshot, frameCache.key == key, let cached = frameCache.value {
             snapshot = cached

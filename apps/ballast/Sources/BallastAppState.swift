@@ -41,6 +41,8 @@ final class BallastAppState {
     }()
     private var pendingCardioLaunch: WatchCardioLaunch?
     private var configMutationTask: Task<Void, Never>?
+    private var hasLoadedTraining = false
+    private var pendingRecorderRestore = false
     var config = BallastConfig() {
         didSet {
             if !tabs.contains(selectedTab) { selectedTab = tabs.first ?? .today }
@@ -254,6 +256,9 @@ final class BallastAppState {
                 }
             }
         } else {
+            if !LiftHealthRecorder.shared.hasPendingRecoveryMarker {
+                LiftHealthRecorder.shared.markRestoredWithoutActiveLift()
+            }
             ready = true
         }
     }
@@ -335,15 +340,25 @@ final class BallastAppState {
             await webhookDispatcher.updateConfiguration(.init())
         } else { await webhookDispatcher.updateConfiguration(Self.loadWebhookConfiguration(keychain)) }
         async let health: Void = restoreSelectedHealth()
-        if features.training || config.aiEnabled { await refreshTraining() }
-        if features.strength {
-            await LiftHealthRecorder.shared.restore(in: training)
-            if let active = activeLiftEntry {
+        if features.training || config.aiEnabled || LiftHealthRecorder.shared.hasPendingRecoveryMarker {
+            await refreshTraining()
+        }
+        if features.strength || LiftHealthRecorder.shared.hasPendingRecoveryMarker {
+            if hasLoadedTraining {
+                pendingRecorderRestore = false
+                await LiftHealthRecorder.shared.restore(in: training)
+            } else {
+                // Keep pendingMirroredSession buffered until a real calendar snapshot loads (never discard on empty default).
+                pendingRecorderRestore = true
+            }
+            if features.strength, let active = activeLiftEntry {
                 selectedTab = .train
                 if active.lift?.owner == .phone, presentedLift == nil {
                     presentedLift = PresentedLift(id: active.id)
                 }
             }
+        } else {
+            LiftHealthRecorder.shared.markRestoredWithoutActiveLift()
         }
         await health
         if !deferCloudKit && config.aiEnabled && isICloudContainer {
@@ -963,7 +978,12 @@ final class BallastAppState {
             let auth = features.running ? await watchScheduler.authorizationState() : .notDetermined
             let rows = auth == .authorized ? await watchScheduler.scheduledPlans() : []
             guard generation == calendarRead else { return }
+            hasLoadedTraining = true
             if training != snapshot.0 { training = snapshot.0 }
+            if pendingRecorderRestore {
+                pendingRecorderRestore = false
+                await LiftHealthRecorder.shared.restore(in: training)
+            }
             try? publishWatch()
             if features.strength && (webhookEnabled || reviewSince != nil) {
                 handleFinishes(snapshot.0.entries.compactMap { WorkoutFinish($0) })

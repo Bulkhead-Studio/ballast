@@ -31,6 +31,7 @@ final class LiftHealthRecorder: NSObject, HKWorkoutSessionDelegate {
     private var session: HKWorkoutSession?
     private var mirroredSession: HKWorkoutSession?
     private var pendingMirroredSession: HKWorkoutSession?
+    private var transientMirroredSessions: [HKWorkoutSession] = []
     private var restored = false
     private var stopping: AsyncStream<Date>.Continuation?
     private var restoring = false
@@ -40,6 +41,16 @@ final class LiftHealthRecorder: NSObject, HKWorkoutSessionDelegate {
     private var pendingSnapshotData: Data?
     private var phoneClaimedExecutions: Set<UUID> = []
     private var recentOutcomes: [UUID: CompanionOutcome] = [:]
+
+    var hasPendingRecoveryMarker: Bool {
+        UserDefaults.standard.string(forKey: watchCompanionKey) != nil ||
+            UserDefaults.standard.string(forKey: key) != nil
+    }
+
+    func markRestoredWithoutActiveLift() {
+        restored = true
+        drainPendingMirroredSession()
+    }
 
     private(set) var execution: UUID?
     private(set) var starting = false
@@ -79,7 +90,7 @@ final class LiftHealthRecorder: NSObject, HKWorkoutSessionDelegate {
         }
         let config = HKWorkoutConfiguration()
         config.activityType = hkType
-        config.locationType = (hkType == .swimming || indoor) ? .indoor : .outdoor
+        config.locationType = indoor ? .indoor : .outdoor
         try await store.startWatchApp(toHandle: config)
     }
 
@@ -198,10 +209,10 @@ final class LiftHealthRecorder: NSObject, HKWorkoutSessionDelegate {
             pendingMirroredSession = workout
             return
         }
-        // Strict single-writer guard: if no active lift exists, or iPhone already owns HealthKit recording,
-        // tell Watch to discard its session immediately so Apple Health never receives a duplicate or orphan workout.
+        // Strict single-writer guard: if no active lift exists, never blindly wildcard-discard a completed
+        // Watch workout on post-finish reconnect; replay recorded outcomes explicitly and resolve via metrics.
         guard let activeExec = execution else {
-            sendImmediateTermination(to: workout, execution: nil)
+            reconcileOrphanedMirroredSession(workout)
             return
         }
         if session != nil || source == .phone || source == .watchEndedLocally || phoneClaimedExecutions.contains(activeExec) {
@@ -227,15 +238,33 @@ final class LiftHealthRecorder: NSObject, HKWorkoutSessionDelegate {
         attachMirroredWatchSession(pending)
     }
 
-    private func sendImmediateTermination(to workout: HKWorkoutSession, execution id: UUID?) {
-        let packet: LiftMirrorPacket
-        if let id, let outcome = recentOutcomes[id], !outcome.discarded {
-            packet = .finish(execution: id, at: outcome.finishedAt ?? Date())
-        } else {
-            packet = .discard(execution: id)
+    private func reconcileOrphanedMirroredSession(_ workout: HKWorkoutSession) {
+        if recentOutcomes.isEmpty || recentOutcomes.values.allSatisfy(\.discarded) {
+            if let data = try? JSONEncoder().encode(LiftMirrorPacket.discard(execution: nil)) {
+                Task { try? await workout.sendToRemoteWorkoutSession(data: data) }
+            }
+            return
         }
-        if let data = try? JSONEncoder().encode(packet) {
-            Task { try? await workout.sendToRemoteWorkoutSession(data: data) }
+        // Replay every known outcome explicitly (matching by execution UUID on Watch) and keep a transient
+        // delegate to resolve any unknown Watch execution via its first .metrics packet without wildcard-destroying a finish.
+        workout.delegate = self
+        if !transientMirroredSessions.contains(where: { $0 === workout }) {
+            transientMirroredSessions.append(workout)
+            if transientMirroredSessions.count > 4 {
+                transientMirroredSessions.removeFirst()
+            }
+        }
+        let packets: [LiftMirrorPacket] = recentOutcomes.values.map { outcome in
+            outcome.discarded
+                ? .discard(execution: outcome.execution)
+                : .finish(execution: outcome.execution, at: outcome.finishedAt ?? outcome.endedAt)
+        }
+        Task {
+            for packet in packets {
+                if let data = try? JSONEncoder().encode(packet) {
+                    try? await workout.sendToRemoteWorkoutSession(data: data)
+                }
+            }
         }
     }
 
@@ -430,6 +459,24 @@ final class LiftHealthRecorder: NSObject, HKWorkoutSessionDelegate {
         }
         guard !packets.isEmpty else { return }
         Task { @MainActor in
+            if self.transientMirroredSessions.contains(where: { $0 === workoutSession }) {
+                for packet in packets {
+                    if case .metrics(let exec, _, _, _) = packet, let exec {
+                        let reply: LiftMirrorPacket
+                        if let outcome = self.recentOutcomes[exec], !outcome.discarded {
+                            reply = .finish(execution: exec, at: outcome.finishedAt ?? outcome.endedAt)
+                        } else {
+                            reply = .discard(execution: exec)
+                        }
+                        if let encoded = try? JSONEncoder().encode(reply) {
+                            Task { try? await workoutSession.sendToRemoteWorkoutSession(data: encoded) }
+                        }
+                        self.transientMirroredSessions.removeAll { $0 === workoutSession }
+                        return
+                    }
+                }
+                return
+            }
             guard self.mirroredSession === workoutSession else { return }
             for packet in packets {
                 switch packet {
@@ -468,6 +515,7 @@ final class LiftHealthRecorder: NSObject, HKWorkoutSessionDelegate {
 
     nonisolated func workoutSession(_ workoutSession: HKWorkoutSession, didDisconnectFromRemoteDeviceWithError error: (any Error)?) {
         Task { @MainActor in
+            self.transientMirroredSessions.removeAll { $0 === workoutSession }
             guard self.mirroredSession === workoutSession else { return }
             self.mirroredSession = nil
             self.liveHeartRateBPM = nil
@@ -478,6 +526,7 @@ final class LiftHealthRecorder: NSObject, HKWorkoutSessionDelegate {
 
     nonisolated private func interrupted(_ workout: HKWorkoutSession) {
         Task { @MainActor in
+            self.transientMirroredSessions.removeAll { $0 === workout }
             if session === workout {
                 clear()
             } else if mirroredSession === workout {

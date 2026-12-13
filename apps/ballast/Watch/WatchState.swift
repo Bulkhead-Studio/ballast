@@ -21,6 +21,7 @@ final class WatchState {
     let companion = WatchCompanionLift()
     private var lastPhoneLiveLift: PhoneLiveLift?
     private var lastCardioLaunch: WatchCardioLaunch?
+    private var consumedCardioLaunchIDs: [UUID] = []
     private var unavailableCompanionExec: UUID?
     private var localEndedCompanionExec: UUID?
     private var activationTask: Task<Void, Never>?
@@ -106,6 +107,8 @@ final class WatchState {
 
     func handlePhoneLaunchedWorkout(_ configuration: HKWorkoutConfiguration) async {
         await activate()
+        await link.awaitActivation(timeoutSeconds: 1.5)
+        link.refresh()
         switch configuration.activityType {
         case .traditionalStrengthTraining, .functionalStrengthTraining:
             guard !run.active, !journal.started || journal.complete else {
@@ -121,12 +124,17 @@ final class WatchState {
         case .running, .cycling, .walking, .swimming:
             guard !companion.active, !run.active, !journal.started || journal.complete else { return }
             let routeOptIn = UserDefaults.standard.bool(forKey: "run.route")
-            let includeRoute = routeOptIn && configuration.locationType == .outdoor && configuration.activityType != .swimming
+            let includeRoute = routeOptIn && configuration.locationType == .outdoor
             let matchedPlan: WatchRunPlan? = {
                 guard let launch = lastCardioLaunch,
+                      !consumedCardioLaunchIDs.contains(launch.id),
                       abs(launch.createdAt.timeIntervalSinceNow) <= 120,
                       Self.matchesActivity(launch.activity, configuration.activityType) else {
                     return nil
+                }
+                consumedCardioLaunchIDs.append(launch.id)
+                if consumedCardioLaunchIDs.count > 32 {
+                    consumedCardioLaunchIDs = Array(consumedCardioLaunchIDs.suffix(32))
                 }
                 lastCardioLaunch = nil
                 guard let slotID = launch.plannedSlotID else { return nil }
@@ -136,7 +144,8 @@ final class WatchState {
                 plan: matchedPlan,
                 includeRoute: includeRoute,
                 activityType: configuration.activityType,
-                locationType: configuration.locationType
+                locationType: configuration.locationType,
+                fromPhone: true
             )
         default:
             break
@@ -191,7 +200,7 @@ final class WatchState {
 
                 let outcomes = reply.endedCompanions ?? []
                 let incomingLive = reply.liveLift
-                if let launch = reply.cardioLaunch {
+                if let launch = reply.cardioLaunch, !consumedCardioLaunchIDs.contains(launch.id) {
                     lastCardioLaunch = launch
                 }
                 if !outcomes.isEmpty || incomingLive != nil {
@@ -238,9 +247,10 @@ final class WatchState {
         plan: WatchRunPlan?,
         includeRoute: Bool,
         activityType: HKWorkoutActivityType,
-        locationType: HKWorkoutSessionLocationType
+        locationType: HKWorkoutSessionLocationType,
+        fromPhone: Bool = false
     ) async {
-        guard ready, running, !busy, !companion.active, !run.active, !journal.started || journal.complete else { return }
+        guard ready, (running || fromPhone), !busy, !companion.active, !run.active, !journal.started || journal.complete else { return }
         busy = true
         defer { busy = false; link.refresh() }
         await run.start(plan: plan, includeRoute: includeRoute, activityType: activityType, locationType: locationType)

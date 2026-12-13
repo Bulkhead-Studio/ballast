@@ -36,7 +36,7 @@ final class RunRecorder: NSObject, HKWorkoutSessionDelegate, HKLiveWorkoutBuilde
         busy = true
         defer { busy = false }
         let activityName = Self.activityKey(for: activityType)
-        let allowRoute = includeRoute && locationType == .outdoor && activityType != .swimming
+        let allowRoute = includeRoute && locationType == .outdoor
         do {
             var write: Set<HKSampleType> = [HKObjectType.workoutType()]
             var read: Set<HKObjectType> = [HKObjectType.workoutType(), HKQuantityType(.heartRate),
@@ -64,7 +64,7 @@ final class RunRecorder: NSObject, HKWorkoutSessionDelegate, HKLiveWorkoutBuilde
             }
             let config = HKWorkoutConfiguration()
             config.activityType = activityType
-            config.locationType = activityType == .swimming ? .indoor : locationType
+            config.locationType = locationType
             let workout = try HKWorkoutSession(healthStore: store, configuration: config)
             let run = WatchRunRecord(
                 plan: plan,
@@ -153,7 +153,7 @@ final class RunRecorder: NSObject, HKWorkoutSessionDelegate, HKLiveWorkoutBuilde
             guard try await builder.finishWorkout() != nil else { throw CocoaError(.fileWriteUnknown) }
             if let id = run.plan?.id { remember(id) }
             clear()
-            message = routeIssue ? "Run saved in Health. Your route may be incomplete." : "Run saved in Apple Health."
+            message = routeIssue ? "Workout saved in Health. Your route may be incomplete." : "Workout saved in Apple Health."
         } catch { uncertain() }
     }
 
@@ -167,7 +167,7 @@ final class RunRecorder: NSObject, HKWorkoutSessionDelegate, HKLiveWorkoutBuilde
 
     private func uncertain() {
         clear()
-        message = "Recording interrupted. Check Apple Health. Ballast won’t try to save this run again."
+        message = "Recording interrupted. Check Apple Health. Ballast won’t try to save this workout again."
     }
 
     private func clear() {

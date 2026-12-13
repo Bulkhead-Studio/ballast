@@ -30,9 +30,19 @@ public struct BallastFeatures: Codable, Equatable, Sendable {
         }
     }
 
+    public static func isSupportedCardio(_ activityType: String) -> Bool {
+        if WorkoutActivityCatalog.isRunning(activityType) { return true }
+        switch activityType.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() {
+        case "cycling", "indoor_cycling", "walking", "swimming", "pool_swimming", "open_water_swimming":
+            return true
+        default:
+            return false
+        }
+    }
+
     public func includes(_ workout: WorkoutDeltaRecord) -> Bool {
         if WorkoutActivityCatalog.isStrength(workout.activityType) { return strength }
-        if WorkoutActivityCatalog.isRunning(workout.activityType) { return running }
+        if Self.isSupportedCardio(workout.activityType) { return running }
         return recovery
     }
 
