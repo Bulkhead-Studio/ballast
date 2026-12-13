@@ -8,10 +8,21 @@ import BulkheadHealth
 
 struct WorkoutRow: View {
     let workout: WorkoutDeltaRecord
+    var supplement: WorkoutSupplement? = nil
+    var muscleVolume: [MuscleVolumeEntry] = []
     let isExpanded: Bool
     let onToggle: () -> Void
+    var onEditNotes: (() -> Void)? = nil
 
     @Environment(\.dynamicTypeSize) private var textSize
+
+    private var descriptor: WorkoutActivityDescriptor {
+        WorkoutActivityCatalog.descriptor(for: workout.activityType)
+    }
+
+    private var displayTitle: String {
+        supplement?.title ?? workout.brandName ?? descriptor.displayName
+    }
 
     private var metricsLayout: AnyLayout {
         textSize >= .xxLarge
@@ -27,6 +38,9 @@ struct WorkoutRow: View {
         if let hr = workout.averageHeartRateBPM {
             parts.append("\(Int(hr.rounded())) bpm")
         }
+        if let power = workout.cyclingPowerAvgWatts ?? workout.runningPowerAvgWatts {
+            parts.append("\(Int(power.rounded())) W")
+        }
         return parts.joined(separator: " · ")
     }
 
@@ -40,7 +54,7 @@ struct WorkoutRow: View {
                         .frame(width: 25)
                     VStack(alignment: .leading, spacing: 4) {
                         HStack(alignment: .firstTextBaseline) {
-                            Text(workout.brandName ?? workout.activityType.replacingOccurrences(of: "_", with: " ").capitalized)
+                            Text(displayTitle)
                             Spacer(minLength: 4)
                             Text(formatDuration(workout.durationSeconds)).monospacedDigit().fixedSize()
                         }
@@ -67,22 +81,56 @@ struct WorkoutRow: View {
 
             if isExpanded {
                 VStack(alignment: .leading, spacing: 8) {
-                    LabeledContent(workout.activityType.replacingOccurrences(of: "_", with: " ").capitalized,
+                    LabeledContent(descriptor.displayName,
                                    value: workout.start.formatted(date: .omitted, time: .shortened) + " – " + workout.end.formatted(date: .omitted, time: .shortened))
                         .font(.caption.weight(.medium))
                     metricsLayout {
-                        if let pace = workout.paceSecondsPerKilometer {
+                        if let pace = workout.paceSecondsPerKilometer, WorkoutActivityCatalog.isRunning(workout.activityType) {
                             Label(formatPace(pace), systemImage: "speedometer")
                         }
-                        if let power = workout.runningPowerAvgWatts {
+                        if let power = workout.cyclingPowerAvgWatts ?? workout.runningPowerAvgWatts {
                             Label("\(Int(power.rounded())) W", systemImage: "bolt.fill")
                         }
-                        if let effort = workout.effortScore {
+                        if let cadence = workout.cyclingCadenceRPM {
+                            Label("\(Int(cadence.rounded())) rpm", systemImage: "metronome")
+                        }
+                        if let elevation = workout.elevationAscendedMeters, elevation >= 1 {
+                            Label("\(Int(elevation.rounded())) m", systemImage: "arrow.up.right")
+                        }
+                        if let strokes = workout.swimmingStrokeCount, strokes >= 1 {
+                            Label("\(Int(strokes.rounded())) strokes", systemImage: "figure.pool.swim")
+                        }
+                        if let effort = workout.effortScore ?? supplement?.perceivedDifficulty.map(Double.init) {
                             Label(String(format: "RPE %.0f/10", effort), systemImage: "flame.fill")
                         }
                     }
                     .font(.caption.monospacedDigit())
                     .foregroundStyle(.secondary)
+
+                    if !muscleVolume.isEmpty {
+                        Text(muscleVolume.prefix(5).map {
+                            "\($0.muscle.displayName) \($0.effectiveSets.formatted(.number.precision(.fractionLength(0...1))))"
+                        }.joined(separator: " · "))
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                    }
+
+                    if let supplement, !supplement.isEmpty {
+                        if let notes = supplement.notes, !notes.isEmpty {
+                            Text(notes).font(.caption).foregroundStyle(.primary)
+                        }
+                        if !supplement.tags.isEmpty {
+                            Text(supplement.tags.map { "#\($0)" }.joined(separator: " "))
+                                .font(.caption2.weight(.medium))
+                                .foregroundStyle(BulkheadPalette.marineBrass)
+                        }
+                    }
+
+                    if let onEditNotes {
+                        Button(supplement == nil ? "Add Notes & Tags" : "Edit Notes & Tags", systemImage: "note.text", action: onEditNotes)
+                            .font(.caption.weight(.medium))
+                            .buttonStyle(.borderless)
+                    }
 
                     if !workout.heartRateZones.isEmpty {
                         Divider()
@@ -172,12 +220,89 @@ struct WorkoutRow: View {
 }
 
 func trainingIcon(for activity: String) -> String {
-    switch activity {
-    case "running": "figure.run"
-    case "cycling": "figure.outdoor.cycle"
-    case "swimming": "figure.pool.swim"
-    case "strength_training", "functional_strength": "dumbbell.fill"
-    case "walking", "hiking": "figure.walk"
-    default: "figure.mixed.cardio"
+    WorkoutActivityCatalog.descriptor(for: activity).symbolName
+}
+
+struct WorkoutSupplementEditor: View {
+    let workout: WorkoutDeltaRecord
+    let existing: WorkoutSupplement?
+    let onSave: (WorkoutSupplement) async throws -> Void
+
+    @Environment(\.dismiss) private var dismiss
+    @State private var title: String
+    @State private var notes: String
+    @State private var tagsText: String
+    @State private var difficulty: Int
+    @State private var saving = false
+    @State private var error: String?
+
+    init(
+        workout: WorkoutDeltaRecord,
+        existing: WorkoutSupplement?,
+        onSave: @escaping (WorkoutSupplement) async throws -> Void
+    ) {
+        self.workout = workout
+        self.existing = existing
+        self.onSave = onSave
+        _title = State(initialValue: existing?.title ?? "")
+        _notes = State(initialValue: existing?.notes ?? "")
+        _tagsText = State(initialValue: (existing?.tags ?? []).joined(separator: ", "))
+        _difficulty = State(initialValue: existing?.perceivedDifficulty ?? 0)
+    }
+
+    var body: some View {
+        NavigationStack {
+            Form {
+                Section("Workout") {
+                    LabeledContent("Activity", value: WorkoutActivityCatalog.descriptor(for: workout.activityType).displayName)
+                    LabeledContent("Date", value: workout.start.formatted(date: .abbreviated, time: .shortened))
+                    TextField("Custom Title (optional)", text: $title)
+                }
+                Section("Notes") {
+                    TextField("How did it feel, cues, gear, terrain...", text: $notes, axis: .vertical)
+                        .lineLimit(3...8)
+                    TextField("Tags (comma separated)", text: $tagsText)
+                        .textInputAutocapitalization(.never)
+                        .autocorrectionDisabled()
+                    Picker("Perceived Difficulty", selection: $difficulty) {
+                        Text("Not set").tag(0)
+                        ForEach(1...10, id: \.self) { Text("RPE \($0)").tag($0) }
+                    }
+                }
+            }
+            .navigationTitle("Workout Notes")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .cancellationAction) { Button("Cancel") { dismiss() } }
+                ToolbarItem(placement: .confirmationAction) {
+                    Button("Save") {
+                        saving = true
+                        let parsedTags = tagsText.split(separator: ",").map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+                        let supplement = WorkoutSupplement(
+                            workoutID: workout.externalUUID,
+                            title: title.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? nil : title,
+                            notes: notes.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? nil : notes,
+                            tags: parsedTags,
+                            perceivedDifficulty: difficulty == 0 ? nil : difficulty,
+                            sportDetails: existing?.sportDetails,
+                            updatedAt: Date()
+                        )
+                        Task {
+                            defer { saving = false }
+                            do {
+                                try await onSave(supplement)
+                                dismiss()
+                            } catch {
+                                self.error = error.localizedDescription
+                            }
+                        }
+                    }
+                    .disabled(saving)
+                }
+            }
+            .alert("Couldn’t Save Notes", isPresented: Binding(get: { error != nil }, set: { if !$0 { error = nil } })) {
+                Button("OK", role: .cancel) {}
+            } message: { Text(error ?? "") }
+        }
     }
 }

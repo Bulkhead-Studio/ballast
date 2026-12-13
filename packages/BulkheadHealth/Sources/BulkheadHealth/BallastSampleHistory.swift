@@ -51,16 +51,19 @@ extension CoordinatedContainerFileStore {
     // Day strings are civil dates, so travelling after the demo must not shift their offsets.
     private func hasSampleRun(after day: String, offsets: [Int], generatedAt: Date? = nil) -> Bool {
         guard let date = BulkheadHealthCodec.date(fromDayString: day, timeZone: .gmt) else { return false }
-        let runs = rootURL.appendingPathComponent(BulkheadContainerLayout.workoutsDirectory)
-        for offset in offsets {
-            let anchor = date.addingTimeInterval(Double(offset) * 86400)
-            let key = BulkheadHealthCodec.dayString(from: anchor, timeZone: .gmt)
-            let file = runs.appendingPathComponent("\(key)_\(Self.samplePrefix)0001.json")
-            guard let data = try? readData(from: file),
-                  let run = try? BulkheadHealthCodec.makeDecoder().decode(WorkoutDeltaRecord.self, from: data),
-                  Self.isSample(run), run.externalUUID.uuidString == Self.samplePrefix + "0001" else { continue }
-            if let generatedAt, abs(generatedAt.timeIntervalSince(run.start)) > 18 * 3600 { continue }
-            return true
+        let roots = hasSeparateHealthCache ? [healthCacheURL, rootURL] : [rootURL]
+        for base in roots {
+            let runs = base.appendingPathComponent(BulkheadContainerLayout.workoutsDirectory)
+            for offset in offsets {
+                let anchor = date.addingTimeInterval(Double(offset) * 86400)
+                let key = BulkheadHealthCodec.dayString(from: anchor, timeZone: .gmt)
+                let file = runs.appendingPathComponent("\(key)_\(Self.samplePrefix)0001.json")
+                guard let data = try? readData(from: file),
+                      let run = try? BulkheadHealthCodec.makeDecoder().decode(WorkoutDeltaRecord.self, from: data),
+                      Self.isSample(run), run.externalUUID.uuidString == Self.samplePrefix + "0001" else { continue }
+                if let generatedAt, abs(generatedAt.timeIntervalSince(run.start)) > 18 * 3600 { continue }
+                return true
+            }
         }
         return false
     }

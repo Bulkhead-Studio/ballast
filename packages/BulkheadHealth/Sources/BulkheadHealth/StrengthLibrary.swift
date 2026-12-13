@@ -19,15 +19,32 @@ public struct LiftVariant: Codable, Equatable, Identifiable, Sendable {
     public let kind: LiftEquipment
     public let measure: LiftMeasure
     public let aliases: [String]
+    public let primaryMuscles: [MuscleGroup]
+    public let secondaryMuscles: [MuscleGroup]
 
     public init(_ id: String, _ name: String, _ family: String, _ kind: LiftEquipment,
-                _ measure: LiftMeasure = .reps, aliases: [String] = []) {
+                _ measure: LiftMeasure = .reps, aliases: [String] = [],
+                primaryMuscles: [MuscleGroup] = [], secondaryMuscles: [MuscleGroup] = []) {
         self.id = id
         self.name = name
         self.family = family
         self.kind = kind
         self.measure = measure
         self.aliases = aliases
+        self.primaryMuscles = primaryMuscles
+        self.secondaryMuscles = secondaryMuscles
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        id = try c.decode(String.self, forKey: .id)
+        name = try c.decode(String.self, forKey: .name)
+        family = try c.decode(String.self, forKey: .family)
+        kind = try c.decode(LiftEquipment.self, forKey: .kind)
+        measure = try c.decode(LiftMeasure.self, forKey: .measure)
+        aliases = try c.decodeIfPresent([String].self, forKey: .aliases) ?? []
+        primaryMuscles = try c.decodeIfPresent([MuscleGroup].self, forKey: .primaryMuscles) ?? []
+        secondaryMuscles = try c.decodeIfPresent([MuscleGroup].self, forKey: .secondaryMuscles) ?? []
     }
 
     public func prescription(at station: GymStation? = nil) -> StrengthExercise {
@@ -107,35 +124,64 @@ public struct StrengthLibrary: Codable, Equatable, Sendable {
     public init() {}
 
     public static let standard: [LiftVariant] = [
-        .init("pushup", "Push-up", "Push", .bodyweight, aliases: ["pushup", "press up"]),
-        .init("bench.db", "Dumbbell bench press", "Push", .dumbbell, aliases: ["db bench", "flat press"]),
-        .init("squat.back", "Back squat", "Squat", .barbell, aliases: ["bb squat"]),
-        .init("pullup", "Pull-up", "Pull", .bodyweight, aliases: ["pullup"]),
-        .init("hinge.rdl", "Romanian deadlift", "Hinge", .barbell, aliases: ["RDL"]),
-        .init("row.db", "Single-arm row", "Pull", .dumbbell, .eachSide, aliases: ["db row"]),
-        .init("plank", "Plank", "Core", .bodyweight, .seconds),
-        .init("press.bar", "Overhead press", "Push", .barbell, aliases: ["OHP", "strict press"]),
-        .init("bench.bar", "Barbell bench press", "Push", .barbell, aliases: ["bb bench"]),
-        .init("bench.incline.db", "Incline bench press", "Push", .dumbbell, aliases: ["incline db bench"]),
-        .init("press.db", "Seated shoulder press", "Push", .dumbbell, aliases: ["db ohp"]),
-        .init("press.stack", "Chest press", "Push", .stack, aliases: ["machine press"]),
-        .init("row.bar", "Bent-over row", "Pull", .barbell, aliases: ["bb row"]),
-        .init("row.stack", "Seated cable row", "Pull", .stack),
-        .init("pulldown", "Lat pulldown", "Pull", .stack, aliases: ["pull down"]),
-        .init("pullup.assisted", "Assisted pull-up", "Pull", .assistance),
-        .init("dip.assisted", "Assisted dip", "Push", .assistance),
-        .init("curl.db", "Hammer curl", "Pull", .dumbbell),
-        .init("raise.db", "Lateral raise", "Push", .dumbbell),
-        .init("extension.stack", "Triceps pressdown", "Push", .stack, aliases: ["pushdown"]),
-        .init("squat.front", "Front squat", "Squat", .barbell),
-        .init("squat.split", "Split squat", "Squat", .dumbbell, .eachSide),
-        .init("lunge", "Reverse lunge", "Squat", .bodyweight, .eachSide),
-        .init("leg.press", "Leg press", "Squat", .stack),
-        .init("leg.curl", "Leg curl", "Hinge", .stack),
-        .init("hinge.deadlift", "Conventional deadlift", "Hinge", .barbell),
-        .init("hinge.db", "Dumbbell Romanian deadlift", "Hinge", .dumbbell, aliases: ["db rdl"]),
-        .init("bridge", "Glute bridge", "Hinge", .bodyweight),
-        .init("carry.db", "Farmer carry", "Core", .dumbbell, .seconds, aliases: ["farmer walk"])
+        .init("pushup", "Push-up", "Push", .bodyweight, aliases: ["pushup", "press up"],
+              primaryMuscles: [.chest], secondaryMuscles: [.frontDelts, .triceps, .core]),
+        .init("bench.db", "Dumbbell bench press", "Push", .dumbbell, aliases: ["db bench", "flat press"],
+              primaryMuscles: [.chest], secondaryMuscles: [.frontDelts, .triceps]),
+        .init("squat.back", "Back squat", "Squat", .barbell, aliases: ["bb squat"],
+              primaryMuscles: [.quads, .glutes], secondaryMuscles: [.adductors, .lowerBack, .core]),
+        .init("pullup", "Pull-up", "Pull", .bodyweight, aliases: ["pullup"],
+              primaryMuscles: [.lats, .upperBack], secondaryMuscles: [.biceps, .forearms, .rearDelts]),
+        .init("hinge.rdl", "Romanian deadlift", "Hinge", .barbell, aliases: ["RDL"],
+              primaryMuscles: [.hamstrings, .glutes], secondaryMuscles: [.lowerBack, .forearms]),
+        .init("row.db", "Single-arm row", "Pull", .dumbbell, .eachSide, aliases: ["db row"],
+              primaryMuscles: [.lats, .upperBack], secondaryMuscles: [.rearDelts, .biceps, .forearms]),
+        .init("plank", "Plank", "Core", .bodyweight, .seconds,
+              primaryMuscles: [.core], secondaryMuscles: [.frontDelts, .glutes]),
+        .init("press.bar", "Overhead press", "Push", .barbell, aliases: ["OHP", "strict press"],
+              primaryMuscles: [.frontDelts, .sideDelts], secondaryMuscles: [.triceps, .traps, .core]),
+        .init("bench.bar", "Barbell bench press", "Push", .barbell, aliases: ["bb bench"],
+              primaryMuscles: [.chest], secondaryMuscles: [.frontDelts, .triceps]),
+        .init("bench.incline.db", "Incline bench press", "Push", .dumbbell, aliases: ["incline db bench"],
+              primaryMuscles: [.chest, .frontDelts], secondaryMuscles: [.triceps]),
+        .init("press.db", "Seated shoulder press", "Push", .dumbbell, aliases: ["db ohp"],
+              primaryMuscles: [.frontDelts, .sideDelts], secondaryMuscles: [.triceps, .traps]),
+        .init("press.stack", "Chest press", "Push", .stack, aliases: ["machine press"],
+              primaryMuscles: [.chest], secondaryMuscles: [.frontDelts, .triceps]),
+        .init("row.bar", "Bent-over row", "Pull", .barbell, aliases: ["bb row"],
+              primaryMuscles: [.upperBack, .lats], secondaryMuscles: [.rearDelts, .biceps, .lowerBack, .forearms]),
+        .init("row.stack", "Seated cable row", "Pull", .stack,
+              primaryMuscles: [.upperBack, .lats], secondaryMuscles: [.rearDelts, .biceps, .forearms]),
+        .init("pulldown", "Lat pulldown", "Pull", .stack, aliases: ["pull down"],
+              primaryMuscles: [.lats], secondaryMuscles: [.upperBack, .biceps, .forearms]),
+        .init("pullup.assisted", "Assisted pull-up", "Pull", .assistance,
+              primaryMuscles: [.lats, .upperBack], secondaryMuscles: [.biceps, .forearms]),
+        .init("dip.assisted", "Assisted dip", "Push", .assistance,
+              primaryMuscles: [.chest, .triceps], secondaryMuscles: [.frontDelts]),
+        .init("curl.db", "Hammer curl", "Pull", .dumbbell,
+              primaryMuscles: [.biceps, .forearms], secondaryMuscles: []),
+        .init("raise.db", "Lateral raise", "Push", .dumbbell,
+              primaryMuscles: [.sideDelts], secondaryMuscles: [.traps]),
+        .init("extension.stack", "Triceps pressdown", "Push", .stack, aliases: ["pushdown"],
+              primaryMuscles: [.triceps], secondaryMuscles: []),
+        .init("squat.front", "Front squat", "Squat", .barbell,
+              primaryMuscles: [.quads], secondaryMuscles: [.glutes, .core, .upperBack]),
+        .init("squat.split", "Split squat", "Squat", .dumbbell, .eachSide,
+              primaryMuscles: [.quads, .glutes], secondaryMuscles: [.adductors, .hamstrings, .core]),
+        .init("lunge", "Reverse lunge", "Squat", .bodyweight, .eachSide,
+              primaryMuscles: [.quads, .glutes], secondaryMuscles: [.hamstrings, .adductors, .core]),
+        .init("leg.press", "Leg press", "Squat", .stack,
+              primaryMuscles: [.quads, .glutes], secondaryMuscles: [.adductors, .hamstrings]),
+        .init("leg.curl", "Leg curl", "Hinge", .stack,
+              primaryMuscles: [.hamstrings], secondaryMuscles: [.calves]),
+        .init("hinge.deadlift", "Conventional deadlift", "Hinge", .barbell,
+              primaryMuscles: [.hamstrings, .glutes, .lowerBack], secondaryMuscles: [.quads, .traps, .upperBack, .forearms]),
+        .init("hinge.db", "Dumbbell Romanian deadlift", "Hinge", .dumbbell, aliases: ["db rdl"],
+              primaryMuscles: [.hamstrings, .glutes], secondaryMuscles: [.lowerBack, .forearms]),
+        .init("bridge", "Glute bridge", "Hinge", .bodyweight,
+              primaryMuscles: [.glutes], secondaryMuscles: [.hamstrings, .core]),
+        .init("carry.db", "Farmer carry", "Core", .dumbbell, .seconds, aliases: ["farmer walk"],
+              primaryMuscles: [.forearms, .traps, .core], secondaryMuscles: [.glutes, .calves])
     ]
 
     public func variant(_ id: String?) -> LiftVariant? {
@@ -153,9 +199,11 @@ public struct StrengthLibrary: Codable, Equatable, Sendable {
         let available = Set(stations.filter { $0.gym == gym }.map(\.kind)).union([.bodyweight])
         let ranked = (Self.standard + custom).enumerated().compactMap { index, v -> (Int, Int, LiftVariant)? in
             let names = ([v.name] + v.aliases).map(key)
-            let text = (names + [key(v.family), v.kind.rawValue]).joined(separator: " ")
+            let muscles = (v.primaryMuscles + v.secondaryMuscles).flatMap { [$0.displayName, $0.rawValue] + $0.searchTokens }.map(key)
+            let text = (names + [key(v.family), v.kind.rawValue] + muscles).joined(separator: " ")
             guard words.split(separator: " ").allSatisfy({ text.contains($0) }) else { return nil }
             var score = names.contains(words) ? 1000 : 0
+            if !words.isEmpty && v.primaryMuscles.flatMap(\.searchTokens).map(key).contains(words) { score += 500 }
             if gym != nil && available.contains(v.kind) { score += 300 }
             if favorites.contains(v.id) { score += 100 }
             if let i = recent.firstIndex(of: v.id) { score += max(1, 60 - i) }
@@ -171,7 +219,11 @@ public struct StrengthLibrary: Codable, Equatable, Sendable {
         guard stations.count <= 256, custom.count <= 2048,
               Set(stations.map(\.id)).count == stations.count, Set(custom.map { $0.id.lowercased() }).count == custom.count,
               custom.allSatisfy({ UUID(uuidString: $0.id) != nil && valid($0.name) && valid($0.family)
-                  && $0.aliases.count <= 16 && $0.aliases.allSatisfy(valid) }),
+                  && $0.aliases.count <= 16 && $0.aliases.allSatisfy(valid)
+                  && $0.primaryMuscles.count <= 8 && $0.secondaryMuscles.count <= 12
+                  && Set($0.primaryMuscles).count == $0.primaryMuscles.count
+                  && Set($0.secondaryMuscles).count == $0.secondaryMuscles.count
+                  && Set($0.primaryMuscles).isDisjoint(with: Set($0.secondaryMuscles)) }),
               previous.custom.allSatisfy(custom.contains),
               favorites.allSatisfy({ variant($0) != nil }) else {
             throw TrainingError.invalid("library", "Check exercise names and identities.")

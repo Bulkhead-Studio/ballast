@@ -29,6 +29,8 @@ public enum BulkheadContainerLayout: Sendable {
     public static let medicationsSnapshotFilename = "snapshot.json"
     public static let syncStateDirectory = "sync"
     public static let syncStatusFilename = "status.json"
+    public static let derivedDirectory = "derived"
+    public static let workoutSupplementsDirectory = "training/supplements"
     public static let routinesDirectory = "strength/routines"
     public static let strengthLogsDirectory = "strength/logs"
     public static let cloudKitZoneName = "BallastBridgeZone"

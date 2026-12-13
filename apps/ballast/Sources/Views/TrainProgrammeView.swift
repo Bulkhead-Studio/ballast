@@ -79,6 +79,64 @@ struct TrainProgrammeView: View {
                     }.padding(.vertical, 3).contentShape(Rectangle())
                 }.buttonStyle(.plain)
             }
+            if state.features.strength {
+                let muscleReport = MuscleVolumeEngine.weeklyVolume(
+                    calendar: state.training,
+                    fromDay: current.start,
+                    throughDay: TrainWeek.shift(current.start, by: 6),
+                    programID: program.id
+                )
+                let muscles = Array(Set(muscleReport.planned.map(\.muscle) + muscleReport.performed.map(\.muscle)))
+                    .sorted { lhs, rhs in
+                        let lVal = max(muscleReport.performed.first { $0.muscle == lhs }?.effectiveSets ?? 0,
+                                       muscleReport.planned.first { $0.muscle == lhs }?.effectiveSets ?? 0)
+                        let rVal = max(muscleReport.performed.first { $0.muscle == rhs }?.effectiveSets ?? 0,
+                                       muscleReport.planned.first { $0.muscle == rhs }?.effectiveSets ?? 0)
+                        return lVal == rVal ? lhs.rawValue < rhs.rawValue : lVal > rVal
+                    }
+                if !muscles.isEmpty {
+                    let peak = max(1.0, muscles.map { m in
+                        max(muscleReport.performed.first { $0.muscle == m }?.effectiveSets ?? 0,
+                            muscleReport.planned.first { $0.muscle == m }?.effectiveSets ?? 0)
+                    }.max() ?? 1.0)
+                    Section {
+                        ForEach(muscles) { muscle in
+                            let done = muscleReport.performed.first { $0.muscle == muscle }?.effectiveSets ?? 0
+                            let plan = muscleReport.planned.first { $0.muscle == muscle }?.effectiveSets ?? 0
+                            VStack(alignment: .leading, spacing: 4) {
+                                HStack {
+                                    Text(muscle.displayName).font(.subheadline.weight(.medium))
+                                    Spacer()
+                                    Text("\(done.formatted(.number.precision(.fractionLength(0...1)))) / \(plan.formatted(.number.precision(.fractionLength(0...1)))) sets")
+                                        .font(.caption.monospacedDigit())
+                                        .foregroundStyle(.secondary)
+                                }
+                                GeometryReader { geo in
+                                    ZStack(alignment: .leading) {
+                                        Capsule().fill(Color.primary.opacity(0.08))
+                                        if plan > 0 {
+                                            Capsule()
+                                                .fill(BulkheadPalette.marineBrass.opacity(0.32))
+                                                .frame(width: max(4, geo.size.width * min(1, plan / peak)))
+                                        }
+                                        if done > 0 {
+                                            Capsule()
+                                                .fill(BulkheadPalette.gaugeEmerald)
+                                                .frame(width: max(4, geo.size.width * min(1, done / peak)))
+                                        }
+                                    }
+                                }
+                                .frame(height: 6)
+                            }
+                            .padding(.vertical, 2)
+                        }
+                    } header: {
+                        Text("Week \(week) Muscle Volume")
+                    } footer: {
+                        Text("Primary muscles count as 1 set; secondary muscles count as 0.5 sets. Warm-ups and skips are excluded.")
+                    }
+                }
+            }
         }
         if state.externalAgentsEnabled {
             Section {

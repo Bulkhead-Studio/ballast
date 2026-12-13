@@ -22,6 +22,7 @@ extension BallastMCPServer {
         case "get_cockpit_snapshot", "get_trends", "explain_recovery": return caps.contains(.recoveryRead)
         case "get_daily_summary": return !caps.isDisjoint(with: [.recoveryRead, .nutritionRead, .bodyRead])
         case "get_workouts": return caps.contains(.workoutsRead)
+        case "annotate_workout": return caps.isSuperset(of: [.workoutsRead, .trainingWrite])
         case "get_body_trends": return caps.contains(.bodyRead)
         case "get_medications": return caps.contains(.medicationsRead)
         case "get_ballast_config", "get_sync_status": return caps.contains(.settingsRead)

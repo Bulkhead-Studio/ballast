@@ -143,17 +143,20 @@ public extension HealthKitDataSource {
 public struct SyncRunOutcome: Equatable, Sendable {
     public let status: SyncStatusRecord
     public let syncedWorkouts: [WorkoutDeltaRecord]
+    public let deletedWorkoutIDs: [UUID]
     public let syncedDailySummaries: [DailyHealthSummary]
     public let deferredUntilUnlock: Bool
 
     public init(
         status: SyncStatusRecord,
         syncedWorkouts: [WorkoutDeltaRecord],
+        deletedWorkoutIDs: [UUID] = [],
         syncedDailySummaries: [DailyHealthSummary],
         deferredUntilUnlock: Bool
     ) {
         self.status = status
         self.syncedWorkouts = syncedWorkouts
+        self.deletedWorkoutIDs = deletedWorkoutIDs
         self.syncedDailySummaries = syncedDailySummaries
         self.deferredUntilUnlock = deferredUntilUnlock
     }
@@ -403,6 +406,38 @@ public actor HealthDeltaSyncEngine {
                                  preferBackgroundWebhook: preferBackgroundWebhook, now: now)
     }
 
+    /// Wipes the rebuildable Health cache and anchors, then performs a clean backfill from Apple Health
+    /// without replaying historical `.workoutSynced` / `.dailyUpdated` webhooks.
+    public func rebuildHealthCache(now: Date = Date()) async -> SyncRunOutcome {
+        do {
+            try await reserveRead()
+        } catch {
+            return SyncRunOutcome(
+                status: (try? containerStore.loadSyncStatus()) ?? SyncStatusRecord(),
+                syncedWorkouts: [],
+                syncedDailySummaries: [],
+                deferredUntilUnlock: pendingUnlockRetry
+            )
+        }
+        defer { finishSync() }
+        let features = selection(try? containerStore.loadConfig())
+        guard features.usesHealthSummary, dataSource.isHealthDataAvailable() else {
+            return SyncRunOutcome(
+                status: (try? containerStore.loadSyncStatus()) ?? SyncStatusRecord(),
+                syncedWorkouts: [],
+                syncedDailySummaries: [],
+                deferredUntilUnlock: false
+            )
+        }
+        try? anchorStore.clearAnchor(forKey: Self.workoutAnchorKey)
+        try? anchorStore.clearAnchor(forKey: features.workoutAnchor)
+        try? containerStore.clearLocalHealthCache()
+        return await performSync(dailyLookbackDays: Self.defaultInitialBackfillDays,
+                                 preferBackgroundWebhook: false,
+                                 suppressHistoricalSyncWebhooks: true,
+                                 now: now)
+    }
+
     // Only fill gaps on a cold launch. A partial read must never replace populated days
     // or erase the body archive. Full sync owns deletions, workout anchors and webhooks.
     public func recoverDailyReadings() async throws {
@@ -424,13 +459,15 @@ public actor HealthDeltaSyncEngine {
         }
     }
 
-    private func importWorkouts(features: BallastFeatures, now: Date) async throws -> [WorkoutDeltaRecord] {
-        guard features.training || features.recovery else { return [] }
+    private func importWorkouts(features: BallastFeatures, now: Date) async throws -> (added: [WorkoutDeltaRecord], deleted: [UUID]) {
+        guard features.training || features.recovery else { return ([], []) }
         let key = features.workoutAnchor
         let batch = try await dataSource.fetchWorkoutDeltas(anchorData: anchorStore.loadAnchorData(forKey: key))
         try checkSelection(features)
+        let deletedIDs = Set(batch.deletedExternalIDs)
         let workouts = batch.workouts.filter { workout in
-            features.recovery || WorkoutFinish(workout).map(features.allows) == true
+            !workout.matchesDeletionIDs(deletedIDs) &&
+            (features.recovery || WorkoutFinish(workout).map(features.allows) == true)
         }
         for workout in workouts {
             try checkSelection(features)
@@ -443,16 +480,28 @@ public actor HealthDeltaSyncEngine {
                 }
             }
         }
+        let removedExternalIDs: [UUID]
+        if !deletedIDs.isEmpty {
+            try checkSelection(features)
+            // INVARIANT: Propagate Apple Health deletions to cache AND calendar links before advancing the anchor.
+            removedExternalIDs = try containerStore.deleteWorkouts(matchingIDs: deletedIDs)
+            let reconcileIDs = deletedIDs.union(removedExternalIDs)
+            if let inboxProcessor, !reconcileIDs.isEmpty {
+                try await inboxProcessor.handleDeletedWorkouts(reconcileIDs, now: now)
+            }
+        } else {
+            removedExternalIDs = []
+        }
         try checkSelection(features)
         if let next = batch.nextAnchorData {
-            // INVARIANT: Commit the anchor only after every workout delta is atomically written.
+            // INVARIANT: Commit the anchor only after every workout delta and deletion is atomically applied.
             try anchorStore.saveAnchorData(next, forKey: key)
         }
         if features.training && workouts.contains(where: { $0.trainingPlanID != nil }) {
             // A secondary phone still owns its local Health anchor.
             _ = try? await inboxProcessor?.processInbox(now: now)
         }
-        return workouts
+        return (workouts, removedExternalIDs)
     }
 
     private func importDaily(features: BallastFeatures, config: BallastConfig?, days: Int?,
@@ -487,7 +536,12 @@ public actor HealthDeltaSyncEngine {
         return fresh
     }
 
-    private func performSync(dailyLookbackDays: Int?, preferBackgroundWebhook: Bool, now: Date) async -> SyncRunOutcome {
+    private func performSync(
+        dailyLookbackDays: Int?,
+        preferBackgroundWebhook: Bool,
+        suppressHistoricalSyncWebhooks: Bool = false,
+        now: Date
+    ) async -> SyncRunOutcome {
         let existingStatus = (try? containerStore.loadSyncStatus()) ?? SyncStatusRecord()
         do {
             let config = try containerStore.loadConfig()
@@ -500,7 +554,9 @@ public actor HealthDeltaSyncEngine {
             if features.training { _ = try? await inboxProcessor?.processInbox(now: now) }
             try checkSelection(features)
             guard dataSource.isHealthDataAvailable() else { throw HealthSyncError.healthKitUnavailable }
-            let workouts = try await importWorkouts(features: features, now: now)
+            let workoutDelta = try await importWorkouts(features: features, now: now)
+            let workouts = workoutDelta.added
+            let deletedWorkouts = workoutDelta.deleted
             try checkSelection(features)
             let dailySummaries = try await importDaily(features: features, config: config, days: dailyLookbackDays,
                                                        background: preferBackgroundWebhook, now: now)
@@ -515,7 +571,7 @@ public actor HealthDeltaSyncEngine {
             try checkSelection(features)
             pendingUnlockRetry = false
 
-            if let webhookDispatcher {
+            if let webhookDispatcher, !suppressHistoricalSyncWebhooks {
                 _ = await webhookDispatcher.flushQueue(now: now, preferBackground: preferBackgroundWebhook)
                 for workout in workouts {
                     try checkSelection(features)
@@ -542,6 +598,7 @@ public actor HealthDeltaSyncEngine {
             return SyncRunOutcome(
                 status: status,
                 syncedWorkouts: workouts,
+                deletedWorkoutIDs: deletedWorkouts,
                 syncedDailySummaries: dailySummaries,
                 deferredUntilUnlock: false
             )
@@ -765,9 +822,17 @@ public final class LiveHealthKitDataSource: HealthKitDataSource, @unchecked Send
             records.append(mapWorkout(workout, features: selected, effortOverride: effortOverrides[workout.uuid], trainingPlanID: planID))
         }
         let archivedAnchor = try NSKeyedArchiver.archivedData(withRootObject: nextAnchor, requiringSecureCoding: true)
+        var deletedIDs = Set<UUID>()
+        for item in deleted {
+            deletedIDs.insert(item.uuid)
+            if let rawExt = item.metadata?[HKMetadataKeyExternalUUID] as? String,
+               let parsedExt = UUID(uuidString: rawExt) {
+                deletedIDs.insert(parsedExt)
+            }
+        }
         return WorkoutDeltaBatch(
             workouts: records,
-            deletedExternalIDs: deleted.map(\.uuid),
+            deletedExternalIDs: deletedIDs.sorted { $0.uuidString < $1.uuidString },
             nextAnchorData: archivedAnchor
         )
     }
@@ -1182,8 +1247,19 @@ public final class LiveHealthKitDataSource: HealthKitDataSource, @unchecked Send
             )
         }
 
+        let cyclingPower = HKQuantityType.quantityType(forIdentifier: .cyclingPower)
+            .flatMap { workout.statistics(for: $0)?.averageQuantity()?.doubleValue(for: .watt()) }
+        let cyclingSpeed = HKQuantityType.quantityType(forIdentifier: .cyclingSpeed)
+            .flatMap { workout.statistics(for: $0)?.averageQuantity()?.doubleValue(for: HKUnit.meter().unitDivided(by: .second())) }
+        let cyclingCadence = HKQuantityType.quantityType(forIdentifier: .cyclingCadence)
+            .flatMap { workout.statistics(for: $0)?.averageQuantity()?.doubleValue(for: HKUnit.count().unitDivided(by: .minute())) }
+        let swimmingStrokes = HKQuantityType.quantityType(forIdentifier: .swimmingStrokeCount)
+            .flatMap { workout.statistics(for: $0)?.sumQuantity()?.doubleValue(for: .count()) }
+        let elevationAscended = (metadata[HKMetadataKeyElevationAscended] as? HKQuantity)?.doubleValue(for: .meter())
+
         return WorkoutDeltaRecord(
             externalUUID: externalUUID,
+            healthKitUUID: workout.uuid,
             activityType: HealthActivityTypeMapper.canonicalName(for: workout.workoutActivityType),
             brandName: brandName,
             isIndoor: isIndoor,
@@ -1204,6 +1280,11 @@ public final class LiveHealthKitDataSource: HealthKitDataSource, @unchecked Send
             runningStrideLengthMeters: strideLength,
             runningGroundContactTimeMs: groundContact,
             runningVerticalOscillationCm: vertOsc,
+            cyclingPowerAvgWatts: cyclingPower,
+            cyclingSpeedAvgMetersPerSecond: cyclingSpeed,
+            cyclingCadenceRPM: cyclingCadence,
+            swimmingStrokeCount: swimmingStrokes,
+            elevationAscendedMeters: elevationAscended,
             sourceName: workout.sourceRevision.source.name,
             segments: segments,
             events: events,

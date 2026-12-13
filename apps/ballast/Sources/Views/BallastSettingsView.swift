@@ -75,9 +75,13 @@ struct BallastSettingsView: View {
                     }
                 }
                 if state.features.usesHealthSummary {
-                    Section("Apple Health") {
+                    Section {
                         Button("Reconnect Apple Health", systemImage: "heart.fill") {
                             Task { await state.syncNow(requestAccess: true) }
+                        }
+                        .disabled(state.isSyncing)
+                        Button("Rebuild Health Cache", systemImage: "arrow.triangle.2.circlepath") {
+                            Task { await state.rebuildHealthCache() }
                         }
                         .disabled(state.isSyncing)
                         if state.features.recovery {
@@ -85,6 +89,10 @@ struct BallastSettingsView: View {
                                 Task { await state.authorizeMedicationsContext() }
                             }
                         }
+                    } header: {
+                        Text("Apple Health")
+                    } footer: {
+                        Text("Apple Health is the source of truth. Rebuilding refreshes this iPhone’s local cache without touching your programmes, sets or notes.")
                     }
                 }
             }
@@ -126,6 +134,12 @@ private struct IntelligenceSettings: View {
                 if state.externalAgentsEnabled {
                     NavigationLink("Agents") { AgentAccessView(state: state) }
                     if state.features.training { NavigationLink("Change Status Access") { ChangeStatusAccessView(state: state) } }
+                    if state.features.usesHealthSummary {
+                        Toggle("Mirror Health to Mac", isOn: Binding(
+                            get: { state.config.scopes.macHealthBridge },
+                            set: { v in Task { await state.updateConfig(.init(macHealthBridgeScope: v)) } }
+                        ))
+                    }
                 }
                 if state.features.strength {
                     Toggle("Share Strength Log & Gyms", isOn: Binding(
@@ -136,7 +150,7 @@ private struct IntelligenceSettings: View {
             }
         } footer: {
             if state.config.aiEnabled {
-                Text("Turn off AI to stop the assistant and external agents. Turning access back on restores unexpired permissions for the same provider. Mac changes take effect after sync.")
+                Text("Turn off AI to stop the assistant and external agents. Apple Health stays on this iPhone unless Mirror Health to Mac is turned on for a paired Mac agent. Turning access off removes mirrored Health snapshots from iCloud.")
             } else {
                 Text("All coaching and agent tools are off. Manual logging and calculations still work.")
             }

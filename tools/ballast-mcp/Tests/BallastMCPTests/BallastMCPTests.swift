@@ -40,6 +40,7 @@ private func callMCP(_ server: BallastMCPServer, _ payload: String) async throws
         "explain_recovery",
         "get_trends",
         "get_workouts",
+        "annotate_workout",
         "get_daily_summary",
         "get_medications",
         "request_ballast_sync",

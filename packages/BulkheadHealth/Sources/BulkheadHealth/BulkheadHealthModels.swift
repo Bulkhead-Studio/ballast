@@ -124,6 +124,8 @@ public struct WorkoutDeltaRecord: Codable, Equatable, Identifiable, Sendable {
 
     public let schemaVersion: Int
     public let externalUUID: UUID
+    /// Original HealthKit sample UUID when distinct from `HKMetadataKeyExternalUUID`.
+    public let healthKitUUID: UUID?
     public let activityType: String
     public let brandName: String?
     public let isIndoor: Bool?
@@ -144,6 +146,11 @@ public struct WorkoutDeltaRecord: Codable, Equatable, Identifiable, Sendable {
     public let runningStrideLengthMeters: Double?
     public let runningGroundContactTimeMs: Double?
     public let runningVerticalOscillationCm: Double?
+    public let cyclingPowerAvgWatts: Double?
+    public let cyclingSpeedAvgMetersPerSecond: Double?
+    public let cyclingCadenceRPM: Double?
+    public let swimmingStrokeCount: Double?
+    public let elevationAscendedMeters: Double?
     public let sourceName: String?
     public let segments: [WorkoutSegmentRecord]
     public let events: [WorkoutEventRecord]
@@ -152,6 +159,7 @@ public struct WorkoutDeltaRecord: Codable, Equatable, Identifiable, Sendable {
     public init(
         schemaVersion: Int = BulkheadContainerLayout.schemaVersion,
         externalUUID: UUID,
+        healthKitUUID: UUID? = nil,
         activityType: String,
         brandName: String? = nil,
         isIndoor: Bool? = nil,
@@ -172,6 +180,11 @@ public struct WorkoutDeltaRecord: Codable, Equatable, Identifiable, Sendable {
         runningStrideLengthMeters: Double? = nil,
         runningGroundContactTimeMs: Double? = nil,
         runningVerticalOscillationCm: Double? = nil,
+        cyclingPowerAvgWatts: Double? = nil,
+        cyclingSpeedAvgMetersPerSecond: Double? = nil,
+        cyclingCadenceRPM: Double? = nil,
+        swimmingStrokeCount: Double? = nil,
+        elevationAscendedMeters: Double? = nil,
         sourceName: String? = nil,
         segments: [WorkoutSegmentRecord] = [],
         events: [WorkoutEventRecord] = [],
@@ -179,6 +192,7 @@ public struct WorkoutDeltaRecord: Codable, Equatable, Identifiable, Sendable {
     ) {
         self.schemaVersion = schemaVersion
         self.externalUUID = externalUUID
+        self.healthKitUUID = healthKitUUID
         self.activityType = activityType
         self.brandName = brandName
         self.isIndoor = isIndoor
@@ -199,6 +213,11 @@ public struct WorkoutDeltaRecord: Codable, Equatable, Identifiable, Sendable {
         self.runningStrideLengthMeters = runningStrideLengthMeters
         self.runningGroundContactTimeMs = runningGroundContactTimeMs
         self.runningVerticalOscillationCm = runningVerticalOscillationCm
+        self.cyclingPowerAvgWatts = cyclingPowerAvgWatts
+        self.cyclingSpeedAvgMetersPerSecond = cyclingSpeedAvgMetersPerSecond
+        self.cyclingCadenceRPM = cyclingCadenceRPM
+        self.swimmingStrokeCount = swimmingStrokeCount
+        self.elevationAscendedMeters = elevationAscendedMeters
         self.sourceName = sourceName
         self.segments = segments
         self.events = events
@@ -209,6 +228,7 @@ public struct WorkoutDeltaRecord: Codable, Equatable, Identifiable, Sendable {
         let c = try decoder.container(keyedBy: CodingKeys.self)
         schemaVersion = try c.decodeIfPresent(Int.self, forKey: .schemaVersion) ?? BulkheadContainerLayout.schemaVersion
         externalUUID = try c.decode(UUID.self, forKey: .externalUUID)
+        healthKitUUID = try c.decodeIfPresent(UUID.self, forKey: .healthKitUUID)
         activityType = try c.decode(String.self, forKey: .activityType)
         brandName = try c.decodeIfPresent(String.self, forKey: .brandName)
         isIndoor = try c.decodeIfPresent(Bool.self, forKey: .isIndoor)
@@ -229,6 +249,11 @@ public struct WorkoutDeltaRecord: Codable, Equatable, Identifiable, Sendable {
         runningStrideLengthMeters = try c.decodeIfPresent(Double.self, forKey: .runningStrideLengthMeters)
         runningGroundContactTimeMs = try c.decodeIfPresent(Double.self, forKey: .runningGroundContactTimeMs)
         runningVerticalOscillationCm = try c.decodeIfPresent(Double.self, forKey: .runningVerticalOscillationCm)
+        cyclingPowerAvgWatts = try c.decodeIfPresent(Double.self, forKey: .cyclingPowerAvgWatts)
+        cyclingSpeedAvgMetersPerSecond = try c.decodeIfPresent(Double.self, forKey: .cyclingSpeedAvgMetersPerSecond)
+        cyclingCadenceRPM = try c.decodeIfPresent(Double.self, forKey: .cyclingCadenceRPM)
+        swimmingStrokeCount = try c.decodeIfPresent(Double.self, forKey: .swimmingStrokeCount)
+        elevationAscendedMeters = try c.decodeIfPresent(Double.self, forKey: .elevationAscendedMeters)
         sourceName = try c.decodeIfPresent(String.self, forKey: .sourceName)
         segments = try c.decodeIfPresent([WorkoutSegmentRecord].self, forKey: .segments) ?? []
         events = try c.decodeIfPresent([WorkoutEventRecord].self, forKey: .events) ?? []
@@ -238,6 +263,10 @@ public struct WorkoutDeltaRecord: Codable, Equatable, Identifiable, Sendable {
     public var paceSecondsPerKilometer: Double? {
         guard let distanceMeters, distanceMeters > 0, durationSeconds > 0 else { return nil }
         return durationSeconds / (distanceMeters / 1000.0)
+    }
+
+    public func matchesDeletionIDs(_ ids: Set<UUID>) -> Bool {
+        ids.contains(externalUUID) || (healthKitUUID.map { ids.contains($0) } ?? false)
     }
 }
 

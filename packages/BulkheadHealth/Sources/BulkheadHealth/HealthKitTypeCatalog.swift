@@ -163,6 +163,9 @@ public enum HealthActivityTypeMapper: Sendable {
         case .swimming: return "swimming"
         case .hiking: return "hiking"
         case .yoga: return "yoga"
+        case .pilates: return "pilates"
+        case .flexibility: return "flexibility"
+        case .mindAndBody: return "mind_and_body"
         case .functionalStrengthTraining: return "functional_strength"
         case .traditionalStrengthTraining: return "strength_training"
         case .highIntensityIntervalTraining: return "hiit"
@@ -173,7 +176,29 @@ public enum HealthActivityTypeMapper: Sendable {
         case .mixedCardio: return "mixed_cardio"
         case .coreTraining: return "core_training"
         case .cooldown: return "cooldown"
+        case .climbing: return "climbing"
+        case .tennis: return "tennis"
+        case .pickleball: return "pickleball"
+        case .racquetball: return "racquetball"
+        case .squash: return "squash"
+        case .badminton: return "badminton"
+        case .tableTennis: return "table_tennis"
+        case .soccer: return "soccer"
+        case .basketball: return "basketball"
+        case .volleyball: return "volleyball"
+        case .golf: return "golf"
+        case .boxing: return "boxing"
+        case .martialArts: return "martial_arts"
+        case .kickboxing: return "kickboxing"
+        case .jumpRope: return "jump_rope"
         case .cardioDance, .socialDance: return "dance"
+        case .downhillSkiing: return "downhill_skiing"
+        case .crossCountrySkiing: return "cross_country_skiing"
+        case .snowboarding: return "snowboarding"
+        case .skatingSports: return "skating"
+        case .surfingSports: return "surfing"
+        case .paddleSports: return "paddle_sports"
+        case .swimBikeRun: return "triathlon"
         default: return "other"
         }
     }
@@ -186,6 +211,9 @@ public enum HealthActivityTypeMapper: Sendable {
         case "swimming", "swim": return .swimming
         case "hiking", "hike": return .hiking
         case "yoga": return .yoga
+        case "pilates": return .pilates
+        case "flexibility": return .flexibility
+        case "mind_and_body": return .mindAndBody
         case "functional_strength", "functionalstrength": return .functionalStrengthTraining
         case "strength_training", "strength", "traditional_strength": return .traditionalStrengthTraining
         case "hiit", "high_intensity_interval_training": return .highIntensityIntervalTraining
@@ -196,7 +224,29 @@ public enum HealthActivityTypeMapper: Sendable {
         case "mixed_cardio": return .mixedCardio
         case "core_training", "core": return .coreTraining
         case "cooldown": return .cooldown
+        case "climbing": return .climbing
+        case "tennis": return .tennis
+        case "pickleball": return .pickleball
+        case "racquetball": return .racquetball
+        case "squash": return .squash
+        case "badminton": return .badminton
+        case "table_tennis": return .tableTennis
+        case "soccer": return .soccer
+        case "basketball": return .basketball
+        case "volleyball": return .volleyball
+        case "golf": return .golf
+        case "boxing": return .boxing
+        case "martial_arts": return .martialArts
+        case "kickboxing": return .kickboxing
+        case "jump_rope": return .jumpRope
         case "dance", "cardio_dance": return .cardioDance
+        case "downhill_skiing", "skiing": return .downhillSkiing
+        case "cross_country_skiing": return .crossCountrySkiing
+        case "snowboarding": return .snowboarding
+        case "skating": return .skatingSports
+        case "surfing": return .surfingSports
+        case "paddle_sports": return .paddleSports
+        case "triathlon", "multisport": return .swimBikeRun
         case "other": return .other
         default: return nil
         }
@@ -234,6 +284,16 @@ public enum HealthActivityTypeMapper: Sendable {
             return HKQuantityType.quantityType(forIdentifier: .distanceCycling)
         case .swimming:
             return HKQuantityType.quantityType(forIdentifier: .distanceSwimming)
+        case .downhillSkiing, .snowboarding:
+            return HKQuantityType.quantityType(forIdentifier: .distanceDownhillSnowSports)
+        case .crossCountrySkiing:
+            return HKQuantityType.quantityType(forIdentifier: .distanceCrossCountrySkiing)
+        case .rowing:
+            return HKQuantityType.quantityType(forIdentifier: .distanceRowing)
+        case .paddleSports:
+            return HKQuantityType.quantityType(forIdentifier: .distancePaddleSports)
+        case .skatingSports:
+            return HKQuantityType.quantityType(forIdentifier: .distanceSkatingSports)
         default:
             return HKQuantityType.quantityType(forIdentifier: .distanceWalkingRunning)
         }
@@ -272,6 +332,15 @@ public enum BallastHealthKitPermissions: Sendable {
         }
         if let swimmingDist = HKQuantityType.quantityType(forIdentifier: .distanceSwimming) {
             types.insert(swimmingDist)
+        }
+        for id: HKQuantityTypeIdentifier in [
+            .cyclingPower, .cyclingSpeed, .cyclingCadence, .swimmingStrokeCount,
+            .distanceDownhillSnowSports, .distanceRowing, .distancePaddleSports,
+            .distanceCrossCountrySkiing, .distanceSkatingSports
+        ] {
+            if let qt = HKQuantityType.quantityType(forIdentifier: id) {
+                types.insert(qt)
+            }
         }
         types.insert(HKSeriesType.heartbeat())
         if let sleepType = HKObjectType.categoryType(forIdentifier: .sleepAnalysis) {

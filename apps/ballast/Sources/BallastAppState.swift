@@ -6,6 +6,7 @@
 
 import Foundation
 import Observation
+import Synchronization
 import UIKit
 import WorkoutKit
 import BulkheadCore
@@ -65,6 +66,7 @@ final class BallastAppState {
     var morningBrief: BallastMorningBrief?
     var syncStatus: SyncStatusRecord = SyncStatusRecord()
     var recentWorkouts: [WorkoutDeltaRecord] = []
+    var workoutSupplements: [UUID: WorkoutSupplement] = [:]
     var healthNutrition: NutritionSummary?
     private(set) var hrvHistory: [Double?] = []
     private(set) var restingHistory: [Double?] = []
@@ -122,7 +124,17 @@ final class BallastAppState {
     var lastPingSucceeded: Bool?
     var isPinging = false
 
+    private final class MirrorGate: Sendable {
+        private let state = Mutex(false)
+        var isEnabled: Bool {
+            get { state.withLock { $0 } }
+            set { state.withLock { $0 = newValue } }
+        }
+    }
+
     // Backing services
+    private let mirrorHealthGate = MirrorGate()
+    private var bridgeTask: Task<Void, Never>?
     private let containerStore: CoordinatedContainerFileStore
     let commandRouter: BallastCommandRouter
     let chatGPT = ChatGPTClient()
@@ -143,16 +155,27 @@ final class BallastAppState {
         return CoordinatedContainerFileStore.resolveDefaultContainerURL(ubiquityContainerIdentifier: "iCloud.\(bundleID)")
     }
 
-    init(resolved: (url: URL, isICloudBacked: Bool) = BallastAppState.resolveStorage()) {
+    init(
+        resolved: (url: URL, isICloudBacked: Bool) = BallastAppState.resolveStorage(),
+        healthCacheURL: URL? = nil
+    ) {
         let bundleID = Bundle.main.bundleIdentifier ?? "studio.bulkhead.dev.ballast"
         let ubiquityID = "iCloud.\(bundleID)"
         self.containerURL = resolved.url
         self.isICloudContainer = resolved.isICloudBacked
-        self.containerStore = CoordinatedContainerFileStore(rootURL: resolved.url)
 
         let appSupport = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first
             ?? FileManager.default.temporaryDirectory
         let localDir = appSupport.appendingPathComponent("BallastLocalState", isDirectory: true)
+        let resolvedHealthCache: URL? = healthCacheURL ?? (
+            resolved.isICloudBacked ? appSupport.appendingPathComponent("BallastHealthCache", isDirectory: true) : nil
+        )
+        let gate = self.mirrorHealthGate
+        self.containerStore = CoordinatedContainerFileStore(
+            rootURL: resolved.url,
+            healthCacheURL: resolvedHealthCache,
+            mirrorHealthToContainer: { gate.isEnabled }
+        )
         self.anchorStore = FileAnchorStore(directoryURL: localDir.appendingPathComponent("anchors", isDirectory: true))
         self.keychain = SecurityKeychainStore(service: bundleID)
 
@@ -192,9 +215,14 @@ final class BallastAppState {
         guard !didBootstrap else { return }
         didBootstrap = true
         let router = commandRouter
+        let store = containerStore
         if let stored = await Task.detached(priority: .userInitiated, operation: { try? router.getConfig() }).value {
             config = stored
         }
+        syncHealthBridgeGate(config)
+        await Task.detached(priority: .utility) {
+            try? store.migrateLegacyHealthCacheIfNeeded()
+        }.value
         if let data = UserDefaults.standard.data(forKey: "ballast.features"),
            let local = try? JSONDecoder().decode(BallastFeatures.self, from: data), local.active {
             features = local
@@ -333,11 +361,17 @@ final class BallastAppState {
         let router = commandRouter
         let startingConfig = config
         if let current = await Task.detached(priority: .userInitiated, operation: { try? router.getConfig() }).value, config == startingConfig {
+            let previousMirror = mirrorHealthGate.isEnabled
             if !current.scopes.privateWebhooks && config.scopes.privateWebhooks {
                 webhookEnabled = false
                 await webhookDispatcher.updateConfiguration(.init())
             }
             if config != current { config = current }
+            syncHealthBridgeGate(current)
+            let nextMirror = mirrorHealthGate.isEnabled
+            if previousMirror && !nextMirror {
+                scheduleHealthBridgeTransition(mirror: false)
+            }
         }
         if features.scale { await ScaleRuntime.becameActive() }
         if features.nutrition == .points { NutritionRuntime.reconcile() }
@@ -452,7 +486,8 @@ final class BallastAppState {
         } else if let err = outcome.status.lastError {
             statusMessage = err
         } else {
-            statusMessage = "Synced \(outcome.syncedWorkouts.count) new workouts · \(outcome.syncedDailySummaries.count) days"
+            let deletedNote = outcome.deletedWorkoutIDs.isEmpty ? "" : " · \(outcome.deletedWorkoutIDs.count) removed"
+            statusMessage = "Synced \(outcome.syncedWorkouts.count) new workouts\(deletedNote) · \(outcome.syncedDailySummaries.count) days"
         }
         await refreshAfterSync()
         if features.recovery && !hasDailyData && !outcome.deferredUntilUnlock && outcome.status.lastError == nil {
@@ -461,11 +496,61 @@ final class BallastAppState {
         pendingWebhookCount = await webhookDispatcher.pendingDeliveries().count
     }
 
+    func rebuildHealthCache() async {
+        guard features.usesHealthSummary, !isSyncing else { return }
+        isSyncing = true
+        defer { isSyncing = false }
+        healthError = nil
+        let outcome = await syncEngine.rebuildHealthCache()
+        recordHealthResult(outcome)
+        syncFeedbackTick += 1
+        if outcome.deferredUntilUnlock {
+            statusMessage = "iPhone locked — queued rebuild on unlock"
+        } else if let err = outcome.status.lastError {
+            statusMessage = err
+        } else {
+            statusMessage = "Rebuilt cache: \(outcome.syncedWorkouts.count) workouts · \(outcome.syncedDailySummaries.count) days"
+        }
+        await refreshAfterSync()
+    }
+
+    func saveWorkoutSupplement(_ supplement: WorkoutSupplement) async throws {
+        let router = commandRouter
+        let saved = try await Task.detached(priority: .userInitiated) {
+            try router.saveWorkoutSupplement(supplement)
+        }.value
+        workoutSupplements[supplement.workoutID] = saved
+    }
+
+    private func syncHealthBridgeGate(_ cfg: BallastConfig) {
+        mirrorHealthGate.isEnabled = cfg.scopes.ballastMCP && cfg.scopes.macHealthBridge
+    }
+
+    private func scheduleHealthBridgeTransition(mirror: Bool) {
+        let store = containerStore
+        let prior = bridgeTask
+        bridgeTask = Task.detached(priority: .utility) {
+            await prior?.value
+            if mirror {
+                try? store.mirrorHealthCacheToContainer()
+            } else {
+                try? store.purgeMirroredHealthCache()
+            }
+        }
+    }
+
     func updateConfig(_ patch: BallastConfigPatch) async {
         do {
             let previousMode = config.aiMode
+            let previousMirror = mirrorHealthGate.isEnabled
             let updated = try commandRouter.updateConfig(patch)
             config = updated
+            syncHealthBridgeGate(updated)
+            let nextMirror = mirrorHealthGate.isEnabled
+            if previousMirror != nextMirror {
+                scheduleHealthBridgeTransition(mirror: nextMirror)
+                await bridgeTask?.value
+            }
             if previousMode != updated.aiMode { await setReviewEnabled(false) }
             NutritionRuntime.setEnabled(features.nutrition == .points, agentsEnabled: config.aiEnabled)
             if !updated.scopes.privateWebhooks {
@@ -813,18 +898,29 @@ final class BallastAppState {
             let loadedConfig = try? router.getConfig()
             let result = Result { try selected.recovery ? router.todayData(includeGram: selected.nutrition == .points) : nil }
             let today = try? result.get()
-            let workouts = selected.training
+            let workouts = (selected.training || selected.recovery)
                 ? (today?.recent ?? (try? store.loadWorkouts(since: nil, activityType: nil, limit: 25)) ?? [])
                 : []
+            let supplements = (selected.training || selected.recovery)
+                ? ((try? router.workoutSupplements()) ?? [:])
+                : [:]
             let nutrition = selected.nutrition == .health
                 ? (today?.cockpit.nutrition ?? (try? store.loadDailySummaries(days: 1, exactDay: nil).first?.nutrition))
                 : nil
-            return (status, loadedConfig, workouts, result, nutrition)
+            return (status, loadedConfig, workouts, result, nutrition, supplements)
         }.value
         guard read == snapshotRead, selected == features else { return }
         syncStatus = snapshot.0
-        if let current = snapshot.1, config == startingConfig, config != current { config = current }
+        if let current = snapshot.1, config == startingConfig {
+            let previousMirror = mirrorHealthGate.isEnabled
+            if config != current { config = current }
+            syncHealthBridgeGate(current)
+            if previousMirror && !mirrorHealthGate.isEnabled {
+                scheduleHealthBridgeTransition(mirror: false)
+            }
+        }
         if recentWorkouts != snapshot.2 { recentWorkouts = snapshot.2 }
+        if workoutSupplements != snapshot.5 { workoutSupplements = snapshot.5 }
         healthNutrition = snapshot.4
         switch snapshot.3 {
         case .success(let today):

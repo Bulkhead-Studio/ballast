@@ -44,7 +44,7 @@ struct ExercisePicker: View {
             .contentMargins(.horizontal, 20, for: .scrollContent)
             .navigationTitle(canCreate ? "Exercises" : "Swap Remaining Sets")
             .navigationBarTitleDisplayMode(.inline)
-            .searchable(text: $query, prompt: "Name, alias or equipment")
+            .searchable(text: $query, prompt: "Name, muscle, alias or equipment")
             .toolbar {
                 ToolbarItem(placement: .cancellationAction) { Button("Cancel") { dismiss() } }
                 ToolbarItem(placement: .primaryAction) {
@@ -218,6 +218,8 @@ private struct NewVariant: View {
     @State private var equipment = LiftEquipment.bodyweight
     @State private var measure = LiftMeasure.reps
     @State private var alias = ""
+    @State private var primaryMuscle: MuscleGroup? = nil
+    @State private var secondaryMuscle: MuscleGroup? = nil
 
     var body: some View {
         NavigationStack {
@@ -232,13 +234,29 @@ private struct NewVariant: View {
                     Text("Each side").tag(LiftMeasure.eachSide)
                     Text("Seconds").tag(LiftMeasure.seconds)
                 }
+                Section("Muscles") {
+                    Picker("Primary Muscle", selection: $primaryMuscle) {
+                        Text("None").tag(MuscleGroup?.none)
+                        ForEach(MuscleGroup.allCases) { Text($0.displayName).tag(Optional($0)) }
+                    }
+                    .onChange(of: primaryMuscle) { _, next in
+                        if next != nil && next == secondaryMuscle { secondaryMuscle = nil }
+                    }
+                    Picker("Secondary Muscle", selection: $secondaryMuscle) {
+                        Text("None").tag(MuscleGroup?.none)
+                        ForEach(MuscleGroup.allCases.filter { $0 != primaryMuscle }) { Text($0.displayName).tag(Optional($0)) }
+                    }
+                }
             }
             .navigationTitle("Custom Exercise")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
                 Button("Add") {
+                    let primary = primaryMuscle.map { [$0] } ?? []
+                    let secondary = secondaryMuscle.flatMap { $0 == primaryMuscle ? nil : [$0] } ?? []
                     let v = LiftVariant(UUID().uuidString, name.trimmingCharacters(in: .whitespacesAndNewlines),
-                                        "Other", equipment, measure, aliases: alias.isEmpty ? [] : [alias])
+                                        "Other", equipment, measure, aliases: alias.isEmpty ? [] : [alias],
+                                        primaryMuscles: primary, secondaryMuscles: secondary)
                     dismiss()
                     save(v)
                 }

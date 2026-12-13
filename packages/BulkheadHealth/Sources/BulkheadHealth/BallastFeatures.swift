@@ -31,8 +31,9 @@ public struct BallastFeatures: Codable, Equatable, Sendable {
     }
 
     public func includes(_ workout: WorkoutDeltaRecord) -> Bool {
-        guard let finish = WorkoutFinish(workout) else { return false }
-        return allows(finish)
+        if WorkoutActivityCatalog.isStrength(workout.activityType) { return strength }
+        if WorkoutActivityCatalog.isRunning(workout.activityType) { return running }
+        return recovery
     }
 
     public var training: Bool { strength || running }
@@ -64,7 +65,8 @@ extension AgentGrant {
         guard let features = config.features else { return result }
         if !features.recovery { result.capabilities.subtract([.recoveryRead, .medicationsRead, .journalRead, .journalWrite, .settingsWrite]) }
         if !features.usesHealthSummary { result.capabilities.remove(.sync) }
-        if !features.training { result.capabilities.subtract([.trainingRead, .trainingWrite, .workoutsRead]) }
+        if !features.training { result.capabilities.subtract([.trainingRead, .trainingWrite]) }
+        if !features.training && !features.recovery { result.capabilities.remove(.workoutsRead) }
         if !features.strength { result.capabilities.remove(.strengthRead) }
         if !features.scale && !features.recovery { result.capabilities.remove(.bodyRead) }
         if features.nutrition != .points { result.capabilities.remove(.nutritionWrite) }

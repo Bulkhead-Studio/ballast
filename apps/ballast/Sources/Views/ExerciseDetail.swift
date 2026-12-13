@@ -68,6 +68,15 @@ struct ExerciseDetail: View {
                 .listRowInsets(EdgeInsets(top: 12, leading: 12, bottom: 12, trailing: 12))
                 if let variant = library.variant(id) {
                     LabeledContent(variant.kind.rawValue.capitalized, value: tracking(variant))
+                    if !variant.primaryMuscles.isEmpty {
+                        LabeledContent("Primary Muscles", value: variant.primaryMuscles.map(\.displayName).joined(separator: ", "))
+                    }
+                    if !variant.secondaryMuscles.isEmpty {
+                        LabeledContent("Secondary", value: variant.secondaryMuscles.map(\.displayName).joined(separator: ", "))
+                    }
+                }
+                if let bestOneRM = bestEstimatedOneRM(sessions) {
+                    LabeledContent("Est. 1RM", value: "\(bestOneRM.formatted(.number.precision(.fractionLength(0...1)))) \(exercise.unit)")
                 }
                 if let station = library.station(exercise.stationID) {
                     LabeledContent(station.gym, value: station.name)
@@ -122,6 +131,21 @@ struct ExerciseDetail: View {
         var parts = [exercise.basis(library), variant.measure == .seconds ? "seconds" : "reps"]
         if variant.measure == .eachSide { parts.append("per side") }
         return parts.filter { !$0.isEmpty }.joined(separator: " · ")
+    }
+
+    private func bestEstimatedOneRM(_ sessions: [[LiftRow]]) -> Double? {
+        guard let variant = library.variant(id),
+              variant.kind != .bodyweight,
+              variant.kind != .assistance,
+              variant.measure != .seconds else { return nil }
+        return sessions.flatMap { $0 }
+            .compactMap(\.performance)
+            .flatMap(\.segments)
+            .compactMap { seg -> Double? in
+                guard let load = seg.load else { return nil }
+                return MuscleVolumeEngine.estimatedOneRM(load: load, reps: seg.count)
+            }
+            .max()
     }
 
     private struct Sample: Identifiable {

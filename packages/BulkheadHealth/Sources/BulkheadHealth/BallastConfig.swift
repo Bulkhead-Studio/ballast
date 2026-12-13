@@ -27,6 +27,7 @@ public struct BallastScopes: Codable, Equatable, Sendable {
     public var journal: Bool
     public var strength: Bool
     public var ballastMCP: Bool
+    public var macHealthBridge: Bool
     public var privateWebhooks: Bool
     public var healthspan: Bool
 
@@ -34,12 +35,14 @@ public struct BallastScopes: Codable, Equatable, Sendable {
         journal: Bool = true,
         strength: Bool = false,
         ballastMCP: Bool = false,
+        macHealthBridge: Bool = false,
         privateWebhooks: Bool = false,
         healthspan: Bool = true
     ) {
         self.journal = journal
         self.strength = strength
         self.ballastMCP = ballastMCP
+        self.macHealthBridge = macHealthBridge
         self.privateWebhooks = privateWebhooks
         self.healthspan = healthspan
     }
@@ -49,6 +52,7 @@ public struct BallastScopes: Codable, Equatable, Sendable {
         journal = try c.decodeIfPresent(Bool.self, forKey: .journal) ?? true
         strength = try c.decodeIfPresent(Bool.self, forKey: .strength) ?? false
         ballastMCP = try c.decodeIfPresent(Bool.self, forKey: .ballastMCP) ?? false
+        macHealthBridge = try c.decodeIfPresent(Bool.self, forKey: .macHealthBridge) ?? false
         privateWebhooks = try c.decodeIfPresent(Bool.self, forKey: .privateWebhooks) ?? false
         healthspan = try c.decodeIfPresent(Bool.self, forKey: .healthspan) ?? true
     }
@@ -107,7 +111,11 @@ public struct BallastConfig: Codable, Equatable, Sendable {
         if let features = patch.features, features.active { next.features = features }
         if let v = patch.journalScope { next.scopes.journal = v }
         if let v = patch.strengthScope { next.scopes.strength = v }
-        if let v = patch.ballastMCPScope { next.scopes.ballastMCP = v }
+        if let v = patch.ballastMCPScope {
+            next.scopes.ballastMCP = v
+            if !v { next.scopes.macHealthBridge = false }
+        }
+        if let v = patch.macHealthBridgeScope { next.scopes.macHealthBridge = v && next.scopes.ballastMCP }
         if let v = patch.privateWebhooksScope { next.scopes.privateWebhooks = v }
         if let v = patch.healthspanScope { next.scopes.healthspan = v }
         if let v = patch.aiMode { next.aiMode = v }
@@ -128,6 +136,7 @@ public struct BallastConfigPatch: Codable, Equatable, Sendable {
     public var journalScope: Bool?
     public var strengthScope: Bool?
     public var ballastMCPScope: Bool?
+    public var macHealthBridgeScope: Bool?
     public var privateWebhooksScope: Bool?
     public var healthspanScope: Bool?
     public var aiMode: BallastAIMode?
@@ -142,6 +151,7 @@ public struct BallastConfigPatch: Codable, Equatable, Sendable {
         journalScope: Bool? = nil,
         strengthScope: Bool? = nil,
         ballastMCPScope: Bool? = nil,
+        macHealthBridgeScope: Bool? = nil,
         privateWebhooksScope: Bool? = nil,
         healthspanScope: Bool? = nil,
         aiMode: BallastAIMode? = nil,
@@ -156,6 +166,7 @@ public struct BallastConfigPatch: Codable, Equatable, Sendable {
         self.journalScope = journalScope
         self.strengthScope = strengthScope
         self.ballastMCPScope = ballastMCPScope
+        self.macHealthBridgeScope = macHealthBridgeScope
         self.privateWebhooksScope = privateWebhooksScope
         self.healthspanScope = healthspanScope
         self.aiMode = aiMode

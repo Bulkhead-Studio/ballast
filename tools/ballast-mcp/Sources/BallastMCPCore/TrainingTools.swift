@@ -145,6 +145,17 @@ extension BallastMCPServer {
             "revision": .int(calendar.revision), "stations": try wire(stations),
             "variants": try wire(Array(variants.prefix(40))), "history": .array([])
         ]
+        let fromDay = args["from_day"]?.stringValue
+        let throughDay = args["through_day"]?.stringValue
+        if fromDay != nil || throughDay != nil {
+            guard let fromDay, let throughDay else {
+                throw ToolIssue("from_day", "Supply both from_day and through_day for muscle volume.")
+            }
+            if fromDay > throughDay { throw ToolIssue("through_day", "Must be on or after from_day") }
+            let programID = args["program_id"]?.stringValue.flatMap(UUID.init(uuidString:))
+            let volume = MuscleVolumeEngine.weeklyVolume(calendar: calendar, fromDay: fromDay, throughDay: throughDay, programID: programID)
+            output["muscle_volume"] = try wire(volume)
+        }
         guard session != nil || execution != nil || variant != nil else { return .object(output) }
         let entries = calendar.entries.filter {
             $0.lift != nil && (session == nil || $0.id == session) && (execution == nil || $0.lift?.id == execution)

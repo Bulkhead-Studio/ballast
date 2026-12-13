@@ -21,6 +21,7 @@ public actor WorkoutInboxProcessor {
         case grant(TrainingGrant?)
         case statusAccess(String, Bool)
         case agentGrant(String, AgentGrant?)
+        case deletedWorkouts(Set<UUID>)
         case claim
     }
 
@@ -83,6 +84,12 @@ public actor WorkoutInboxProcessor {
 
     public func claimCalendar() async throws {
         _ = try await perform(.claim, now: Date())
+    }
+
+    /// Reconciles explicit Apple Health workout deletions without discarding user-logged sets.
+    public func handleDeletedWorkouts(_ ids: Set<UUID>, now: Date = Date()) async throws {
+        guard !ids.isEmpty else { return }
+        _ = try await perform(.deletedWorkouts(ids), now: now)
     }
 
     private func perform(_ command: Command, now: Date) async throws -> InboxSyncReport {
@@ -165,6 +172,24 @@ public actor WorkoutInboxProcessor {
             try calendar.receive(batch)
             try Task.checkCancellation()
             if calendar != initial {
+                calendar.ownerID = deviceID
+                try router.persist(calendar)
+            }
+            return InboxSyncReport()
+        }
+        if case .deletedWorkouts(let deletedIDs) = command {
+            var changed = false
+            for i in calendar.entries.indices {
+                guard let linked = calendar.entries[i].workoutID, deletedIDs.contains(linked) else { continue }
+                calendar.entries[i].workoutID = nil
+                // Preserve performed sets and Watch completion; revert to planned only if Health was sole completion proof.
+                if calendar.entries[i].status == .completed && calendar.entries[i].lift?.finishedAt == nil && !calendar.entries[i].watchCompleted {
+                    calendar.entries[i].status = .planned
+                }
+                changed = true
+            }
+            if changed {
+                calendar.revision += 1
                 calendar.ownerID = deviceID
                 try router.persist(calendar)
             }
@@ -265,7 +290,7 @@ public actor WorkoutInboxProcessor {
                 }
             }
             calendar.grant = grant
-        case .sync, .claim, .watch, .statusAccess, .agentGrant: break
+        case .sync, .claim, .watch, .statusAccess, .agentGrant, .deletedWorkouts: break
         }
 
         var resolved: [UUID] = []

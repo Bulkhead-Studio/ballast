@@ -4,7 +4,7 @@
 
 ## Pair a Mac agent
 
-1. On the managing iPhone, open **Settings**, enable **AI** and **External agents**, then choose **Agents → Add Agent**. For a Mac client alone, set **In-app assistant** to **Off** after enabling external agents.
+1. On the managing iPhone, open **Settings**, enable **AI** and **External agents**, then choose **Agents → Add Agent**. Turn on **Mirror Health to Mac** only if the Mac client needs workouts, vitals or daily summaries via iCloud. For a Mac client alone, set **In-app assistant** to **Off** after enabling external agents.
 2. Enter a unique, case-sensitive ID such as `coach`. Choose [permissions](../../apps/ballast/Sources/Views/AgentAccessView.swift) and an optional expiration. Authorized changes can run automatically. **Private HTTP** and **Medications** require separate grants. [Check where your client processes data](../../SECURITY.md#ballast-mcp).
 3. From this directory run `swift build -c release`. Set your stdio client’s command to the absolute path of `.build/release/ballast-mcp` and its arguments to `["--agent-id", "coach"]`. To select the container explicitly, add `--container <Documents-directory>` or set `BALLAST_MCP_CONTAINER_DIR`.
 4. Refresh the client’s tool list. If empty, check the agent ID, expiry, selected features and iCloud sync. Review **Recent Actions** or revoke access on iPhone. Stop the Mac worker for immediate cutoff.
@@ -38,7 +38,7 @@ Keep the [binding](Sources/BallastMCPCore/OAuthResource.swift) in an owner-only 
 
 - **Training** — Read `get_training_context`. Before replacing a slot, call `get_training_program` with `detail` set to true. Preview up to 512 expanded actions with `preview_training_change`, a stable `change_id` and `base_revision`. Send the same batch and returned digest to `apply_training_change`. Reuse the ID for retries. See [training schemas](Sources/BallastMCPCore/TrainingSchemas.swift).
 - **Delivery** — Check `get_training_change_status`, the accepted calendar and Watch scheduling separately. A revised decision means the user applied edits. Manual pins remain protected. Optional `--cloudkit-nudge` requests a phone wake. Ballast can also process requests on its next normal wake.
-- **Health** — [Reports](../../packages/BulkheadHealth/Sources/BulkheadHealth/AgentReports.swift) filter fields by permission. Use `get_body_trends` for body measurements. Page summaries, journal entries, meals and workouts with `offset`. Only synced history is available.
+- **Health** — [Reports](../../packages/BulkheadHealth/Sources/BulkheadHealth/AgentReports.swift) filter fields by permission. Use `get_body_trends` for body measurements, `get_workouts` across all recorded Apple Health sports (including attached Ballast supplements), and `annotate_workout` (requires workout read + training write) for notes and tags. Page summaries, journal entries, meals and workouts with `offset`. Only synced history is available.
 - **Journal** — Write access lets agents add tags. Editing notes, replacing tags and `remove_journal_tags` require both read and write. Habit comparisons also require access to the outcome.
 - **Meals** — Enable **Nutrition → Points**. Use `log_meal` with a stable meal UUID and `list_meals` to check status. Corrections and `cancel_meal` require read and write on the originating grant. A pending cancellation does not confirm a Health update.
 - **Targets** — Read `get_nutrition_targets`, then submit a partial `set_nutrition_targets` with `base_revision` and a fresh `change_id`. Open Ballast to reconcile the request. Read the change ID back to check the result.
@@ -49,8 +49,8 @@ For [workout automations](../../apps/ballast/README.md#connect-a-workout-automat
 ## Strength
 
 - Enable **Share Strength Log & Gyms** in Settings, then grant **Training calendar** and **Strength log and gyms** to the client. This grants access to gym inventory and actual sets. Agents with **Manage training** can prescribe work but cannot log a performed set.
-- Search `get_strength_context` with an optional gym. Use the returned variant and station IDs in a preview. Supply a session or variant ID for history and follow the next offset. A skipped set has no performance.
-- For new movements, put `custom_exercises` beside `actions` with a fresh UUID `id`, `name`, `family`, equipment `kind`, `measure` and `aliases`. Use that ID as `variant_id` in the same batch. New exercises always require review. Definitions exclude URLs and attachments.
+- Search `get_strength_context` by name, muscle group or gym; pass `from_day` and `through_day` for planned vs performed weekly muscle volume (`1.0` primary, `0.5` secondary). Use the returned variant and station IDs in a preview. Supply a session or variant ID for history and follow the next offset. A skipped set has no performance.
+- For new movements, put `custom_exercises` beside `actions` with a fresh UUID `id`, `name`, `family`, equipment `kind`, `measure`, `aliases`, and optional `primary_muscles`/`secondary_muscles`. Use that ID as `variant_id` in the same batch. New exercises always require review. Definitions exclude URLs and attachments.
 - `sets` counts work only. Optional `warmups` include a `count` in reps or seconds and optional `load` and `rest_seconds`. For supersets, `transition_seconds` overrides rest within a round. A zero duration turns that rest off.
 
 ## Verification

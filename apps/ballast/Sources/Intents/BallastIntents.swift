@@ -15,7 +15,12 @@ enum BallastSharedRouterFactory {
         let resolved = CoordinatedContainerFileStore.resolveDefaultContainerURL(
             ubiquityContainerIdentifier: ubiquityID
         )
-        let store = CoordinatedContainerFileStore(rootURL: resolved.url)
+        let appSupport = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first
+            ?? FileManager.default.temporaryDirectory
+        let localHealthCache = resolved.isICloudBacked
+            ? appSupport.appendingPathComponent("BallastHealthCache", isDirectory: true)
+            : nil
+        let store = CoordinatedContainerFileStore(rootURL: resolved.url, healthCacheURL: localHealthCache)
         return BallastCommandRouter(store: store)
     }
 }
@@ -197,7 +202,10 @@ struct ToggleBallastScopeIntent: AppIntent {
         case .healthspan: patch.healthspanScope = enabled
         }
         do {
-            _ = try router.updateConfig(patch)
+            let updated = try router.updateConfig(patch)
+            if !(updated.scopes.ballastMCP && updated.scopes.macHealthBridge) {
+                try? router.store.purgeMirroredHealthCache()
+            }
             let stateWord = enabled ? "Enabled" : "Disabled"
             return "\(stateWord) \(scope.rawValue) in Ballast."
         } catch {

@@ -48,7 +48,7 @@ public struct MCPResponse: Codable, Equatable, Sendable {
 
 public actor BallastMCPServer {
     public static let serverName = "ballast-mcp"
-    public static let serverVersion = "0.7.0"
+    public static let serverVersion = "0.8.0"
     /// Default for clients using the initialize handshake.
     public static let protocolVersion = "2025-11-25"
     public static let modernVersion = "2026-07-28"
@@ -177,6 +177,8 @@ public actor BallastMCPServer {
                     enabled: enabled, days: days ?? 30, through: args["through_day"]?.stringValue))
             case "get_workouts":
                 payloadJSON = try toolGetWorkouts(args: args)
+            case "annotate_workout":
+                payloadJSON = try toolAnnotateWorkout(args: args, grant: grant)
             case "get_daily_summary":
                 let rows = try router.dailySummaries(days: day == nil ? (days ?? 7) + offset : nil, exactDay: day)
                 payloadJSON = try encodePretty(rows.dropFirst(offset).map(grant.summary))
@@ -324,6 +326,7 @@ public actor BallastMCPServer {
 
     private func toolGetWorkouts(args: [String: JSONValue]) throws -> String {
         let offset = args["offset"]?.intValue ?? 0
+        let includeSupplements = args["include_supplements"]?.boolValue ?? true
         let workouts = try router.workouts(
             days: args["days"]?.intValue,
             activityType: args["activity_type"]?.stringValue,
@@ -331,8 +334,60 @@ public actor BallastMCPServer {
             includeSegments: args["include_segments"]?.boolValue ?? true
         )
         let execution = args["execution_id"]?.stringValue.flatMap(UUID.init(uuidString:))
-        let matches = try permittedWorkouts(workouts).filter { execution == nil || $0.externalUUID == execution }
-        return try encodePretty(Array(matches.dropFirst(offset).prefix(args["limit"]?.intValue ?? 25)))
+        let matches = Array(try permittedWorkouts(workouts).filter { execution == nil || $0.externalUUID == execution }
+            .dropFirst(offset).prefix(args["limit"]?.intValue ?? 25))
+        guard includeSupplements else { return try encodePretty(matches) }
+        let supplements = (try? router.workoutSupplements()) ?? [:]
+        guard !supplements.isEmpty else { return try encodePretty(matches) }
+        let encoder = BulkheadHealthCodec.makeEncoder()
+        let decoder = JSONDecoder()
+        let enriched: [JSONValue] = try matches.map { record in
+            let raw = try encoder.encode(record)
+            var obj = (try decoder.decode(JSONValue.self, from: raw)).objectValue ?? [:]
+            if let sup = supplements[record.externalUUID] {
+                let supRaw = try encoder.encode(sup)
+                obj["supplement"] = try decoder.decode(JSONValue.self, from: supRaw)
+            }
+            return .object(obj)
+        }
+        return try encodePretty(enriched)
+    }
+
+    private func toolAnnotateWorkout(args: ToolFields, grant: AgentGrant) throws -> String {
+        guard let rawID = args["workout_id"]?.stringValue, let workoutID = UUID(uuidString: rawID) else {
+            throw ToolIssue("workout_id", "Supply a valid workout UUID")
+        }
+        let config = try router.getConfig()
+        let features = config.features ?? BallastFeatures()
+        let knownWorkouts = try permittedWorkouts(router.workouts(limit: nil))
+        let allowSetsOnlyLift = config.scopes.strength && features.strength && grant.allows(.strengthRead)
+        let knownLift: Bool
+        if allowSetsOnlyLift {
+            let calendar = try router.trainingCalendar()
+            knownLift = calendar.entries.contains {
+                features.allows($0.slot) && ($0.lift?.id == workoutID || $0.workoutID == workoutID)
+            }
+        } else {
+            knownLift = false
+        }
+        guard knownWorkouts.contains(where: { $0.externalUUID == workoutID }) || knownLift else {
+            throw ToolIssue("workout_id", "Workout not found or unavailable for this agent.", code: "not_found")
+        }
+        let existing = try router.workoutSupplement(for: workoutID)
+        let supplement = WorkoutSupplement(
+            workoutID: workoutID,
+            title: args["title"] != nil ? args["title"]?.stringValue : existing?.title,
+            notes: args["notes"] != nil ? args["notes"]?.stringValue : existing?.notes,
+            tags: args["tags"]?.arrayValue?.compactMap(\.stringValue) ?? existing?.tags ?? [],
+            perceivedDifficulty: args["perceived_difficulty"] != nil ? args["perceived_difficulty"]?.intValue : existing?.perceivedDifficulty,
+            sportDetails: existing?.sportDetails,
+            updatedAt: Date()
+        )
+        let saved = try router.saveWorkoutSupplement(supplement, replacing: existing)
+        if let saved {
+            return try encodePretty(saved)
+        }
+        return try encodePretty(["workoutID": JSONValue.string(workoutID.uuidString), "deleted": .bool(true)])
     }
 
     private func toolGetMedications(args: [String: JSONValue]) throws -> String {

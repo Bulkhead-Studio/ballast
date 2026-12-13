@@ -115,7 +115,7 @@ public struct BallastCommandRouter: Sendable {
               let current = agentGrant(agentID: grant.agentID), current.id == grant.id,
               current.allows(.settingsRead), current.allows(.settingsWrite),
               patch.journalScope == nil, patch.strengthScope == nil, patch.ballastMCPScope == nil,
-              patch.privateWebhooksScope == nil, patch.healthspanScope == nil,
+              patch.macHealthBridgeScope == nil, patch.privateWebhooksScope == nil, patch.healthspanScope == nil,
               patch.features == nil, patch.aiMode == nil else {
             throw TrainingError.invalid("preferences", "Only the managing phone can change permissions.")
         }
@@ -242,6 +242,7 @@ public struct BallastCommandRouter: Sendable {
                 WorkoutDeltaRecord(
                     schemaVersion: w.schemaVersion,
                     externalUUID: w.externalUUID,
+                    healthKitUUID: w.healthKitUUID,
                     activityType: w.activityType,
                     brandName: w.brandName,
                     isIndoor: w.isIndoor,
@@ -262,6 +263,11 @@ public struct BallastCommandRouter: Sendable {
                     runningStrideLengthMeters: w.runningStrideLengthMeters,
                     runningGroundContactTimeMs: w.runningGroundContactTimeMs,
                     runningVerticalOscillationCm: w.runningVerticalOscillationCm,
+                    cyclingPowerAvgWatts: w.cyclingPowerAvgWatts,
+                    cyclingSpeedAvgMetersPerSecond: w.cyclingSpeedAvgMetersPerSecond,
+                    cyclingCadenceRPM: w.cyclingCadenceRPM,
+                    swimmingStrokeCount: w.swimmingStrokeCount,
+                    elevationAscendedMeters: w.elevationAscendedMeters,
                     sourceName: w.sourceName,
                     segments: [],
                     events: w.events,
@@ -270,6 +276,45 @@ public struct BallastCommandRouter: Sendable {
             }
         }
         return items
+    }
+
+    // MARK: - Generic Workout Supplements, Unified View & Muscle Volume
+
+    public func workoutSupplements() throws -> [UUID: WorkoutSupplement] {
+        let items = try store.loadWorkoutSupplements()
+        return Dictionary(uniqueKeysWithValues: items.map { ($0.workoutID, $0) })
+    }
+
+    public func workoutSupplement(for workoutID: UUID) throws -> WorkoutSupplement? {
+        try store.loadWorkoutSupplement(workoutID: workoutID)
+    }
+
+    @discardableResult
+    public func saveWorkoutSupplement(_ supplement: WorkoutSupplement, replacing previous: WorkoutSupplement? = nil) throws -> WorkoutSupplement? {
+        let clean = try supplement.validated()
+        if previous != nil {
+            try store.saveWorkoutSupplement(clean, replacing: previous)
+        } else {
+            try store.saveWorkoutSupplement(clean)
+        }
+        return clean.isEmpty ? nil : clean
+    }
+
+    public func unifiedWorkout(for health: WorkoutDeltaRecord, calendar: TrainingCalendar? = nil) throws -> UnifiedWorkout {
+        let resolvedCalendar = try calendar ?? trainingCalendar()
+        let entry = resolvedCalendar.entries.first { $0.workoutID == health.externalUUID || $0.lift?.id == health.externalUUID }
+            ?? health.trainingPlanID.flatMap { planID in resolvedCalendar.entries.first { $0.id == planID } }
+        let supplement = try store.loadWorkoutSupplement(workoutID: health.externalUUID)
+        return UnifiedWorkout(health: health, entry: entry, supplement: supplement, library: resolvedCalendar.strengthLibrary)
+    }
+
+    public func weeklyMuscleVolume(
+        fromDay: String,
+        throughDay: String,
+        programID: UUID? = nil
+    ) throws -> WeeklyMuscleVolumeReport {
+        let calendar = try trainingCalendar()
+        return MuscleVolumeEngine.weeklyVolume(calendar: calendar, fromDay: fromDay, throughDay: throughDay, programID: programID)
     }
 
     public func dailySummaries(days: Int? = 7, exactDay: String? = nil) throws -> [DailyHealthSummary] {

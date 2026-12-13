@@ -19,6 +19,7 @@ struct TrainView: View {
     @State private var editingProgram: TrainingProgram?
     @State private var copying = false
     @State private var expandedWorkoutID: UUID?
+    @State private var editingWorkoutSupplement: WorkoutDeltaRecord?
     @State private var liveSlot: TrainingSlot?
     @State private var presentedExecution: UUID?
 
@@ -156,9 +157,24 @@ struct TrainView: View {
                             Text("Workouts from Apple Health will appear here.").foregroundStyle(.secondary)
                         }
                         ForEach(recent) { workout in
-                            WorkoutRow(workout: workout, isExpanded: expandedWorkoutID == workout.id) {
-                                expandedWorkoutID = expandedWorkoutID == workout.id ? nil : workout.id
+                            let linkedEntry = state.training.entries.first {
+                                $0.workoutID == workout.externalUUID || $0.lift?.id == workout.externalUUID
                             }
+                            let muscles = linkedEntry?.lift.map {
+                                MuscleVolumeEngine.workoutVolume(lift: $0, library: state.training.strengthLibrary)
+                            } ?? []
+                            WorkoutRow(
+                                workout: workout,
+                                supplement: state.workoutSupplements[workout.externalUUID],
+                                muscleVolume: muscles,
+                                isExpanded: expandedWorkoutID == workout.id,
+                                onToggle: {
+                                    expandedWorkoutID = expandedWorkoutID == workout.id ? nil : workout.id
+                                },
+                                onEditNotes: {
+                                    editingWorkoutSupplement = workout
+                                }
+                            )
                         }
                     }
                 }
@@ -216,6 +232,14 @@ struct TrainView: View {
             .sheet(isPresented: $copying) {
                 TrainCopyEditor(state: state, slots: copyable, limit: maxCopies) {
                     selectedDay = TrainWeek.shift(week.days[0], by: 7)
+                }
+            }
+            .sheet(item: $editingWorkoutSupplement) { workout in
+                WorkoutSupplementEditor(
+                    workout: workout,
+                    existing: state.workoutSupplements[workout.externalUUID]
+                ) { supplement in
+                    try await state.saveWorkoutSupplement(supplement)
                 }
             }
             .alert("Training", isPresented: Binding(

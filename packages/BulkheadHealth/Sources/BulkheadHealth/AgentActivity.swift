@@ -10,6 +10,7 @@ public struct AgentActivity: Identifiable, Codable, Equatable, Sendable {
         case preferences = "set_ballast_config", refresh = "request_ballast_sync"
         case tags = "log_journal_entry", removeTags = "remove_journal_tags"
         case meal = "log_meal", cancelMeal = "cancel_meal", targets = "set_nutrition_targets"
+        case annotateWorkout = "annotate_workout"
 
         // An older meal action must not hide the rest of the history or a pending refresh.
         public init(from decoder: Decoder) throws {
@@ -39,6 +40,7 @@ public struct AgentActivity: Identifiable, Codable, Equatable, Sendable {
             case .meal: "Meal submitted"
             case .cancelMeal: "Meal cancellation requested"
             case .targets: "Nutrition targets submitted"
+            case .annotateWorkout: "Workout notes updated"
             }
         }
     }
