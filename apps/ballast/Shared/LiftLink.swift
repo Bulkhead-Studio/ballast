@@ -57,7 +57,51 @@ struct PhoneLiveLift: Codable, Equatable, Sendable {
 struct CompanionOutcome: Codable, Equatable, Sendable {
     let execution: UUID
     let finishedAt: Date?
+    let endedAt: Date
     let discarded: Bool
+
+    init(execution: UUID, finishedAt: Date?, endedAt: Date = Date(), discarded: Bool) {
+        self.execution = execution
+        self.finishedAt = finishedAt
+        self.endedAt = endedAt
+        self.discarded = discarded
+    }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        execution = try c.decode(UUID.self, forKey: .execution)
+        finishedAt = try c.decodeIfPresent(Date.self, forKey: .finishedAt)
+        endedAt = try c.decodeIfPresent(Date.self, forKey: .endedAt) ?? finishedAt ?? .distantPast
+        discarded = try c.decode(Bool.self, forKey: .discarded)
+    }
+}
+
+struct WatchCardioLaunch: Codable, Equatable, Sendable {
+    let id: UUID
+    let plannedSlotID: UUID?
+    let activity: String
+    let title: String
+    let indoor: Bool
+    let plan: WatchRunPlan?
+    let createdAt: Date
+
+    init(
+        id: UUID = UUID(),
+        plannedSlotID: UUID?,
+        activity: String,
+        title: String,
+        indoor: Bool,
+        plan: WatchRunPlan?,
+        createdAt: Date = Date()
+    ) {
+        self.id = id
+        self.plannedSlotID = plannedSlotID
+        self.activity = activity
+        self.title = title
+        self.indoor = indoor
+        self.plan = plan
+        self.createdAt = createdAt
+    }
 }
 
 enum LiftMirrorPacket: Codable, Equatable, Sendable {
@@ -104,6 +148,7 @@ struct PhoneReport: Codable, Sendable {
     let runs: [WatchRunPlan]?
     let liveLift: PhoneLiveLift?
     let endedCompanions: [CompanionOutcome]?
+    let cardioLaunch: WatchCardioLaunch?
 
     init(
         offer: WatchOffer?,
@@ -111,7 +156,8 @@ struct PhoneReport: Codable, Sendable {
         features: BallastFeatures = .init(running: false),
         training: TrainingCalendar = .init(),
         liveLift: PhoneLiveLift? = nil,
-        endedCompanions: [CompanionOutcome]? = nil
+        endedCompanions: [CompanionOutcome]? = nil,
+        cardioLaunch: WatchCardioLaunch? = nil
     ) {
         self.offer = offer
         self.released = released
@@ -120,6 +166,7 @@ struct PhoneReport: Codable, Sendable {
         runs = features.running ? WatchRunPlan.upcoming(in: training) : []
         self.liveLift = liveLift
         self.endedCompanions = (endedCompanions?.isEmpty == false) ? Array(endedCompanions!.suffix(8)) : nil
+        self.cardioLaunch = cardioLaunch
     }
 }
 
@@ -127,7 +174,8 @@ struct PhoneReport: Codable, Sendable {
 final class LiftLink: NSObject, WCSessionDelegate {
     private var received: ((Data?) -> Void)?
     private var onLivePacket: ((LiftMirrorPacket) -> Void)?
-    private var activationWaiters: [CheckedContinuation<Void, Never>] = []
+    private var activationWaiters: [(id: UUID, continuation: CheckedContinuation<Void, Never>)] = []
+    private var activationTimeoutTasks: [UUID: Task<Void, Never>] = [:]
     private let key = "ballast.lift.v1"
 
     #if os(iOS)
@@ -155,19 +203,31 @@ final class LiftLink: NSObject, WCSessionDelegate {
             WCSession.default.delegate = self
         }
         WCSession.default.activate()
+        let token = UUID()
         await withCheckedContinuation { continuation in
-            activationWaiters.append(continuation)
-            Task { @MainActor [weak self] in
+            activationWaiters.append((token, continuation))
+            activationTimeoutTasks[token] = Task { @MainActor [weak self] in
                 try? await Task.sleep(for: .seconds(timeoutSeconds))
-                self?.resumeActivationWaiters()
+                guard !Task.isCancelled else { return }
+                self?.resumeActivationWaiter(id: token)
             }
         }
     }
 
+    private func resumeActivationWaiter(id: UUID) {
+        activationTimeoutTasks.removeValue(forKey: id)?.cancel()
+        if let idx = activationWaiters.firstIndex(where: { $0.id == id }) {
+            let waiter = activationWaiters.remove(at: idx)
+            waiter.continuation.resume()
+        }
+    }
+
     private func resumeActivationWaiters() {
+        for task in activationTimeoutTasks.values { task.cancel() }
+        activationTimeoutTasks.removeAll()
         let waiters = activationWaiters
         activationWaiters.removeAll()
-        for waiter in waiters { waiter.resume() }
+        for waiter in waiters { waiter.continuation.resume() }
     }
 
     func refresh() {

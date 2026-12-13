@@ -70,8 +70,13 @@ public struct GramTargetsInbox: Sendable {
     @discardableResult
     public func reconcile(_ local: GramTargets, save: (GramTargets) throws -> Void) throws -> Bool {
         let calendar = try router.trainingCalendar()
-        guard let grants = calendar.agentGrants,
-              grants.values.contains(where: { permits(AgentDelegation($0)) }) else { return false }
+        let config = try? router.store.loadConfig()
+        let openAllowed = config.map {
+            $0.scopes.ballastMCP && $0.scopes.openMCPAccess &&
+                AgentGrant.openMCP(agentID: "open").limited(to: $0).allows(.nutritionRead)
+        } ?? false
+        let explicitAllowed = calendar.agentGrants?.values.contains(where: { permits(AgentDelegation($0)) }) ?? false
+        guard openAllowed || explicitAllowed else { return false }
         var current = local
         let published = try read(GramTargets.self, at: snapshot)
         if published != current {

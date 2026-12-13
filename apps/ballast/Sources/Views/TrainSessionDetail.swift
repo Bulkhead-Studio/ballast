@@ -209,14 +209,16 @@ struct TrainSessionDetail: View {
 
     @ViewBuilder private func watchSection(_ entry: TrainingEntry) -> some View {
         Section("Apple Watch") {
-            if state.isWatchAppAvailable {
+            if state.isWatchAppAvailable && LiftHealthRecorder.supportedCardioActivity(from: entry.slot.activity) != nil {
                 Button("Start on Apple Watch", systemImage: "applewatch.radiowaves.left.and.right") {
                     busy = true
                     Task {
                         defer { busy = false }
                         do {
-                            try await LiftHealthRecorder.shared.startCardioOnWatch(
+                            try await state.launchCardioOnWatch(
+                                entry: entry,
                                 activity: entry.slot.activity,
+                                title: entry.slot.title,
                                 indoor: entry.slot.indoor
                             )
                         } catch {

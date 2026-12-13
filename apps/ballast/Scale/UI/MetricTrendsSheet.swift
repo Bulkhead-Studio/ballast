@@ -51,6 +51,20 @@ struct MetricTrendsSheet: View {
     @State private var showGoalEditor = false
     @State private var snapshot = MetricTrendsSnapshot.empty
     @State private var hasLoadedSnapshot = false
+    @State private var frameCache = FrameSnapshotCache()
+
+    @MainActor
+    private final class FrameSnapshotCache {
+        struct Key: Equatable {
+            let archiveVersion: Int
+            let metric: ChartMetric
+            let range: TrendWindowRange
+            let pageOffset: Int
+            let monthKey: Int?
+        }
+        var key: Key?
+        var value: MetricTrendsSnapshot?
+    }
 
     private struct MetricLogItem {
         let entry: HealthWeighIn
@@ -105,7 +119,23 @@ struct MetricTrendsSheet: View {
         }
     }
 
-    private var activeSnapshot: MetricTrendsSnapshot { hasLoadedSnapshot ? snapshot : computeSnapshot() }
+    private var activeSnapshot: MetricTrendsSnapshot {
+        if hasLoadedSnapshot { return snapshot }
+        let key = FrameSnapshotCache.Key(
+            archiveVersion: engine.archiveVersion,
+            metric: selectedMetric,
+            range: selectedRange,
+            pageOffset: pageOffset,
+            monthKey: selectedMonthKey
+        )
+        if frameCache.key == key, let cached = frameCache.value {
+            return cached
+        }
+        let built = computeSnapshot()
+        frameCache.key = key
+        frameCache.value = built
+        return built
+    }
     private var analysis: MetricTrendAnalysis { activeSnapshot.analysis }
     private var currentWindow: MetricTrendWindow { activeSnapshot.window }
     private var goalProgress: GoalProgressSummary? { activeSnapshot.goalProgress }
@@ -268,7 +298,20 @@ struct MetricTrendsSheet: View {
     }
 
     private func rebuildForMetricOrArchive() {
-        snapshot = computeSnapshot()
+        let key = FrameSnapshotCache.Key(
+            archiveVersion: engine.archiveVersion,
+            metric: selectedMetric,
+            range: selectedRange,
+            pageOffset: pageOffset,
+            monthKey: selectedMonthKey
+        )
+        if !hasLoadedSnapshot, frameCache.key == key, let cached = frameCache.value {
+            snapshot = cached
+        } else {
+            snapshot = computeSnapshot()
+        }
+        frameCache.key = nil
+        frameCache.value = nil
         hasLoadedSnapshot = true
     }
 
@@ -611,6 +654,9 @@ struct MetricTrendsSheet: View {
                                     .foregroundStyle(trendTint)
                             }
                         }
+                    } else if !engine.hasLoadedInitialArchive && pageOffset == 0 {
+                        ProgressView("Loading trends…")
+                            .padding(.vertical, 12)
                     } else {
                         Text("—")
                             .font(.system(size: 40, weight: .bold, design: .rounded))
@@ -742,6 +788,9 @@ struct MetricTrendsSheet: View {
         VStack(alignment: .leading, spacing: 10) {
             if currentWindow.points.count >= 2 {
                 dualSeriesChart
+            } else if !engine.hasLoadedInitialArchive && pageOffset == 0 {
+                ProgressView()
+                    .frame(maxWidth: .infinity, minHeight: 190)
             } else {
                 emptyChartPlaceholder
             }

@@ -378,23 +378,28 @@ struct TrainView: View {
         }
         if next.slot.isStrength {
             startPlannedLift(next)
-        } else if state.isWatchAppAvailable {
-            startCardioOnWatch(activity: next.slot.activity, indoor: next.slot.indoor, fallbackEntryID: next.id)
+        } else if state.isWatchAppAvailable && LiftHealthRecorder.supportedCardioActivity(from: next.slot.activity) != nil {
+            startCardioOnWatch(entry: next, activity: next.slot.activity, indoor: next.slot.indoor, fallbackTitle: nil)
         } else {
             path.append(next.id)
         }
     }
 
-    private func startCardioOnWatch(activity: String, indoor: Bool, fallbackEntryID: UUID? = nil, fallbackTitle: String? = nil) {
+    private func startCardioOnWatch(entry: TrainingEntry? = nil, activity: String, indoor: Bool, fallbackTitle: String? = nil) {
         guard !startingQuick else { return }
         startingQuick = true
         Task {
             defer { startingQuick = false }
             do {
-                try await LiftHealthRecorder.shared.startCardioOnWatch(activity: activity, indoor: indoor)
+                try await state.launchCardioOnWatch(
+                    entry: entry,
+                    activity: activity,
+                    title: entry?.slot.title ?? fallbackTitle ?? "Workout",
+                    indoor: indoor
+                )
             } catch {
-                if let fallbackEntryID {
-                    path.append(fallbackEntryID)
+                if let entry {
+                    path.append(entry.id)
                 } else if let fallbackTitle {
                     addCardio(activity: activity, title: fallbackTitle)
                 } else {
@@ -405,8 +410,8 @@ struct TrainView: View {
     }
 
     private func startQuickCardio(activity: String, title: String) {
-        if state.isWatchAppAvailable {
-            startCardioOnWatch(activity: activity, indoor: false, fallbackTitle: title)
+        if state.isWatchAppAvailable && LiftHealthRecorder.supportedCardioActivity(from: activity) != nil {
+            startCardioOnWatch(entry: nil, activity: activity, indoor: false, fallbackTitle: title)
         } else {
             addCardio(activity: activity, title: title)
         }

@@ -22,16 +22,39 @@ final class RunRecorder: NSObject, HKWorkoutSessionDelegate, HKLiveWorkoutBuilde
     var message: String?
     var active: Bool { record != nil || busy }
 
-    func start(plan: WatchRunPlan?, includeRoute: Bool) async {
-        guard !active, plan?.isCurrent() != false else { return }
+    func start(
+        plan: WatchRunPlan?,
+        includeRoute: Bool,
+        activityType: HKWorkoutActivityType = .running,
+        locationType: HKWorkoutSessionLocationType = .outdoor
+    ) async {
+        guard !active else { return }
+        if let plan, !plan.isCurrent(), activityType == .running {
+            // Allow phone-launched plans explicitly even if scheduled later today/future,
+            // while standalone Watch run list still filters to current day.
+        }
         busy = true
         defer { busy = false }
+        let activityName = Self.activityKey(for: activityType)
+        let allowRoute = includeRoute && locationType == .outdoor && activityType != .swimming
         do {
             var write: Set<HKSampleType> = [HKObjectType.workoutType()]
             var read: Set<HKObjectType> = [HKObjectType.workoutType(), HKQuantityType(.heartRate),
-                                          HKQuantityType(.distanceWalkingRunning), HKQuantityType(.runningSpeed),
                                           HKQuantityType(.activeEnergyBurned)]
-            if includeRoute {
+            switch activityType {
+            case .cycling:
+                read.insert(HKQuantityType(.distanceCycling))
+                read.insert(HKQuantityType(.cyclingSpeed))
+            case .swimming:
+                read.insert(HKQuantityType(.distanceSwimming))
+            case .walking:
+                read.insert(HKQuantityType(.distanceWalkingRunning))
+                read.insert(HKQuantityType(.walkingSpeed))
+            default:
+                read.insert(HKQuantityType(.distanceWalkingRunning))
+                read.insert(HKQuantityType(.runningSpeed))
+            }
+            if allowRoute {
                 write.insert(HKSeriesType.workoutRoute())
                 read.insert(HKSeriesType.workoutRoute())
             }
@@ -40,17 +63,22 @@ final class RunRecorder: NSObject, HKWorkoutSessionDelegate, HKLiveWorkoutBuilde
                 throw CocoaError(.fileWriteNoPermission)
             }
             let config = HKWorkoutConfiguration()
-            config.activityType = .running
-            config.locationType = .outdoor
+            config.activityType = activityType
+            config.locationType = activityType == .swimming ? .indoor : locationType
             let workout = try HKWorkoutSession(healthStore: store, configuration: config)
-            let run = WatchRunRecord(plan: plan, includeRoute: includeRoute)
+            let run = WatchRunRecord(
+                plan: plan,
+                includeRoute: allowRoute,
+                activityType: activityName,
+                indoor: config.locationType == .indoor
+            )
             try save(run)
             session = workout
             workout.delegate = self
             let builder = workout.associatedWorkoutBuilder()
             builder.dataSource = HKLiveWorkoutDataSource(healthStore: store, workoutConfiguration: config)
             builder.delegate = self
-            metrics = RunMetrics()
+            metrics = RunMetrics(activityType: activityName)
             routeIssue = false
             workout.startActivity(with: run.startedAt)
             try await builder.beginCollection(at: run.startedAt)
@@ -58,7 +86,16 @@ final class RunRecorder: NSObject, HKWorkoutSessionDelegate, HKLiveWorkoutBuilde
             if session === workout { follow(workout, run: run) }
         } catch {
             discard()
-            message = "Couldn’t start a run. Check Health access on your Watch."
+            message = "Couldn’t start workout. Check Health access on your Watch."
+        }
+    }
+
+    private static func activityKey(for type: HKWorkoutActivityType) -> String {
+        switch type {
+        case .cycling: "cycling"
+        case .walking: "walking"
+        case .swimming: "swimming"
+        default: "running"
         }
     }
 
@@ -68,8 +105,10 @@ final class RunRecorder: NSObject, HKWorkoutSessionDelegate, HKLiveWorkoutBuilde
         defer { busy = false }
         do {
             let run = try JSONDecoder().decode(WatchRunRecord.self, from: Data(contentsOf: url))
+            let supportedCardio: Set<HKWorkoutActivityType> = [.running, .cycling, .walking, .swimming]
             guard let workout = try await store.recoverActiveWorkoutSession(),
-                  workout.workoutConfiguration.activityType == .running,
+                  supportedCardio.contains(workout.workoutConfiguration.activityType),
+                  Self.activityKey(for: workout.workoutConfiguration.activityType) == run.resolvedActivity,
                   run.matches(metadata: workout.associatedWorkoutBuilder().metadata) else {
                 uncertain()
                 return
@@ -81,11 +120,12 @@ final class RunRecorder: NSObject, HKWorkoutSessionDelegate, HKLiveWorkoutBuilde
                 return
             }
             record = run
+            metrics = RunMetrics(activityType: run.resolvedActivity)
             workout.delegate = self
             workout.associatedWorkoutBuilder().delegate = self
             follow(workout, run: run)
         } catch {
-            message = "Couldn’t restore the run. Unlock the Watch and retry."
+            message = "Couldn’t restore the workout. Unlock the Watch and retry."
         }
     }
 
@@ -193,13 +233,31 @@ final class RunRecorder: NSObject, HKWorkoutSessionDelegate, HKLiveWorkoutBuilde
         guard let session, session.associatedWorkoutBuilder() === builder else { return }
         let paused = session.state == .paused
         if metrics.paused && !paused { routeStart = .now }
+        let activity = record?.resolvedActivity ?? Self.activityKey(for: session.workoutConfiguration.activityType)
+        metrics.activityType = activity
         metrics.paused = paused
-        metrics.metres = builder.statistics(for: HKQuantityType(.distanceWalkingRunning))?.sumQuantity()?.doubleValue(for: .meter()) ?? 0
+        let distanceType: HKQuantityTypeIdentifier = switch activity {
+        case "cycling": .distanceCycling
+        case "swimming": .distanceSwimming
+        default: .distanceWalkingRunning
+        }
+        metrics.metres = builder.statistics(for: HKQuantityType(distanceType))?.sumQuantity()?.doubleValue(for: .meter()) ?? 0
         metrics.seconds = builder.elapsedTime
         metrics.bpm = builder.statistics(for: HKQuantityType(.heartRate))?.mostRecentQuantity()?.doubleValue(
             for: .count().unitDivided(by: .minute()))
-        metrics.speed = builder.statistics(for: HKQuantityType(.runningSpeed))?.mostRecentQuantity()?.doubleValue(
-            for: .meter().unitDivided(by: .second()))
+        switch activity {
+        case "cycling":
+            metrics.speed = builder.statistics(for: HKQuantityType(.cyclingSpeed))?.mostRecentQuantity()?.doubleValue(
+                for: .meter().unitDivided(by: .second()))
+        case "walking":
+            metrics.speed = builder.statistics(for: HKQuantityType(.walkingSpeed))?.mostRecentQuantity()?.doubleValue(
+                for: .meter().unitDivided(by: .second()))
+        case "swimming":
+            metrics.speed = nil
+        default:
+            metrics.speed = builder.statistics(for: HKQuantityType(.runningSpeed))?.mostRecentQuantity()?.doubleValue(
+                for: .meter().unitDivided(by: .second()))
+        }
         advance(manual: false)
         sendMetrics()
     }

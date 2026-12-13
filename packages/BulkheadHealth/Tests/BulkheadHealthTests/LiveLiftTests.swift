@@ -224,8 +224,13 @@ import WorkoutKit
         try perform(.undo)
         #expect(calendar.entries[0].lift?.pendingSetKind(for: remaining[2]) == .failure)
 
-        // Skipping planned warm-up, swapping exercise, then adding a set must succeed cleanly.
+        // Skipping planned warm-up, swapping exercise, undoing swap restores pruned pending kinds, then swapping + adding a set succeeds.
         try perform(.skipSet(remaining[0].id))
+        let taggedBeforeSwap = calendar.entries[0].lift?.pendingSetKind(for: remaining[1])
+        #expect(taggedBeforeSwap == .warmup)
+        try perform(.swap(alt))
+        try perform(.undo)
+        #expect(calendar.entries[0].lift?.pendingSetKind(for: remaining[1]) == .warmup)
         try perform(.swap(alt))
         var expanded = try #require(calendar.entries[0].lift?.orderedExercises.first)
         expanded.sets += 1

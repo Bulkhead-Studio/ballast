@@ -53,10 +53,6 @@ import BallastMCPCore
     let explained = ExplainBallastRecoveryIntent.execute(router: router, day: "2026-12-10")
     #expect(explained.contains("Recovery"))
 
-    let journalMsg = LogBallastJournalIntent.execute(tagsText: "morning coffee and cold plunge", day: "2026-12-10", router: router)
-    #expect(journalMsg.contains("caffeine"))
-    #expect(journalMsg.contains("cold_plunge"))
-
     let scopeMsg = ToggleBallastScopeIntent.execute(scope: .privateWebhooks, enabled: true, router: router)
     #expect(scopeMsg.contains("Settings"))
     #expect(try router.getConfig().scopes.privateWebhooks == false)

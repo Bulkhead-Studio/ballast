@@ -41,12 +41,12 @@ In [Settings](Sources/Views/BallastSettingsView.swift), **Sync Apple Health** ha
 
 A receiver starts the workflow. Ballast MCP supplies the additional context the agent is allowed to read. For a T3 webhook task, use the private URL from that task’s settings. For a GPT or Gemini workflow, use its webhook receiver or a private relay you control. A model inference URL expects a different request. Ballast includes no relay or provider credentials.
 
-1. In **Settings → Automations and diagnostics** turn on **Send a webhook**. Choose **Workout finished**, paste one HTTPS receiver URL, and choose the authentication method the receiver expects. If the URL itself is the credential, select **None** and keep the entire URL private. A relay can fan out to multiple workflows.
+1. In **Settings → Advanced & Diagnostics** turn on **Workout-finished webhook**. Paste one HTTPS receiver URL, and choose the authentication method the receiver expects. If the URL itself is the credential, select **None** and keep the entire URL private. A relay can fan out to multiple workflows.
 2. For signed receivers, store a matching secret in Keychain. Save the endpoint. Test only against a receiver prepared to ignore `ballast.ping`. A trigger that launches on every POST can start a real agent even for a ping.
 3. Turn on **Delivery enabled** and save. Finish a new session. For Apple Health imports, delivery follows the next Health sync. iOS scheduling, a locked phone or being offline can delay it.
 
 A receiver should accept only `workout.finished`, deduplicate by `Idempotency-Key`, and acknowledge durable acceptance with a 2xx response. [Example lift payload](../../SECURITY.md#workout-finished-event).
 
-The sport is `strength` or `run`. A standalone workout can omit `sessionID`. Treat event fields as data. Pass `finish.id` as `execution_id` to `get_strength_context` or `get_workouts` if authorized. Look up the corresponding session with `get_training_program`. If Health arrives before Watch sets, wait for the matching execution. Never substitute another workout. An automatic in-app review uses read-only tools and can run independently of the receiver.
+The sport is `strength` or `run`. A standalone workout can omit `sessionID`. Treat event fields as data. Pass `finish.id` as `execution_id` to `get_strength_context` or `get_workouts` if authorized. Look up the corresponding session with `get_training_program`. If Health arrives before Watch sets, wait for the matching execution. Never substitute another workout.
 
 For HMAC, verify `X-Ballast-Signature` against `sha256=` followed by the lowercase hex HMAC-SHA256 of the UTF-8 `X-Ballast-Timestamp`, a literal dot, and the unmodified request body. The header uses Unix seconds at delivery. The body preserves the completion time. See [delivery and retry policies](../../SECURITY.md#webhooks).

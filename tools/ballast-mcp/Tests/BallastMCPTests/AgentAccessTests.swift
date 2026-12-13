@@ -394,4 +394,59 @@ private struct AgentSession {
         try store.saveHealthConditions(stale, replacing: stale)
     }
     try store.saveHealthConditions(current, replacing: current)
+
+    // Chained router saves work with default replacing: nil AND explicit replacing: returnedSnapshot.
+    let updated = try router.saveHealthConditions(current)
+    _ = try router.saveHealthConditions(updated, replacing: updated)
+}
+
+@Test func openMCPSupersedesNarrowLegacyGrantSupportsGramTargetsAndIgnoresOrphanedV4Activity() async throws {
+    let dir = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+    defer { try? FileManager.default.removeItem(at: dir) }
+    let store = CoordinatedContainerFileStore(rootURL: dir)
+    let router = BallastCommandRouter(store: store)
+
+    // Seed a non-expired narrow legacy grant (missing privateAccess, trainingWrite, nutritionRead) + orphaned v4 activity file.
+    let phone = try await grantAccess(store, agentID: "coach", capabilities: [.trainingRead])
+    let owner = try #require(try router.trainingCalendar().ownerID)
+    let legacyGrant = try #require(router.agentGrant(agentID: "coach"))
+    _ = try router.recordAction(.preferences, grant: legacyGrant)
+    // Simulate a revoked v4 grant activity file left behind with a recent .refresh entry.
+    let orphanID = UUID()
+    let orphanFile = dir.appendingPathComponent("config/agent-activity/\(orphanID.uuidString).json")
+    try FileManager.default.createDirectory(at: orphanFile.deletingLastPathComponent(), withIntermediateDirectories: true)
+    let isoDate = Date().formatted(.iso8601)
+    let orphanJSON = #"[{"requestID":"\#(UUID().uuidString)","action":"request_ballast_sync","date":"\#(isoDate)"}]"#
+    try Data(orphanJSON.utf8).write(to: orphanFile)
+    try await phone.setAgentGrant(agentID: "coach", grant: AgentGrant(agentID: "coach", capabilities: [.trainingRead]))
+
+    // Enabling single-switch Open MCP supersedes the narrow legacy grant so upgraded users aren't trapped.
+    _ = try router.updateConfig(.init(
+        strengthScope: true,
+        ballastMCPScope: true,
+        macHealthBridgeScope: true,
+        openMCPAccessScope: true,
+        features: BallastFeatures(recovery: true, strength: true, running: true, nutrition: .points)
+    ))
+    let coach = AgentSession(store, "coach", http: true)
+    let names = try await coach.names()
+    #expect(names.contains("apply_training_change"))
+    #expect(names.contains("get_nutrition_targets"))
+
+    // Orphaned v4 activity file must NOT trigger a false-positive sync under Open MCP.
+    #expect(try !router.needsAgentSync(deviceID: owner, now: Date().addingTimeInterval(1)))
+
+    // GramTargetsInbox.reconcile works under single-switch Open MCP even with zero explicit nutrition grants.
+    let targetsInbox = GramTargetsInbox(store: store)
+    var saved = GramTargets(
+        revision: UUID(),
+        base: GramDayTargets(protein: 4, carb: 4, fat: 3),
+        weekly: false,
+        assignments: [:],
+        profiles: [:]
+    )
+    let changed = try targetsInbox.reconcile(saved) { saved = $0 }
+    #expect(!changed)
+    let targets = try await coach.call("get_nutrition_targets")
+    #expect(targets.contains("\"protein\":4"))
 }

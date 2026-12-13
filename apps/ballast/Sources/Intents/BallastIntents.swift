@@ -26,7 +26,6 @@ enum BallastSharedRouterFactory {
 }
 
 enum BallastScopeAppEnum: String, AppEnum {
-    case journal
     case strength
     case ballastMCP
     case privateWebhooks
@@ -34,7 +33,6 @@ enum BallastScopeAppEnum: String, AppEnum {
 
     static let typeDisplayRepresentation = TypeDisplayRepresentation(name: "Ballast Scope")
     static let caseDisplayRepresentations: [BallastScopeAppEnum: DisplayRepresentation] = [
-        .journal: "Journal & Impact Matrix",
         .strength: "Strength Trainer",
         .ballastMCP: "Ballast MCP Bridge",
         .privateWebhooks: "Private Webhooks",
@@ -100,62 +98,7 @@ struct ExplainBallastRecoveryIntent: AppIntent {
     }
 }
 
-// MARK: - 3. Log Journal Tags Offline
-
-struct LogBallastJournalIntent: AppIntent {
-    static let title: LocalizedStringResource = "Log Journal in Ballast"
-    static let description = IntentDescription("Log daily lifestyle tags (e.g. caffeine, sauna, alcohol, magnesium) into Ballast Journal offline.")
-    static let openAppWhenRun: Bool = false
-
-    @Parameter(title: "Tags or Description")
-    var tagsText: String
-
-    @Parameter(title: "Note")
-    var note: String?
-
-    init() {}
-
-    init(tagsText: String, note: String? = nil) {
-        self.tagsText = tagsText
-        self.note = note
-    }
-
-    func perform() async throws -> some IntentResult & ProvidesDialog {
-        let dialog = Self.execute(
-            tagsText: tagsText,
-            note: note,
-            router: BallastSharedRouterFactory.makeDefaultRouter()
-        )
-        return .result(dialog: IntentDialog(stringLiteral: dialog))
-    }
-
-    static func execute(
-        tagsText: String,
-        note: String? = nil,
-        day: String? = nil,
-        router: BallastCommandRouter
-    ) -> String {
-        guard let config = try? router.getConfig(), config.features?.recovery != false, config.scopes.journal else { return "Journal is off." }
-        let extracted = BallastAIService.deterministicKeywordTags(from: tagsText)
-        guard !extracted.isEmpty else {
-            return "Specify at least one habit tag (for example: caffeine, sauna, magnesium)."
-        }
-        do {
-            let saved = try router.logJournalEntry(
-                day: day,
-                tags: extracted,
-                note: note ?? tagsText,
-                mergeExisting: true
-            )
-            let list = saved.tags.map(\.tag).joined(separator: ", ")
-            return "Logged \(extracted.count) journal tag(s) in Ballast (\(list))."
-        } catch {
-            return "Failed to save journal entry: \(error.localizedDescription)"
-        }
-    }
-}
-
-// MARK: - 4. Toggle Any Ballast Scope
+// MARK: - 3. Toggle Any Ballast Scope
 
 struct ToggleBallastScopeIntent: AppIntent {
     static let title: LocalizedStringResource = "Set Ballast Scope"
@@ -191,7 +134,6 @@ struct ToggleBallastScopeIntent: AppIntent {
     ) -> String {
         var patch = BallastConfigPatch()
         switch scope {
-        case .journal: patch.journalScope = enabled
         case .strength: patch.strengthScope = enabled
         case .ballastMCP:
             guard !enabled else { return "Enable external agents in Ballast Settings." }

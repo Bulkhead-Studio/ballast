@@ -103,10 +103,40 @@ public struct BallastCommandRouter: Sendable {
     }
 
     public func updateConfig(_ patch: BallastConfigPatch, now: Date = Date()) throws -> BallastConfig {
-        let current = try getConfig()
-        let updated = current.applying(patch, now: now)
-        try store.saveConfig(updated)
-        return updated
+        let stamped = Self.wholeSeconds(now)
+        guard store is CoordinatedContainerFileStore else {
+            let updated = try getConfig().applying(patch, now: stamped)
+            try store.saveConfig(updated)
+            return updated
+        }
+        let file = store.rootURL
+            .appendingPathComponent(BulkheadContainerLayout.configDirectory, isDirectory: true)
+            .appendingPathComponent(BulkheadContainerLayout.configFilename)
+        try FileManager.default.createDirectory(at: file.deletingLastPathComponent(), withIntermediateDirectories: true)
+        var coordinatorError: NSError?
+        var writeError: Error?
+        var result = BallastConfig()
+        let coordinator = NSFileCoordinator()
+        coordinator.coordinate(writingItemAt: file, options: .forReplacing, error: &coordinatorError) { coordinatedURL in
+            do {
+                let current: BallastConfig
+                if FileManager.default.fileExists(atPath: coordinatedURL.path) {
+                    let data = try Data(contentsOf: coordinatedURL)
+                    current = try BulkheadHealthCodec.makeDecoder().decode(BallastConfig.self, from: data)
+                } else {
+                    current = BallastConfig()
+                }
+                let updated = current.applying(patch, now: stamped)
+                let encoded = try BulkheadHealthCodec.makeEncoder().encode(updated)
+                try encoded.write(to: coordinatedURL, options: [.atomic])
+                result = updated
+            } catch {
+                writeError = error
+            }
+        }
+        if let coordinatorError { throw ContainerStoreError.coordinationFailed(coordinatorError.localizedDescription) }
+        if let writeError { throw writeError }
+        return result
     }
 
     /// An agent can only change calibration. Never recreate, enable or overwrite a missing or stale permission.
@@ -252,6 +282,10 @@ public struct BallastCommandRouter: Sendable {
     private static let maxEpisodesPerCondition = 256
     private static let maxConditionNotesLength = 2000
 
+    private static func wholeSeconds(_ date: Date) -> Date {
+        Date(timeIntervalSince1970: floor(date.timeIntervalSince1970))
+    }
+
     public func healthConditions() throws -> HealthConditionsSnapshot {
         try store.loadHealthConditions() ?? .empty
     }
@@ -263,8 +297,12 @@ public struct BallastCommandRouter: Sendable {
         now: Date = Date()
     ) throws -> HealthConditionsSnapshot {
         var next = snapshot
-        next.updatedAt = now
-        try store.saveHealthConditions(next, replacing: previous)
+        next.updatedAt = Self.wholeSeconds(now)
+        if let previous {
+            try store.saveHealthConditions(next, replacing: previous)
+        } else {
+            try store.saveHealthConditions(next)
+        }
         return next
     }
 
@@ -276,6 +314,7 @@ public struct BallastCommandRouter: Sendable {
         notes: String? = nil,
         now: Date = Date()
     ) throws -> HealthConditionsSnapshot {
+        let stamped = Self.wholeSeconds(now)
         let trimmed = name.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty, trimmed.count <= 120 else {
             throw TrainingError.invalid("name", "Condition name must be 1–120 characters.")
@@ -291,22 +330,27 @@ public struct BallastCommandRouter: Sendable {
             snapshot.conditions[index].name = trimmed
             snapshot.conditions[index].kind = kind
             if notes != nil { snapshot.conditions[index].notes = resolvedNotes }
-            snapshot.conditions[index].updatedAt = now
+            snapshot.conditions[index].updatedAt = stamped
         } else {
             guard snapshot.conditions.count < Self.maxConditionsCount else {
                 throw TrainingError.invalid("conditions", "Track up to \(Self.maxConditionsCount) conditions.")
             }
-            snapshot.conditions.append(HealthCondition(id: id, name: trimmed, kind: kind, notes: resolvedNotes, updatedAt: now))
+            snapshot.conditions.append(HealthCondition(id: id, name: trimmed, kind: kind, notes: resolvedNotes, updatedAt: stamped))
         }
-        return try saveHealthConditions(snapshot, replacing: previous, now: now)
+        snapshot.updatedAt = stamped
+        try store.saveHealthConditions(snapshot, replacing: previous)
+        return snapshot
     }
 
     @discardableResult
     public func deleteHealthCondition(id: UUID, now: Date = Date()) throws -> HealthConditionsSnapshot {
+        let stamped = Self.wholeSeconds(now)
         let previous = try store.loadHealthConditions()
         var snapshot = previous ?? .empty
         snapshot.conditions.removeAll { $0.id == id }
-        return try saveHealthConditions(snapshot, replacing: previous, now: now)
+        snapshot.updatedAt = stamped
+        try store.saveHealthConditions(snapshot, replacing: previous)
+        return snapshot
     }
 
     @discardableResult
@@ -319,6 +363,7 @@ public struct BallastCommandRouter: Sendable {
         notes: String? = nil,
         now: Date = Date()
     ) throws -> HealthConditionsSnapshot {
+        let stamped = Self.wholeSeconds(now)
         let cleanNotes = notes?.trimmingCharacters(in: .whitespacesAndNewlines)
         if let cleanNotes, cleanNotes.count > Self.maxConditionNotesLength {
             throw TrainingError.invalid("notes", "Episode notes must be at most \(Self.maxConditionNotesLength) characters.")
@@ -339,7 +384,7 @@ public struct BallastCommandRouter: Sendable {
                 guard snapshot.conditions.count < Self.maxConditionsCount else {
                     throw TrainingError.invalid("conditions", "Track up to \(Self.maxConditionsCount) conditions.")
                 }
-                snapshot.conditions.append(HealthCondition(name: trimmed, kind: kind, updatedAt: now))
+                snapshot.conditions.append(HealthCondition(name: trimmed, kind: kind, updatedAt: stamped))
                 idx = snapshot.conditions.count - 1
             }
         } else {
@@ -354,7 +399,7 @@ public struct BallastCommandRouter: Sendable {
                 if notes != nil { snapshot.conditions[idx].episodes[activeIdx].notes = resolvedNotes }
             } else {
                 snapshot.conditions[idx].episodes.insert(
-                    ConditionEpisode(startedAt: now, endedAt: nil, severity: severity, notes: resolvedNotes),
+                    ConditionEpisode(startedAt: stamped, endedAt: nil, severity: severity, notes: resolvedNotes),
                     at: 0
                 )
                 if snapshot.conditions[idx].episodes.count > Self.maxEpisodesPerCondition {
@@ -363,12 +408,14 @@ public struct BallastCommandRouter: Sendable {
             }
         } else {
             for eIdx in snapshot.conditions[idx].episodes.indices where snapshot.conditions[idx].episodes[eIdx].isActive {
-                snapshot.conditions[idx].episodes[eIdx].endedAt = now
+                snapshot.conditions[idx].episodes[eIdx].endedAt = stamped
                 if let resolvedNotes { snapshot.conditions[idx].episodes[eIdx].notes = resolvedNotes }
             }
         }
-        snapshot.conditions[idx].updatedAt = now
-        return try saveHealthConditions(snapshot, replacing: previous, now: now)
+        snapshot.conditions[idx].updatedAt = stamped
+        snapshot.updatedAt = stamped
+        try store.saveHealthConditions(snapshot, replacing: previous)
+        return snapshot
     }
 
     // MARK: - Raw HealthKit Deltas & Sync Status

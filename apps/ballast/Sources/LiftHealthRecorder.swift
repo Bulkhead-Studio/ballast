@@ -17,6 +17,12 @@ final class LiftHealthRecorder: NSObject, HKWorkoutSessionDelegate {
         case watchEndedLocally
     }
 
+    enum CompanionEndAction: Equatable {
+        case finish
+        case discard
+        case none
+    }
+
     static let shared = LiftHealthRecorder()
     private let store = HKHealthStore()
     private let key = "ballast.phone.activeLiftRecording"
@@ -24,6 +30,8 @@ final class LiftHealthRecorder: NSObject, HKWorkoutSessionDelegate {
 
     private var session: HKWorkoutSession?
     private var mirroredSession: HKWorkoutSession?
+    private var pendingMirroredSession: HKWorkoutSession?
+    private var restored = false
     private var stopping: AsyncStream<Date>.Continuation?
     private var restoring = false
     private var watchLaunchTask: Task<Void, Never>?
@@ -54,11 +62,24 @@ final class LiftHealthRecorder: NSObject, HKWorkoutSessionDelegate {
         execution == id && source == .watchEndedLocally
     }
 
+    static func supportedCardioActivity(from activity: String) -> HKWorkoutActivityType? {
+        switch activity.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() {
+        case "running", "trail_running", "track_running": .running
+        case "cycling", "indoor_cycling": .cycling
+        case "walking": .walking
+        case "swimming", "pool_swimming", "open_water_swimming": .swimming
+        default: nil
+        }
+    }
+
     func startCardioOnWatch(activity: String, indoor: Bool) async throws {
-        guard HKHealthStore.isHealthDataAvailable() else { throw CocoaError(.featureUnsupported) }
+        guard HKHealthStore.isHealthDataAvailable(),
+              let hkType = Self.supportedCardioActivity(from: activity) else {
+            throw CocoaError(.featureUnsupported)
+        }
         let config = HKWorkoutConfiguration()
-        config.activityType = HealthActivityTypeMapper.activityType(from: activity) ?? .other
-        config.locationType = indoor ? .indoor : .outdoor
+        config.activityType = hkType
+        config.locationType = (hkType == .swimming || indoor) ? .indoor : .outdoor
         try await store.startWatchApp(toHandle: config)
     }
 
@@ -138,7 +159,7 @@ final class LiftHealthRecorder: NSObject, HKWorkoutSessionDelegate {
     }
 
     func handleWatchEndedLocally(execution id: UUID?) {
-        guard let current = execution, id == nil || id == current else { return }
+        guard session == nil, source != .phone, let current = execution, id == nil || id == current else { return }
         watchLaunchTask?.cancel()
         watchLaunchTask = nil
         watchTimeoutTask?.cancel()
@@ -159,6 +180,10 @@ final class LiftHealthRecorder: NSObject, HKWorkoutSessionDelegate {
         phoneClaimedExecutions.insert(id)
         fallbackLog = nil
         UserDefaults.standard.removeObject(forKey: watchCompanionKey)
+        // Immediately instruct Watch to discard & retire this execution over durable LiftLink/applicationContext
+        // so Apple Health never receives a duplicate workout if Watch finishes launching after timeout.
+        recordOutcome(CompanionOutcome(execution: id, finishedAt: nil, endedAt: Date(), discarded: true))
+        onNeedCompanionEnd?(id, nil, true)
         do {
             try await beginPhoneSession(log)
         } catch {
@@ -167,6 +192,12 @@ final class LiftHealthRecorder: NSObject, HKWorkoutSessionDelegate {
     }
 
     func attachMirroredWatchSession(_ workout: HKWorkoutSession) {
+        // On cold relaunch, RunMirror.activate() runs before BallastAppState.bootstrap() calls restore(in:).
+        // Buffer any incoming mirrored session until restore(in:) reconciles against TrainingCalendar.
+        if !restored && execution == nil {
+            pendingMirroredSession = workout
+            return
+        }
         // Strict single-writer guard: if no active lift exists, or iPhone already owns HealthKit recording,
         // tell Watch to discard its session immediately so Apple Health never receives a duplicate or orphan workout.
         guard let activeExec = execution else {
@@ -188,6 +219,12 @@ final class LiftHealthRecorder: NSObject, HKWorkoutSessionDelegate {
         if let data = pendingSnapshotData {
             Task { try? await workout.sendToRemoteWorkoutSession(data: data) }
         }
+    }
+
+    private func drainPendingMirroredSession() {
+        guard let pending = pendingMirroredSession else { return }
+        pendingMirroredSession = nil
+        attachMirroredWatchSession(pending)
     }
 
     private func sendImmediateTermination(to workout: HKWorkoutSession, execution id: UUID?) {
@@ -238,25 +275,39 @@ final class LiftHealthRecorder: NSObject, HKWorkoutSessionDelegate {
     }
 
     func restore(in calendar: TrainingCalendar) async {
+        restored = true
+        defer { drainPendingMirroredSession() }
         guard !restoring, !starting, session == nil else { return }
-        if let watchExec = UserDefaults.standard.string(forKey: watchCompanionKey).flatMap(UUID.init(uuidString:)),
-           let log = calendar.entries.compactMap(\.lift).first(where: { $0.id == watchExec }),
-           log.owner == .phone, log.recordsHealth == true {
-            if log.finishedAt == nil {
-                execution = watchExec
-                source = mirroredSession != nil ? .watch : .watchConnecting
-                if let entry = calendar.entries.first(where: { $0.lift?.id == watchExec }),
-                   let snap = PhoneLiveLift.make(from: entry, library: calendar.strengthLibrary) {
-                    sendToWatch(.snapshot(snap))
+        if let watchExec = UserDefaults.standard.string(forKey: watchCompanionKey).flatMap(UUID.init(uuidString:)) {
+            if let log = calendar.entries.compactMap(\.lift).first(where: { $0.id == watchExec }),
+               log.owner == .phone, log.recordsHealth == true {
+                if log.finishedAt == nil {
+                    execution = watchExec
+                    source = mirroredSession != nil ? .watch : .watchConnecting
+                    if let entry = calendar.entries.first(where: { $0.lift?.id == watchExec }),
+                       let snap = PhoneLiveLift.make(from: entry, library: calendar.strengthLibrary) {
+                        sendToWatch(.snapshot(snap))
+                    }
+                } else {
+                    // iPhone crashed after finishing sets but before notifying Watch; finish Watch cleanly now.
+                    recordOutcome(CompanionOutcome(execution: watchExec, finishedAt: log.finishedAt, endedAt: Date(), discarded: false))
+                    if let targetSession = mirroredSession ?? pendingMirroredSession,
+                       let data = try? JSONEncoder().encode(LiftMirrorPacket.finish(execution: watchExec, at: log.finishedAt ?? Date())) {
+                        pendingMirroredSession = nil
+                        try? await targetSession.sendToRemoteWorkoutSession(data: data)
+                    }
+                    onNeedCompanionEnd?(watchExec, log.finishedAt, false)
+                    clear()
                 }
             } else {
-                // iPhone crashed after finishing sets but before notifying Watch; finish Watch cleanly now.
-                recordOutcome(CompanionOutcome(execution: watchExec, finishedAt: log.finishedAt, discarded: false))
-                if let mirrored = mirroredSession,
-                   let data = try? JSONEncoder().encode(LiftMirrorPacket.finish(execution: watchExec, at: log.finishedAt ?? Date())) {
-                    try? await mirrored.sendToRemoteWorkoutSession(data: data)
+                // iPhone crashed after discarding the empty lift before notifying Watch; discard Watch cleanly now.
+                recordOutcome(CompanionOutcome(execution: watchExec, finishedAt: nil, endedAt: Date(), discarded: true))
+                if let targetSession = mirroredSession ?? pendingMirroredSession,
+                   let data = try? JSONEncoder().encode(LiftMirrorPacket.discard(execution: watchExec)) {
+                    pendingMirroredSession = nil
+                    try? await targetSession.sendToRemoteWorkoutSession(data: data)
                 }
-                onNeedCompanionEnd?(watchExec, log.finishedAt, false)
+                onNeedCompanionEnd?(watchExec, nil, true)
                 clear()
             }
             return
@@ -276,14 +327,14 @@ final class LiftHealthRecorder: NSObject, HKWorkoutSessionDelegate {
             execution = id
             source = .phone
             workout.delegate = self
-            if let end = log.finishedAt { try await finish(id, at: end) }
+            if let end = log.finishedAt { _ = try await finish(id, at: end) }
         } catch {
             // Keep the durable marker on transient recovery failure, never create a replacement workout.
         }
     }
 
     func discard(_ id: UUID) {
-        recordOutcome(CompanionOutcome(execution: id, finishedAt: nil, discarded: true))
+        recordOutcome(CompanionOutcome(execution: id, finishedAt: nil, endedAt: Date(), discarded: true))
         guard execution == id else { return }
         if source == .watch || source == .watchConnecting || source == .watchEndedLocally {
             if let mirrored = mirroredSession,
@@ -299,21 +350,24 @@ final class LiftHealthRecorder: NSObject, HKWorkoutSessionDelegate {
         session.associatedWorkoutBuilder().discardWorkout()
     }
 
-    func finish(_ id: UUID, at date: Date) async throws {
-        recordOutcome(CompanionOutcome(execution: id, finishedAt: date, discarded: false))
+    @discardableResult
+    func finish(_ id: UUID, at date: Date) async throws -> CompanionEndAction {
         guard execution == id else { throw CocoaError(.fileNoSuchFile) }
         if source == .watchEndedLocally {
             clear()
-            return
+            return .none
         }
         if source == .watch || source == .watchConnecting {
+            recordOutcome(CompanionOutcome(execution: id, finishedAt: date, endedAt: Date(), discarded: false))
             if let mirrored = mirroredSession,
                let data = try? JSONEncoder().encode(LiftMirrorPacket.finish(execution: id, at: date)) {
                 try? await mirrored.sendToRemoteWorkoutSession(data: data)
             }
             clear()
-            return
+            return .finish
         }
+        // iPhone owns HealthKit recording: Watch must discard any stale/late session, never save a duplicate workout.
+        recordOutcome(CompanionOutcome(execution: id, finishedAt: nil, endedAt: Date(), discarded: true))
         guard let session, stopping == nil else { throw CocoaError(.fileNoSuchFile) }
         defer {
             clear()
@@ -340,6 +394,7 @@ final class LiftHealthRecorder: NSObject, HKWorkoutSessionDelegate {
         // Past this point HealthKit may commit even if our process never receives its reply.
         UserDefaults.standard.removeObject(forKey: key)
         guard try await builder.finishWorkout() != nil else { throw CocoaError(.fileWriteUnknown) }
+        return .discard
     }
 
     private func recordOutcome(_ outcome: CompanionOutcome) {

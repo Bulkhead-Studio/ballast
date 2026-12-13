@@ -209,8 +209,18 @@ import BulkheadHealth
     let blocksAfter = LiftBlock.make(afterLog, remaining: afterLog.remaining)
     let linesAfter = try #require(blocksAfter.first?.lines)
     #expect(linesAfter[0].id == firstAnchorBefore)
+    #expect(linesAfter[0].title == "Warm-up 1")
     #expect(linesAfter[1].displayNumber == 1)
     #expect(linesAfter[2].displayNumber == 2)
+
+    // Marking a second set as warm-up produces sequential warm-up ordinals ("Warm-up 2") matching display(for:).
+    let secondTarget = try #require(afterLog.remaining.first)
+    try await state.performLift(.init(sessionID: slot.id, revision: state.training.revision, action: .setKind(secondTarget.id, .warmup)))
+    let twoWarmups = try #require(state.training.entries.first(where: { $0.id == slot.id })?.lift)
+    let linesTwo = try #require(LiftBlock.make(twoWarmups, remaining: twoWarmups.remaining).first?.lines)
+    #expect(linesTwo[0].title == "Warm-up 1")
+    #expect(linesTwo[1].title == "Warm-up 2")
+    #expect(linesTwo[2].title == "Set 1")
 }
 
 @MainActor @Test func phoneLiveLiftAndMirrorPacketRoundTripForWatchCompanion() async throws {
@@ -246,8 +256,21 @@ import BulkheadHealth
     let ended = (0..<12).map { i in
         CompanionOutcome(execution: UUID(), finishedAt: Date(timeIntervalSince1970: Double(1_800_000_000 + i)), discarded: i.isMultiple(of: 2))
     }
-    let report = PhoneReport(offer: nil, released: nil, liveLift: live, endedCompanions: ended)
+    let cardioLaunch = WatchCardioLaunch(
+        plannedSlotID: UUID(),
+        activity: "cycling",
+        title: "Zone 2 Ride",
+        indoor: false,
+        plan: nil
+    )
+    let report = PhoneReport(offer: nil, released: nil, liveLift: live, endedCompanions: ended, cardioLaunch: cardioLaunch)
     #expect(report.endedCompanions?.count == 8)
     let roundTripped = try JSONDecoder().decode(PhoneReport.self, from: JSONEncoder().encode(report))
     #expect(roundTripped.endedCompanions == Array(ended.suffix(8)))
+    #expect(roundTripped.cardioLaunch == cardioLaunch)
+
+    // Legacy CompanionOutcome JSON without endedAt decodes cleanly.
+    let legacyJSON = #"{"execution":"00000000-0000-4000-8000-000000000001","discarded":true}"#
+    let legacyOutcome = try JSONDecoder().decode(CompanionOutcome.self, from: Data(legacyJSON.utf8))
+    #expect(legacyOutcome.discarded && legacyOutcome.endedAt == .distantPast)
 }

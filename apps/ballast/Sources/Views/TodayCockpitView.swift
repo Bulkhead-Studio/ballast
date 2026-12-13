@@ -335,7 +335,7 @@ struct TodayCockpitView: View {
 
     private func biomarkerTile(_ check: BiomarkerCheck) -> some View {
         let tint: Color = (check.status == .inRange || check.status == .cycleExpected)
-            ? BulkheadPalette.gaugeEmerald : .orange
+            ? BallastInk.emerald(for: scheme) : BallastInk.amber(for: scheme)
         let statusLabel: String = switch check.status {
         case .inRange: "Normal"
         case .cycleExpected: "Cycle"

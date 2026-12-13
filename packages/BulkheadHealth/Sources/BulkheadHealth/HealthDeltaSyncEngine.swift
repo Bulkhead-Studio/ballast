@@ -570,9 +570,18 @@ public actor HealthDeltaSyncEngine {
                                                        background: preferBackgroundWebhook, now: now)
             var telemetryMetadata: HealthKitTelemetryMetadata?
             if features.recovery {
-                if let meds = try? await dataSource.fetchMedications(doseLookbackDays: 30, referenceDate: now) {
-                    try checkSelection(features)
-                    try? containerStore.saveMedicationsSnapshot(meds)
+                do {
+                    if let meds = try await dataSource.fetchMedications(doseLookbackDays: 30, referenceDate: now) {
+                        try checkSelection(features)
+                        try containerStore.saveMedicationsSnapshot(meds)
+                    }
+                } catch is CancellationError {
+                    throw CancellationError()
+                } catch let syncErr as HealthSyncError where syncErr == .databaseInaccessible {
+                    throw syncErr
+                } catch {
+                    if Self.isDatabaseInaccessibleError(error) { throw HealthSyncError.databaseInaccessible }
+                    throw error
                 }
                 telemetryMetadata = await dataSource.fetchTelemetryMetadata(referenceDate: now)
             }
@@ -845,6 +854,13 @@ public final class LiveHealthKitDataSource: HealthKitDataSource, @unchecked Send
         )
     }
 
+    private static func isMedicationAuthRevokedOrUndetermined(_ error: Error) -> Bool {
+        let nsError = error as NSError
+        guard nsError.domain == HKErrorDomain else { return false }
+        return nsError.code == HKError.errorAuthorizationDenied.rawValue ||
+            nsError.code == HKError.errorAuthorizationNotDetermined.rawValue
+    }
+
     public func fetchMedications(doseLookbackDays: Int, referenceDate: Date) async throws -> MedicationsSnapshot? {
         guard HKHealthStore.isHealthDataAvailable() else { return nil }
         guard #available(iOS 26.0, macOS 26.0, watchOS 26.0, *) else { return nil }
@@ -855,9 +871,13 @@ public final class LiveHealthKitDataSource: HealthKitDataSource, @unchecked Send
             let annotatedDescriptor = HKUserAnnotatedMedicationQueryDescriptor()
             annotated = try await annotatedDescriptor.result(for: store)
         } catch {
-            if HealthDeltaSyncEngine.isDatabaseInaccessibleError(error) { throw error }
-            // Revoked or undetermined authorization returns an empty snapshot so stale cached meds are purged.
-            return MedicationsSnapshot(updatedAt: referenceDate, medications: [], recentDoses: [])
+            if Self.isMedicationAuthRevokedOrUndetermined(error) {
+                return MedicationsSnapshot(updatedAt: referenceDate, medications: [], recentDoses: [])
+            }
+            if HealthDeltaSyncEngine.isDatabaseInaccessibleError(error) {
+                throw HealthSyncError.databaseInaccessible
+            }
+            throw error
         }
         var nameByConcept: [HKHealthConceptIdentifier: String] = [:]
         let medRecords: [MedicationRecord] = annotated.map { item in
@@ -874,6 +894,9 @@ public final class LiveHealthKitDataSource: HealthKitDataSource, @unchecked Send
                 clinicalCodes: codes
             )
         }
+        if medRecords.isEmpty {
+            return MedicationsSnapshot(updatedAt: referenceDate, medications: [], recentDoses: [])
+        }
 
         let startWindow = Calendar.current.date(byAdding: .day, value: -max(1, doseLookbackDays), to: referenceDate)
             ?? referenceDate.addingTimeInterval(-30 * 86400)
@@ -887,11 +910,16 @@ public final class LiveHealthKitDataSource: HealthKitDataSource, @unchecked Send
         do {
             rawDoses = (try await doseDescriptor.result(for: store)).compactMap { $0 as? HKMedicationDoseEvent }
         } catch {
-            if HealthDeltaSyncEngine.isDatabaseInaccessibleError(error) { throw error }
-            rawDoses = []
+            if Self.isMedicationAuthRevokedOrUndetermined(error) {
+                rawDoses = []
+            } else if HealthDeltaSyncEngine.isDatabaseInaccessibleError(error) {
+                throw HealthSyncError.databaseInaccessible
+            } else {
+                throw error
+            }
         }
-        let doseRecords: [MedicationDoseRecord] = rawDoses.map { dose in
-            let medName = nameByConcept[dose.medicationConceptIdentifier] ?? "Medication"
+        let doseRecords: [MedicationDoseRecord] = rawDoses.compactMap { dose in
+            guard let medName = nameByConcept[dose.medicationConceptIdentifier] else { return nil }
             return MedicationDoseRecord(
                 medicationName: medName,
                 loggedAt: dose.startDate,

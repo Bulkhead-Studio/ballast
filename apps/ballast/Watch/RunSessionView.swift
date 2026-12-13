@@ -52,15 +52,15 @@ struct RunSessionView: View {
                     }
                     .labelStyle(.iconOnly)
                     .buttonStyle(.borderedProminent)
-                    .confirmationDialog("Finish and save this run?", isPresented: $confirmFinish) {
-                        Button("Save Run") { Task { await recorder.finish() } }
+                    .confirmationDialog("Finish and save this workout?", isPresented: $confirmFinish) {
+                        Button("Save Workout") { Task { await recorder.finish() } }
                     }
                     if record.current != nil {
                         Button("Next step") { recorder.advance(manual: true) }.disabled(metrics.paused)
                     }
                     Button("Discard", role: .destructive) { confirmDiscard = true }
-                        .confirmationDialog("Delete this run?", isPresented: $confirmDiscard) {
-                            Button("Discard run", role: .destructive) { recorder.discard() }
+                        .confirmationDialog("Delete this workout?", isPresented: $confirmDiscard) {
+                            Button("Discard Workout", role: .destructive) { recorder.discard() }
                         }
                 }
             } else { ProgressView() }
@@ -82,12 +82,22 @@ struct RunSessionView: View {
                 }
             }.font(.body.weight(.medium))
             HStack(alignment: .firstTextBaseline) {
-                Text(metrics.distance).font(.system(.largeTitle, design: .rounded).bold())
-                Text("km")
+                if metrics.resolvedActivity == "swimming" {
+                    Text("\(Int(metrics.metres.rounded()))").font(.system(.largeTitle, design: .rounded).bold())
+                    Text("m")
+                } else {
+                    Text(metrics.distance).font(.system(.largeTitle, design: .rounded).bold())
+                    Text("km")
+                }
             }.foregroundStyle(.mint)
             HStack(alignment: .firstTextBaseline) {
-                Text(metrics.pace).font(.title2.bold())
-                Text("/km").foregroundStyle(.secondary)
+                if metrics.resolvedActivity == "cycling" {
+                    Text(metrics.speedKmh).font(.title2.bold())
+                    Text("km/h").foregroundStyle(.secondary)
+                } else if metrics.resolvedActivity != "swimming" {
+                    Text(metrics.pace).font(.title2.bold())
+                    Text("/km").foregroundStyle(.secondary)
+                }
                 Spacer()
                 if metrics.paused { Text("Paused").font(.footnote).foregroundStyle(.orange) }
             }

@@ -4,7 +4,7 @@ Bulkhead Studio operates no app backend, user accounts, analytics pipeline, or c
 
 ## Storage and access
 
-- Apple Health holds authorized measurements, workouts, and medications. On iPhone, Ballast keeps Health mirrors (`workouts/`, `daily/`, `derived/`, `medications/`) in a rebuildable device-local cache and stores only Ballast-owned training semantics (`config/`, `training/`, workout supplements, `conditions/`, `journal/`, `inbox/`) in the [private iCloud container](packages/BulkheadHealth/Sources/BulkheadHealth/ContainerFileStore.swift). Apple Health deletions purge matching cached workouts before the sync anchor advances; revoking HealthKit medication access purges cached and mirrored medication snapshots on the next sync. Turning on **Settings → Ballast MCP** mirrors Health snapshots into your private iCloud container for a paired Mac client; turning it off purges mirrored Health files from iCloud. Check **Settings → Diagnostics & webhooks** before relying on Mac sync.
+- Apple Health holds authorized measurements, workouts, and medications. On iPhone, Ballast keeps Health mirrors (`workouts/`, `daily/`, `derived/`, `medications/`) in a rebuildable device-local cache and stores only Ballast-owned training semantics (`config/`, `training/`, workout supplements, `conditions/`, `journal/`, `inbox/`) in the [private iCloud container](packages/BulkheadHealth/Sources/BulkheadHealth/ContainerFileStore.swift). Apple Health deletions purge matching cached workouts before the sync anchor advances; revoking HealthKit medication access purges cached and mirrored medication snapshots on the next sync. Turning on **Settings → Ballast MCP** mirrors Health snapshots into your private iCloud container for a paired Mac client; turning it off purges mirrored Health files from iCloud. Check **Settings → Advanced & Diagnostics** before relying on Mac sync.
 - The [food log](apps/ballast/Nutrition/NutritionRootView.swift) lives in the local App Group shared with the widget. Health export, agent meal requests and target changes are separate paths. [Scale](apps/ballast/Scale/) pairs over Bluetooth and keeps held readings and settings on the phone.
 - Changing [features](packages/BulkheadHealth/Sources/BulkheadHealth/BallastFeatures.swift) narrows available tools and keeps saved history. Review Health permissions separately in Apple Health.
 
@@ -20,7 +20,7 @@ Trust the Mac account, launcher, container and client. A local client can forwar
 
 ## Webhooks
 
-Configure an HTTPS receiver you control under **Settings → Diagnostics & webhooks**. Ballast stores the endpoint and authentication secret in Keychain. **Test Ping** sends `ballast.ping`. Choose the payload before enabling delivery.
+Configure an HTTPS receiver you control under **Settings → Advanced & Diagnostics**. Ballast stores the endpoint and authentication secret in Keychain. **Test Ping** sends `ballast.ping`. Choose the payload before enabling delivery.
 
 - **Workout finished** sends [`workout.finished`](packages/BulkheadHealth/Sources/BulkheadHealth/WorkoutFinish.swift) for new lifts and runs after opt-in. The event identifies the workout, optional planned session, sport and completion time. It excludes sets, routes and vitals.
 - **Full Health deltas** shares workout records and daily summaries through `workout.synced` and `daily.updated`. This mode can disclose sensitive Health fields to the receiver.

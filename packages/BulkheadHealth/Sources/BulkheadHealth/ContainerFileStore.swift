@@ -750,7 +750,24 @@ public final class CoordinatedContainerFileStore: HealthContainerStore, @uncheck
     public func saveHealthConditions(_ snapshot: HealthConditionsSnapshot, replacing previous: HealthConditionsSnapshot?) throws {
         let fileURL = directoryURL(BulkheadContainerLayout.conditionsDirectory)
             .appendingPathComponent(BulkheadContainerLayout.conditionsFilename)
-        try replaceJSON(snapshot, at: fileURL, replacing: previous)
+        try writeJSON(snapshot, to: fileURL, immutable: previous == nil) { path in
+            guard let previous else { return }
+            let stub = Self.placeholderURL(for: path)
+            if !fileManager.fileExists(atPath: path.path) {
+                if fileManager.fileExists(atPath: stub.path) {
+                    try? fileManager.startDownloadingUbiquitousItem(at: stub)
+                    throw TrainingError.conflict("id", "Waiting for conditions to download from iCloud.")
+                }
+                guard previous == .empty else {
+                    throw TrainingError.conflict("id", "This item changed. Refresh before editing.")
+                }
+                return
+            }
+            let current = try BulkheadHealthCodec.makeDecoder().decode(HealthConditionsSnapshot.self, from: Data(contentsOf: path))
+            guard current == previous else {
+                throw TrainingError.conflict("id", "This item changed. Refresh before editing.")
+            }
+        }
     }
 
     public func loadHealthConditions() throws -> HealthConditionsSnapshot? {
@@ -901,21 +918,42 @@ public final class CoordinatedContainerFileStore: HealthContainerStore, @uncheck
 
     // MARK: - Coordinated Primitives
 
-    func deleteFile(at fileURL: URL) throws {
-        guard fileManager.fileExists(atPath: fileURL.path) else { return }
+    static func placeholderURL(for fileURL: URL) -> URL {
+        fileURL.deletingLastPathComponent().appendingPathComponent(".\(fileURL.lastPathComponent).icloud")
+    }
 
-        var coordinatorError: NSError?
-        var deleteError: Error?
-        let coordinator = NSFileCoordinator()
-        coordinator.coordinate(writingItemAt: fileURL, options: .forDeleting, error: &coordinatorError) { coordinatedURL in
-            do {
-                try fileManager.removeItem(at: coordinatedURL)
-            } catch {
-                deleteError = error
-            }
+    static func logicalJSONURL(from entryURL: URL, in directory: URL) -> URL? {
+        let name = entryURL.lastPathComponent
+        if name.hasPrefix(".") && name.hasSuffix(".json.icloud") {
+            let trimmed = String(name.dropFirst().dropLast(".icloud".count))
+            guard !trimmed.isEmpty, !trimmed.hasPrefix(".") else { return nil }
+            return directory.appendingPathComponent(trimmed)
         }
-        if let coordinatorError { throw ContainerStoreError.coordinationFailed(coordinatorError.localizedDescription) }
-        if let deleteError { throw deleteError }
+        guard !name.hasPrefix("."), entryURL.pathExtension.lowercased() == "json" else { return nil }
+        return entryURL
+    }
+
+    func deleteFile(at fileURL: URL) throws {
+        let stubURL = Self.placeholderURL(for: fileURL)
+        let targets = [fileURL, stubURL].filter { fileManager.fileExists(atPath: $0.path) }
+        guard !targets.isEmpty else { return }
+
+        for target in targets {
+            var coordinatorError: NSError?
+            var deleteError: Error?
+            let coordinator = NSFileCoordinator()
+            coordinator.coordinate(writingItemAt: target, options: .forDeleting, error: &coordinatorError) { coordinatedURL in
+                do {
+                    if fileManager.fileExists(atPath: coordinatedURL.path) {
+                        try fileManager.removeItem(at: coordinatedURL)
+                    }
+                } catch {
+                    deleteError = error
+                }
+            }
+            if let coordinatorError { throw ContainerStoreError.coordinationFailed(coordinatorError.localizedDescription) }
+            if let deleteError { throw deleteError }
+        }
     }
 
     private func directoryURL(_ relativePath: String) -> URL {
@@ -931,9 +969,14 @@ public final class CoordinatedContainerFileStore: HealthContainerStore, @uncheck
         let items = try fileManager.contentsOfDirectory(
             at: directory,
             includingPropertiesForKeys: [.isRegularFileKey],
-            options: [.skipsHiddenFiles]
+            options: []
         )
-        return items.filter { $0.pathExtension.lowercased() == "json" }.sorted { $0.lastPathComponent < $1.lastPathComponent }
+        var byName: [String: URL] = [:]
+        for item in items {
+            guard let logical = Self.logicalJSONURL(from: item, in: directory) else { continue }
+            byName[logical.lastPathComponent] = logical
+        }
+        return byName.values.sorted { $0.lastPathComponent < $1.lastPathComponent }
     }
 
     /// Compare inside the same coordination block as the write. Separate agents run in separate processes.
@@ -964,7 +1007,9 @@ public final class CoordinatedContainerFileStore: HealthContainerStore, @uncheck
         let coordinator = NSFileCoordinator()
         coordinator.coordinate(writingItemAt: fileURL, options: .forReplacing, error: &coordinatorError) { coordinatedURL in
             do {
-                if immutable, fileManager.fileExists(atPath: coordinatedURL.path) {
+                if immutable,
+                   fileManager.fileExists(atPath: coordinatedURL.path) ||
+                   fileManager.fileExists(atPath: Self.placeholderURL(for: coordinatedURL).path) {
                     throw TrainingError.conflict("id", "This change ID is already in use.")
                 }
                 try validate?(coordinatedURL)
@@ -1108,10 +1153,14 @@ public final class CoordinatedContainerFileStore: HealthContainerStore, @uncheck
 
     func readData(from fileURL: URL, coordinator: NSFileCoordinator = NSFileCoordinator()) throws -> Data? {
         if !fileManager.fileExists(atPath: fileURL.path) {
-            let stubURL = fileURL.deletingLastPathComponent()
-                .appendingPathComponent(".\(fileURL.lastPathComponent).icloud")
-            guard fileManager.fileExists(atPath: stubURL.path) else { return nil }
-            try? fileManager.startDownloadingUbiquitousItem(at: fileURL)
+            let stubURL = Self.placeholderURL(for: fileURL)
+            if fileManager.fileExists(atPath: stubURL.path) {
+                // Kick off asynchronous iCloud hydration without blocking offline callers;
+                // calendarData() surfaces an explicit download-pending conflict if still evicted.
+                do { try fileManager.startDownloadingUbiquitousItem(at: stubURL) }
+                catch { try? fileManager.startDownloadingUbiquitousItem(at: fileURL) }
+            }
+            guard fileManager.fileExists(atPath: fileURL.path) else { return nil }
         }
         onCoordinatedRead?(fileURL)
         var coordinatorError: NSError?

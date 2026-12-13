@@ -72,7 +72,8 @@ struct ScaleHistorySheet: View {
     }
 
     var body: some View {
-        NavigationStack {
+        let rows = displayedWeighIns
+        return NavigationStack {
             List {
                 if !engine.heldWeighIns.isEmpty {
                     Section {
@@ -190,18 +191,27 @@ struct ScaleHistorySheet: View {
                 }
 
                 Section {
-                    let rows = displayedWeighIns
                     if rows.isEmpty {
-                        ContentUnavailableView(
-                            selectedFilter == .all ? "No Weigh-Ins Yet" : "No \(selectedFilter.rawValue) Entries",
-                            systemImage: selectedFilter == .waist ? "ruler" : "scalemass",
-                            description: Text(
-                                selectedFilter == .waist
-                                    ? "Tap any weigh-in to attach a Waist measurement."
-                                    : "Step on your scale or tap + to log manually."
+                        if !engine.hasLoadedInitialArchive {
+                            HStack {
+                                Spacer()
+                                ProgressView("Loading weigh-ins…")
+                                    .padding(.vertical, 24)
+                                Spacer()
+                            }
+                            .listRowBackground(Color.clear)
+                        } else {
+                            ContentUnavailableView(
+                                selectedFilter == .all ? "No Weigh-Ins Yet" : "No \(selectedFilter.rawValue) Entries",
+                                systemImage: selectedFilter == .waist ? "ruler" : "scalemass",
+                                description: Text(
+                                    selectedFilter == .waist
+                                        ? "Tap any weigh-in to attach a Waist measurement."
+                                        : "Step on your scale or tap + to log manually."
+                                )
                             )
-                        )
-                        .listRowBackground(Color.clear)
+                            .listRowBackground(Color.clear)
+                        }
                     } else {
                         ForEach(rows) { row in
                             let item = row.item
@@ -306,7 +316,7 @@ struct ScaleHistorySheet: View {
                     }
                 } header: {
                     HStack {
-                        Text("\(displayedWeighIns.count) Entries")
+                        Text("\(rows.count) Entries")
                         Spacer()
                         Text("Tap to attach Waist")
                             .textCase(nil)

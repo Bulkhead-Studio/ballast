@@ -48,6 +48,7 @@ final class ScaleEngine: NSObject {
     private(set) var driverName: String = QNScaleDriver().displayName
     private(set) var weighIns: [HealthWeighIn] = []
     private(set) var archiveVersion: Int = 0
+    private(set) var hasLoadedInitialArchive: Bool = false
     private(set) var latestWaistEntry: (waistCm: Double, date: Date)?
     private(set) var latestBodyFatPercent: Double?
     private(set) var audit: HealthArchiveAudit = .empty
@@ -210,6 +211,7 @@ final class ScaleEngine: NSObject {
         latestBodyFatPercent = foundFat
         weighIns = entries
         audit = summary
+        hasLoadedInitialArchive = true
         archiveVersion &+= 1
     }
 
@@ -343,6 +345,7 @@ final class ScaleEngine: NSObject {
         defer {
             isBootstrapping = false
             lastBootstrapCompletedAt = .now
+            hasLoadedInitialArchive = true
         }
 
         pruneExpiredHeldWeighIns()

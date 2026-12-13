@@ -31,7 +31,16 @@ final class BallastAppState {
     func openActiveLift(_ sessionID: UUID) {
         presentedLift = PresentedLift(id: sessionID)
     }
-    private var endedCompanionHistory: [CompanionOutcome] = []
+    private static let endedCompanionsDefaultsKey = "ballast.lift.endedCompanions.v1"
+    private var endedCompanionHistory: [CompanionOutcome] = {
+        guard let data = UserDefaults.standard.data(forKey: "ballast.lift.endedCompanions.v1"),
+              let decoded = try? JSONDecoder().decode([CompanionOutcome].self, from: data) else {
+            return []
+        }
+        return Array(decoded.suffix(8))
+    }()
+    private var pendingCardioLaunch: WatchCardioLaunch?
+    private var configMutationTask: Task<Void, Never>?
     var config = BallastConfig() {
         didSet {
             if !tabs.contains(selectedTab) { selectedTab = tabs.first ?? .today }
@@ -234,9 +243,19 @@ final class BallastAppState {
             features = local
         }
         selectedTab = tabs.first ?? .today
-        ready = true
-        guard UserDefaults.standard.bool(forKey: "ballast.hasSeenWelcome") else { return }
-        await activateFeatures()
+        if UserDefaults.standard.bool(forKey: "ballast.hasSeenWelcome") {
+            await activateFeatures(deferCloudKit: true)
+            ready = true
+            if config.aiEnabled && isICloudContainer {
+                Task { @MainActor [weak self] in
+                    guard let self, self.config.aiEnabled, self.isICloudContainer else { return }
+                    self.cloudKitResult = await self.cloudKitCoordinator.ensurePrivateSubscription()
+                    await self.syncEngine.setCloudKitSubscriptionActive(self.cloudKitResult.state == .active)
+                }
+            }
+        } else {
+            ready = true
+        }
     }
 
     enum FeatureError: LocalizedError {
@@ -244,36 +263,54 @@ final class BallastAppState {
         var errorDescription: String? { "Finish the active lift before disabling strength." }
     }
 
-    func selectFeatures(_ value: BallastFeatures) async throws {
-        guard value.active else { throw CocoaError(.featureUnsupported) }
-        if !value.strength && training.entries.contains(where: { $0.lift?.active == true }) {
-            throw FeatureError.activeLift
+    private func serializedConfigMutation(_ work: @escaping @MainActor () async -> Void) async {
+        let prior = configMutationTask
+        let next = Task { @MainActor in
+            await prior?.value
+            await work()
         }
-        let clearingRuns = features.running && !value.running
-        let router = commandRouter
-        let updated = try await Task.detached(priority: .userInitiated) {
-            try router.updateConfig(.init(features: value))
-        }.value
-        UserDefaults.standard.set(try JSONEncoder().encode(value), forKey: "ballast.features")
-        features = value
-        config = updated
-        snapshotRead += 1
-        if !features.recovery {
-            morningBrief = nil
-            recoveryExplanation = nil
-            trendsReport = nil
-            trendsRevision = nil
-            cockpit = nil
-        }
-        if clearingRuns && !features.training && !config.aiEnabled {
-            do { _ = try await inboxProcessor.processInbox() }
-            catch { trainingError = error.localizedDescription }
-        }
-        selectedTab = tabs.first ?? .today
-        await activateFeatures()
+        configMutationTask = next
+        await next.value
     }
 
-    private func activateFeatures() async {
+    func selectFeatures(_ value: BallastFeatures) async throws {
+        guard value.active else { throw CocoaError(.featureUnsupported) }
+        var thrown: Error?
+        await serializedConfigMutation { [self] in
+            do {
+                if !value.strength && self.training.entries.contains(where: { $0.lift?.active == true }) {
+                    throw FeatureError.activeLift
+                }
+                let clearingRuns = self.features.running && !value.running
+                let router = self.commandRouter
+                let updated = try await Task.detached(priority: .userInitiated) {
+                    try router.updateConfig(.init(features: value))
+                }.value
+                UserDefaults.standard.set(try JSONEncoder().encode(value), forKey: "ballast.features")
+                self.features = value
+                self.config = updated
+                self.snapshotRead += 1
+                if !self.features.recovery {
+                    self.morningBrief = nil
+                    self.recoveryExplanation = nil
+                    self.trendsReport = nil
+                    self.trendsRevision = nil
+                    self.cockpit = nil
+                }
+                if clearingRuns && !self.features.training && !self.config.aiEnabled {
+                    do { _ = try await self.inboxProcessor.processInbox() }
+                    catch { self.trainingError = error.localizedDescription }
+                }
+                self.selectedTab = self.tabs.first ?? .today
+                await self.activateFeatures()
+            } catch {
+                thrown = error
+            }
+        }
+        if let thrown { throw thrown }
+    }
+
+    private func activateFeatures(deferCloudKit: Bool = false) async {
         loadingFeatures = true
         defer { loadingFeatures = false }
         await healthSource.configure(features: features)
@@ -309,7 +346,7 @@ final class BallastAppState {
             }
         }
         await health
-        if config.aiEnabled && isICloudContainer {
+        if !deferCloudKit && config.aiEnabled && isICloudContainer {
             cloudKitResult = await cloudKitCoordinator.ensurePrivateSubscription()
             await syncEngine.setCloudKitSubscriptionActive(cloudKitResult.state == .active)
         }
@@ -550,6 +587,12 @@ final class BallastAppState {
     }
 
     func updateConfig(_ patch: BallastConfigPatch) async {
+        await serializedConfigMutation { [self] in
+            await self.updateConfigLocked(patch)
+        }
+    }
+
+    private func updateConfigLocked(_ patch: BallastConfigPatch) async {
         do {
             let previousMode = config.aiMode
             let previousMirror = mirrorHealthGate.isEnabled
@@ -599,23 +642,24 @@ final class BallastAppState {
     }
 
     func setMCPEnabled(_ enabled: Bool) async {
-        await updateConfig(.init(
-            journalScope: enabled ? true : nil,
-            strengthScope: enabled,
-            ballastMCPScope: enabled,
-            macHealthBridgeScope: enabled,
-            openMCPAccessScope: enabled,
-            aiMode: .off
-        ))
-        if enabled {
-            if training.ownerID == nil {
-                try? await claimTraining()
+        await serializedConfigMutation { [self] in
+            await self.updateConfigLocked(.init(
+                strengthScope: enabled,
+                ballastMCPScope: enabled,
+                macHealthBridgeScope: enabled,
+                openMCPAccessScope: enabled,
+                aiMode: .off
+            ))
+            guard enabled, self.config.scopes.ballastMCP else { return }
+            if self.training.ownerID == nil {
+                try? await self.claimTraining()
             }
-            if isICloudContainer {
-                cloudKitResult = await cloudKitCoordinator.ensurePrivateSubscription()
-                await syncEngine.setCloudKitSubscriptionActive(cloudKitResult.state == .active)
+            guard self.config.scopes.ballastMCP else { return }
+            if self.isICloudContainer {
+                self.cloudKitResult = await self.cloudKitCoordinator.ensurePrivateSubscription()
+                await self.syncEngine.setCloudKitSubscriptionActive(self.cloudKitResult.state == .active)
             }
-            await refreshTraining()
+            await self.refreshTraining()
         }
     }
 
@@ -726,22 +770,40 @@ final class BallastAppState {
             training.entries.contains { $0.lift?.id == id && $0.lift?.finishedAt != nil } ? id : nil
         }
         let liveLift = activeLiftEntry.flatMap { PhoneLiveLift.make(from: $0, library: training.strengthLibrary) }
+        let activeLaunch = pendingCardioLaunch.flatMap { abs($0.createdAt.timeIntervalSinceNow) <= 120 ? $0 : nil }
         try liftLink.publish(PhoneReport(
             offer: (features.strength || wrist?.active == offer?.execution) ? offer : nil,
             released: released,
             features: features,
             training: training,
             liveLift: liveLift,
-            endedCompanions: endedCompanionHistory
+            endedCompanions: endedCompanionHistory,
+            cardioLaunch: activeLaunch
         ))
     }
 
+    func launchCardioOnWatch(entry: TrainingEntry?, activity: String, title: String, indoor: Bool) async throws {
+        let plan = entry.flatMap { WatchRunPlan.plan(for: $0.slot) }
+        pendingCardioLaunch = WatchCardioLaunch(
+            plannedSlotID: entry?.id,
+            activity: activity,
+            title: title,
+            indoor: indoor,
+            plan: plan
+        )
+        try? publishWatch()
+        try await LiftHealthRecorder.shared.startCardioOnWatch(activity: activity, indoor: indoor)
+    }
+
     func notifyCompanionLiftEnded(execution: UUID, finishedAt: Date?, discarded: Bool) {
-        let outcome = CompanionOutcome(execution: execution, finishedAt: finishedAt, discarded: discarded)
+        let outcome = CompanionOutcome(execution: execution, finishedAt: finishedAt, endedAt: Date(), discarded: discarded)
         endedCompanionHistory.removeAll { $0.execution == execution }
         endedCompanionHistory.append(outcome)
         if endedCompanionHistory.count > 8 {
             endedCompanionHistory = Array(endedCompanionHistory.suffix(8))
+        }
+        if let encoded = try? JSONEncoder().encode(endedCompanionHistory) {
+            UserDefaults.standard.set(encoded, forKey: Self.endedCompanionsDefaultsKey)
         }
         if discarded {
             liftLink.sendPacket(.discard(execution: execution))
@@ -816,7 +878,17 @@ final class BallastAppState {
             }
             await readTraining()
             if let batch = report.batch, batch.isCancellation {
-                try liftLink.publish(PhoneReport(offer: nil, released: batch.execution, features: features, training: training))
+                let liveLift = activeLiftEntry.flatMap { PhoneLiveLift.make(from: $0, library: training.strengthLibrary) }
+                let activeLaunch = pendingCardioLaunch.flatMap { abs($0.createdAt.timeIntervalSinceNow) <= 120 ? $0 : nil }
+                try liftLink.publish(PhoneReport(
+                    offer: nil,
+                    released: batch.execution,
+                    features: features,
+                    training: training,
+                    liveLift: liveLift,
+                    endedCompanions: endedCompanionHistory,
+                    cardioLaunch: activeLaunch
+                ))
             } else {
                 try publishWatch()
             }

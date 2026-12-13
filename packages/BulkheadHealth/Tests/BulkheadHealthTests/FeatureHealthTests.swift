@@ -255,9 +255,10 @@ private struct FeatureFixture {
     try fixture.store.saveMedicationsSnapshot(populated)
     #expect(try fixture.store.loadMedicationsSnapshot()?.medications.count == 1)
 
-    // Locked database throws and must keep existing cached medications intact.
+    // Locked database throws and must keep existing cached medications intact AND flag unlock retry.
     let lockedEngine = fixture.engine(FeatureReader(medications: nil, medicationsLocked: true))
-    _ = await lockedEngine.syncNow(now: fixture.now.addingTimeInterval(60))
+    let lockedOutcome = await lockedEngine.syncNow(now: fixture.now.addingTimeInterval(60))
+    #expect(lockedOutcome.deferredUntilUnlock)
     #expect(try fixture.store.loadMedicationsSnapshot()?.medications.count == 1)
 
     // Revoked / empty HealthKit medications snapshot must overwrite cache so stale medications disappear.
@@ -266,4 +267,71 @@ private struct FeatureFixture {
     let outcome = await revokedEngine.syncNow(now: fixture.now.addingTimeInterval(120))
     #expect(outcome.status.lastError == nil)
     #expect(try fixture.store.loadMedicationsSnapshot()?.medications.isEmpty == true)
+}
+
+@Test func runningOnlyWorkoutsWithRestDaysComputeWorkoutDerivedEWMAACWR() throws {
+    let engine = BallastPhysiologyEngine()
+    let base = try #require(BulkheadHealthCodec.date(fromDayString: "2026-12-01"))
+    // 4 runs spaced over 16 days (leaving rest days between runs) and ZERO daily recovery summaries.
+    let offsets = [0, 4, 9, 15]
+    let runs = offsets.map { offset -> WorkoutDeltaRecord in
+        let start = base.addingTimeInterval(Double(offset) * 86_400 + 3600)
+        return WorkoutDeltaRecord(
+            externalUUID: UUID(),
+            activityType: "running",
+            start: start,
+            end: start.addingTimeInterval(2400),
+            durationSeconds: 2400,
+            distanceMeters: 7500,
+            averageHeartRateBPM: 152,
+            activeEnergyKcal: 480
+        )
+    }
+    let cockpit = engine.evaluateCockpit(
+        targetDay: "2026-12-16",
+        dailySummaries: [],
+        workouts: runs
+    )
+    let acwr = try #require(cockpit.strain.acwr)
+    #expect(acwr.calibratedDays == 16)
+    #expect(acwr.status != .calibrating)
+    #expect(acwr.acuteLoadEWMA > 0 && acwr.chronicLoadEWMA > 0)
+}
+
+@Test func icloudPlaceholderFilesAreEnumeratedDeletedAndNeverOverwriteImmutableFiles() throws {
+    let dir = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+    defer { try? FileManager.default.removeItem(at: dir) }
+    let localCache = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+    defer { try? FileManager.default.removeItem(at: localCache) }
+    let store = CoordinatedContainerFileStore(rootURL: dir, healthCacheURL: localCache)
+
+    let workoutsDir = dir.appendingPathComponent("workouts", isDirectory: true)
+    try FileManager.default.createDirectory(at: workoutsDir, withIntermediateDirectories: true)
+    let workoutID = UUID()
+    let logical = workoutsDir.appendingPathComponent("2026-12-13_running_\(workoutID.uuidString).json")
+    let stub = CoordinatedContainerFileStore.placeholderURL(for: logical)
+    try Data("stub".utf8).write(to: stub)
+
+    // listJSONFiles discovers evicted .json.icloud placeholders.
+    let listed = try store.listJSONFiles(in: workoutsDir)
+    #expect(listed.map(\.lastPathComponent) == [logical.lastPathComponent])
+
+    // immutable write refuses to clobber an evicted placeholder.
+    #expect(throws: Error.self) {
+        try store.writeData(Data("{}".utf8), to: logical, immutable: true)
+    }
+
+    // purgeMirroredHealthCache deletes evicted mirrored Health placeholders too.
+    try store.purgeMirroredHealthCache()
+    #expect(!FileManager.default.fileExists(atPath: stub.path))
+
+    // Evicted calendar.json preserves TrainingStore's explicit download-pending conflict.
+    let trainingDir = dir.appendingPathComponent("training", isDirectory: true)
+    try FileManager.default.createDirectory(at: trainingDir, withIntermediateDirectories: true)
+    let calendarStub = trainingDir.appendingPathComponent(".calendar.json.icloud")
+    try Data("stub".utf8).write(to: calendarStub)
+    let router = BallastCommandRouter(store: store)
+    #expect(throws: TrainingError.self) {
+        _ = try router.trainingCalendar()
+    }
 }

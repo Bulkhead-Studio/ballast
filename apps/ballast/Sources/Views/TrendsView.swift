@@ -363,17 +363,19 @@ struct TrendsView: View {
     private func trendBadge(delta: Double, threshold: Double) -> (String, String, Color) {
         if delta < -threshold { return ("Decreasing", "arrow.down.circle.fill", .secondary) }
         if delta > threshold { return ("Increasing", "arrow.up.circle.fill", .secondary) }
-        return ("Steady", "equal.circle.fill", BulkheadPalette.gaugeEmerald)
+        return ("Steady", "equal.circle.fill", BallastInk.emerald(for: scheme))
     }
 
     private func levelBadge(value: Double, baseline: Double, higherIsBetter: Bool, tolerance: Double) -> (String, String, Color) {
         let diff = value - baseline
-        if abs(diff) <= tolerance { return ("Normal", "checkmark.circle.fill", BulkheadPalette.gaugeEmerald) }
+        if abs(diff) <= tolerance { return ("Normal", "checkmark.circle.fill", BallastInk.emerald(for: scheme)) }
         let favorable = higherIsBetter ? diff > 0 : diff < 0
+        let positive = BallastInk.emerald(for: scheme)
+        let warning = BallastInk.amber(for: scheme)
         if diff > 0 {
-            return ("Above normal", "arrow.up.circle.fill", favorable ? BulkheadPalette.gaugeEmerald : .orange)
+            return ("Above normal", "arrow.up.circle.fill", favorable ? positive : warning)
         }
-        return ("Below normal", "arrow.down.circle.fill", favorable ? BulkheadPalette.gaugeEmerald : .orange)
+        return ("Below normal", "arrow.down.circle.fill", favorable ? positive : warning)
     }
 
     private func bodyMetricColor(_ id: String) -> Color {

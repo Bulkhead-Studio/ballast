@@ -105,28 +105,19 @@ extension BallastCommandRouter {
                   let items = try? recentActivity(for: grant) else { continue }
             if items.contains(where: { $0.action == .refresh && $0.date > started && $0.date <= now }) { return true }
         }
-        // Under single-switch Open MCP, clients use deterministic synthetic grant IDs outside calendar.agentGrants.
+        // Under single-switch Open MCP, clients use deterministic RFC 9562 v8 synthetic grant IDs outside calendar.agentGrants.
         if config.scopes.ballastMCP && config.scopes.openMCPAccess &&
             AgentGrant.openMCP(agentID: "open").limited(to: config).allows(.sync, now: now) {
             let activityDir = store.rootURL.appendingPathComponent("config/agent-activity", isDirectory: true)
             if FileManager.default.fileExists(atPath: activityDir.path),
-               let files = try? FileManager.default.contentsOfDirectory(at: activityDir, includingPropertiesForKeys: nil) {
+               let files = try? trainingFiles.listJSONFiles(in: activityDir) {
                 let decoder = BulkheadHealthCodec.makeDecoder()
-                for file in files {
-                    let name = file.lastPathComponent
-                    let targetURL: URL
-                    let stem: String
-                    if name.hasPrefix(".") && name.hasSuffix(".json.icloud") {
-                        let jsonName = String(name.dropFirst().dropLast(".icloud".count))
-                        targetURL = activityDir.appendingPathComponent(jsonName)
-                        stem = String(jsonName.dropLast(".json".count))
-                    } else if file.pathExtension.lowercased() == "json" {
-                        targetURL = file
-                        stem = file.deletingPathExtension().lastPathComponent
-                    } else {
-                        continue
-                    }
-                    if let fileGrantID = UUID(uuidString: stem), explicitGrantIDs.contains(fileGrantID) { continue }
+                for targetURL in files {
+                    let stem = targetURL.deletingPathExtension().lastPathComponent
+                    guard let fileGrantID = UUID(uuidString: stem),
+                          !explicitGrantIDs.contains(fileGrantID),
+                          (fileGrantID.uuid.6 & 0xf0) == 0x80,
+                          (fileGrantID.uuid.8 & 0xc0) == 0x80 else { continue }
                     guard let data = try? trainingFiles.readData(from: targetURL),
                           let items = try? decoder.decode([AgentActivity].self, from: data) else { continue }
                     if items.contains(where: { $0.action == .refresh && $0.date > started && $0.date <= now }) { return true }

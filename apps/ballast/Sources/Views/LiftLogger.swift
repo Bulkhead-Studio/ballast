@@ -14,7 +14,12 @@ struct LiftLogger: View {
     @State private var editing: SetDraft?
     @State private var change: LiftChange?
     @State private var endedRest: Date?
-    @State private var swapping = false
+    private struct SwapPrompt: Identifiable {
+        let id = UUID()
+        let revision: Int
+    }
+
+    @State private var swapPrompt: SwapPrompt?
     @State private var busy = false
     @State private var finishingLift = false
     @State private var failure: String?
@@ -54,7 +59,7 @@ struct LiftLogger: View {
                                     let draft = SetDraft(revision: revision, exercise: target.exercise, library: library,
                                                          kind: log.pendingSetKind(for: target))
                                     commit(.recordSet(target.id, draft.result), revision)
-                                }, commit: { commit($0, revision) }, swap: { swapping = true },
+                                }, commit: { commit($0, revision) }, swap: { swapPrompt = SwapPrompt(revision: revision) },
                                 change: { change = .init(kind: $0, log: log, calendar: state.training) })
                             }
                             if log.owner == .phone, log.active, log.executionOrder.isEmpty {
@@ -189,9 +194,9 @@ struct LiftLogger: View {
             .sheet(item: $change) { draft in
                 LiftChangeSheet(change: draft) { action in commit(action, draft.calendar.revision) }
             }
-            .sheet(isPresented: $swapping) {
+            .sheet(item: $swapPrompt) { prompt in
                 ExercisePicker(library: .constant(library), calendar: state.training, canCreate: false) {
-                    commit(.swap($0), revision)
+                    commit(.swap($0), prompt.revision)
                 }
             }
             .alert("Couldn’t Update Lift", isPresented: Binding(get: { failure != nil }, set: { _ in failure = nil })) {
@@ -297,18 +302,29 @@ struct LiftLogger: View {
                 if close, let original {
                     let isDiscard = action == .discardEmpty
                     let endDate = log?.finishedAt
+                    var companionAction: LiftHealthRecorder.CompanionEndAction = isDiscard ? .discard : .finish
                     if original.recordsHealth == true {
                         if isDiscard {
                             LiftHealthRecorder.shared.discard(original.id)
+                            companionAction = .discard
                         } else if let endDate {
+                            let preFinishSource = LiftHealthRecorder.shared.source
                             do {
-                                try await LiftHealthRecorder.shared.finish(original.id, at: endDate)
+                                companionAction = try await LiftHealthRecorder.shared.finish(original.id, at: endDate)
                             } catch {
                                 state.trainingError = "Sets saved. Check Apple Health before linking a workout."
+                                companionAction = (preFinishSource == .phone) ? .discard : (preFinishSource == .watchEndedLocally ? .none : .finish)
                             }
                         }
                     }
-                    state.notifyCompanionLiftEnded(execution: original.id, finishedAt: endDate, discarded: isDiscard)
+                    switch companionAction {
+                    case .finish:
+                        state.notifyCompanionLiftEnded(execution: original.id, finishedAt: endDate, discarded: false)
+                    case .discard:
+                        state.notifyCompanionLiftEnded(execution: original.id, finishedAt: nil, discarded: true)
+                    case .none:
+                        break
+                    }
                 }
                 if close { dismiss() }
             } catch { failure = error.localizedDescription }

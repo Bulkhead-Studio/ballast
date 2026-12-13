@@ -850,7 +850,8 @@ public struct BallastPhysiologyEngine: Sendable {
         let acwrAssessment = computeEWMAACWR(
             summariesThroughTarget: Array(summariesThroughTarget.suffix(60)),
             workoutsByDay: workoutsByDay,
-            restingHRBaseline: restingHRRef
+            restingHRBaseline: restingHRRef,
+            targetDay: targetDay
         )
         let strainAssessment = evaluateStrain(
             daySummary: targetSummary,
@@ -1504,9 +1505,36 @@ public struct BallastPhysiologyEngine: Sendable {
     public func computeEWMAACWR(
         summariesThroughTarget: [DailyHealthSummary],
         workoutsByDay: [String: [WorkoutDeltaRecord]],
-        restingHRBaseline: Double
+        restingHRBaseline: Double,
+        targetDay: String? = nil
     ) -> EWMAACWRAssessment? {
-        let ascending = summariesThroughTarget.sorted { $0.day < $1.day }
+        let ascending: [(day: String, summary: DailyHealthSummary?)]
+        if !summariesThroughTarget.isEmpty {
+            ascending = summariesThroughTarget
+                .sorted { $0.day < $1.day }
+                .map { ($0.day, $0) }
+        } else {
+            let filteredKeys = workoutsByDay.keys
+                .filter { targetDay == nil || $0 <= targetDay! }
+                .sorted()
+            guard let earliestKey = filteredKeys.first,
+                  let endKey = targetDay ?? filteredKeys.last,
+                  let endDate = BulkheadHealthCodec.date(fromDayString: endKey, timeZone: timeZone),
+                  let rawStart = BulkheadHealthCodec.date(fromDayString: earliestKey, timeZone: timeZone) else {
+                return nil
+            }
+            var cal = Calendar(identifier: .gregorian)
+            cal.timeZone = timeZone
+            let minStart = cal.date(byAdding: .day, value: -59, to: endDate) ?? rawStart
+            var cursor = max(rawStart, minStart)
+            var synthetic: [(day: String, summary: DailyHealthSummary?)] = []
+            while cursor <= endDate {
+                synthetic.append((BulkheadHealthCodec.dayString(from: cursor, timeZone: timeZone), nil))
+                guard let next = cal.date(byAdding: .day, value: 1, to: cursor) else { break }
+                cursor = next
+            }
+            ascending = synthetic
+        }
         guard !ascending.isEmpty else { return nil }
 
         let lambdaAcute = 2.0 / (7.0 + 1.0)     // 0.25
@@ -1515,10 +1543,10 @@ public struct BallastPhysiologyEngine: Sendable {
         var acuteEWMA: Double?
         var chronicEWMA: Double?
 
-        for summary in ascending {
+        for entry in ascending {
             let load = computeDailyInternalLoad(
-                daySummary: summary,
-                dayWorkouts: workoutsByDay[summary.day] ?? [],
+                daySummary: entry.summary,
+                dayWorkouts: workoutsByDay[entry.day] ?? [],
                 restingHRBaseline: restingHRBaseline
             )
             if let prevA = acuteEWMA, let prevC = chronicEWMA {

@@ -38,6 +38,10 @@ public struct WatchRunPlan: Codable, Identifiable, Equatable, Sendable {
         return plans
     }
 
+    public static func plan(for slot: TrainingSlot) -> Self? {
+        Self(slot)
+    }
+
     private init?(_ slot: TrainingSlot) {
         id = slot.id
         title = String(slot.title.prefix(70))
@@ -83,7 +87,8 @@ public struct WatchRunPlan: Codable, Identifiable, Equatable, Sendable {
     }
 
     public static func planID(in workout: HKWorkout) -> UUID? {
-        guard workout.workoutActivityType == .running, let bundle = Bundle.main.bundleIdentifier,
+        let cardioTypes: Set<HKWorkoutActivityType> = [.running, .cycling, .walking, .swimming]
+        guard cardioTypes.contains(workout.workoutActivityType), let bundle = Bundle.main.bundleIdentifier,
               [bundle, bundle + ".watchkitapp"].contains(workout.sourceRevision.source.bundleIdentifier),
               let metadata = workout.metadata else { return nil }
         return planID(metadata: metadata)
@@ -95,15 +100,28 @@ public struct WatchRunRecord: Codable, Sendable {
     public let plan: WatchRunPlan?
     public let startedAt: Date
     public let includeRoute: Bool
+    public let activityType: String?
+    public let indoor: Bool?
     public private(set) var saving = false
     public private(set) var index = 0
     public private(set) var startSeconds = 0.0
     public private(set) var startMetres = 0.0
 
-    public init(plan: WatchRunPlan?, includeRoute: Bool = false, now: Date = .now) {
+    public var resolvedActivity: String { activityType ?? "running" }
+    public var isIndoor: Bool { indoor ?? false }
+
+    public init(
+        plan: WatchRunPlan?,
+        includeRoute: Bool = false,
+        activityType: String = "running",
+        indoor: Bool = false,
+        now: Date = .now
+    ) {
         id = UUID()
         self.plan = plan
         self.includeRoute = includeRoute
+        self.activityType = activityType == "running" ? nil : activityType
+        self.indoor = indoor ? true : nil
         startedAt = now
     }
 

@@ -22,7 +22,7 @@
 
 Keep existing apps installed and stop using their widgets or Shortcuts during the transition. Follow the [migration steps](../../apps/ballast/README.md#moving-to-ballast).
 
-- Open Ballast and check your program, recent sets and Health access. **Settings → Diagnostics & webhooks** shows whether the app found its private iCloud container.
+- Open Ballast and check your program, recent sets and Health access. **Settings → Advanced & Diagnostics** shows whether the app found its private iCloud container.
 - Select **Nutrition → Points**. Check a known meal, targets and reminders before resuming food logging. If the log is empty or unavailable, keep the old app and verify the App Group and signing prefix.
 - Resolve held readings and disconnect the scale in the previous app. Pair it in Ballast, restore your settings and check that one new weigh-in produces one Health entry.
 - Check selected Watch features and replace any previous food widget with the Ballast widget. Test one entry and confirm it appears once.

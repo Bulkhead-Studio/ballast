@@ -25,6 +25,8 @@ final class WatchCompanionLift: NSObject, HKWorkoutSessionDelegate, HKLiveWorkou
     private var retiredExecutions: [UUID] = []
     private var sendingMetrics = false
     private var finishing = false
+    private var sessionGeneration = 0
+    private var lifecycleTask: Task<Void, Never>?
     private var debounceTask: Task<Void, Never>?
 
     private(set) var active = false
@@ -39,22 +41,42 @@ final class WatchCompanionLift: NSObject, HKWorkoutSessionDelegate, HKLiveWorkou
     var onHealthUnavailable: ((UUID?) -> Void)?
     var onEndedLocally: ((UUID?) -> Void)?
 
+    private func serialized(_ work: @escaping @MainActor () async -> Void) async {
+        let previous = lifecycleTask
+        let next = Task { @MainActor in
+            await previous?.value
+            await work()
+        }
+        lifecycleTask = next
+        await next.value
+    }
+
     func isRetired(_ execution: UUID) -> Bool {
         retiredExecutions.contains(execution)
     }
 
     func startFromPhone(configuration: HKWorkoutConfiguration, currentSnapshot: PhoneLiveLift?) async {
+        await serialized { [self] in
+            await self.startFromPhoneLocked(configuration: configuration, currentSnapshot: currentSnapshot)
+        }
+    }
+
+    private func startFromPhoneLocked(configuration: HKWorkoutConfiguration, currentSnapshot: PhoneLiveLift?) async {
         loadRetiredIfNeeded()
         // If an older session is still open for a different execution, close it cleanly first.
-        if let existing = session,
+        if session != nil,
            let incomingExec = currentSnapshot?.execution,
            let openExec = attachedMetadataExecution ?? persisted?.execution,
            openExec != incomingExec {
-            await finishSession(execution: openExec, at: Date(), allowUnbound: false)
+            await finishSessionLocked(execution: openExec, at: Date(), allowUnbound: false)
+        }
+
+        if let currentSnapshot, isRetired(currentSnapshot.execution) {
+            return
         }
 
         active = true
-        if let currentSnapshot, !isRetired(currentSnapshot.execution) {
+        if let currentSnapshot {
             liveLift = currentSnapshot
         }
         if let existing = session {
@@ -64,6 +86,10 @@ final class WatchCompanionLift: NSObject, HKWorkoutSessionDelegate, HKLiveWorkou
             sendMetrics()
             return
         }
+
+        sessionGeneration &+= 1
+        let generation = sessionGeneration
+        let requestedExec = liveLift?.execution
 
         var createdSession: HKWorkoutSession?
         do {
@@ -75,6 +101,10 @@ final class WatchCompanionLift: NSObject, HKWorkoutSessionDelegate, HKLiveWorkou
                 HKQuantityType(.activeEnergyBurned)
             ]
             try await store.requestAuthorization(toShare: [workoutType], read: readTypes)
+            guard generation == sessionGeneration, active,
+                  requestedExec.map({ !isRetired($0) }) ?? true else {
+                return
+            }
             guard store.authorizationStatus(for: workoutType) == .sharingAuthorized else {
                 throw CocoaError(.fileWriteNoPermission)
             }
@@ -112,16 +142,24 @@ final class WatchCompanionLift: NSObject, HKWorkoutSessionDelegate, HKLiveWorkou
                 createdSession.end()
                 createdSession.associatedWorkoutBuilder().discardWorkout()
             }
-            recordingHealth = false
-            session = nil
-            clearActivePersistencePreservingRetired()
-            let exec = liveLift?.execution
+            if generation == sessionGeneration {
+                recordingHealth = false
+                session = nil
+                clearActivePersistencePreservingRetired()
+            }
+            let exec = liveLift?.execution ?? requestedExec
             sendViaLink?(.healthUnavailable(execution: exec))
             onHealthUnavailable?(exec)
         }
     }
 
     func recover() async {
+        await serialized { [self] in
+            await self.recoverLocked()
+        }
+    }
+
+    private func recoverLocked() async {
         loadRetiredIfNeeded()
         guard session == nil, FileManager.default.fileExists(atPath: url.path) else { return }
         do {
@@ -144,14 +182,25 @@ final class WatchCompanionLift: NSObject, HKWorkoutSessionDelegate, HKLiveWorkou
                 clearActivePersistencePreservingRetired()
                 return
             }
+            sessionGeneration &+= 1
             persisted = saved
             session = workout
             active = true
             recordingHealth = true
-            attachedMetadataExecution = saved.execution
-            workout.delegate = self
             let builder = workout.associatedWorkoutBuilder()
+            let metadata = builder.metadata
+            if let exec = saved.execution,
+               metadata[HKMetadataKeyExternalUUID] as? String == exec.uuidString,
+               metadata[HKMetadataKeySyncIdentifier] as? String == StrengthWorkoutMetadataSeam(externalUUID: exec).syncIdentifier {
+                attachedMetadataExecution = exec
+            } else {
+                attachedMetadataExecution = nil
+            }
+            workout.delegate = self
             builder.delegate = self
+            if let exec = saved.execution, attachedMetadataExecution == nil {
+                await attachMetadataIfNeeded(execution: exec, builder: builder)
+            }
             try? await workout.startMirroringToCompanionDevice()
             updateMetrics(from: builder)
         } catch {
@@ -160,13 +209,19 @@ final class WatchCompanionLift: NSObject, HKWorkoutSessionDelegate, HKLiveWorkou
     }
 
     func applySnapshot(_ lift: PhoneLiveLift) async {
+        await serialized { [self] in
+            await self.applySnapshotLocked(lift)
+        }
+    }
+
+    private func applySnapshotLocked(_ lift: PhoneLiveLift) async {
         loadRetiredIfNeeded()
         guard !isRetired(lift.execution) else { return }
         // If an older session is open for a different lift execution, save it cleanly before accepting the new lift.
         if let openExec = attachedMetadataExecution ?? persisted?.execution,
            openExec != lift.execution,
            session != nil {
-            await finishSession(execution: openExec, at: Date(), allowUnbound: false)
+            await finishSessionLocked(execution: openExec, at: Date(), allowUnbound: false)
         }
         liveLift = lift
         active = true
@@ -179,25 +234,55 @@ final class WatchCompanionLift: NSObject, HKWorkoutSessionDelegate, HKLiveWorkou
         }
     }
 
-    func applyOutcome(_ outcome: CompanionOutcome) async {
-        loadRetiredIfNeeded()
-        if isRetired(outcome.execution) { return }
-        if outcome.discarded {
-            discardFromPhone(execution: outcome.execution)
-        } else {
-            await finishFromPhone(execution: outcome.execution, at: outcome.finishedAt ?? Date())
+    func applyOutcome(_ outcome: CompanionOutcome, activeLiveExecution: UUID? = nil) async {
+        await serialized { [self] in
+            self.loadRetiredIfNeeded()
+            if self.isRetired(outcome.execution) { return }
+            if outcome.discarded {
+                self.discardFromPhoneLocked(
+                    execution: outcome.execution,
+                    endedAt: outcome.endedAt,
+                    activeLiveExecution: activeLiveExecution
+                )
+            } else {
+                await self.finishFromPhoneLocked(
+                    execution: outcome.execution,
+                    at: outcome.finishedAt ?? outcome.endedAt,
+                    endedAt: outcome.endedAt,
+                    activeLiveExecution: activeLiveExecution
+                )
+            }
         }
     }
 
-    func finishFromPhone(execution: UUID?, at date: Date) async {
+    func finishFromPhone(execution: UUID?, at date: Date, endedAt: Date = Date(), activeLiveExecution: UUID? = nil) async {
+        await serialized { [self] in
+            await self.finishFromPhoneLocked(
+                execution: execution,
+                at: date,
+                endedAt: endedAt,
+                activeLiveExecution: activeLiveExecution
+            )
+        }
+    }
+
+    private func finishFromPhoneLocked(execution: UUID?, at date: Date, endedAt: Date, activeLiveExecution: UUID?) async {
         guard !finishing else { return }
+        loadRetiredIfNeeded()
         if let execution, isRetired(execution) { return }
         let currentExec = liveLift?.execution ?? attachedMetadataExecution ?? persisted?.execution
         if let execution {
-            if let currentExec, currentExec != execution { return }
+            if let currentExec, currentExec != execution {
+                rememberRetired(execution)
+                return
+            }
             if currentExec == nil {
                 // Never let a stale prior-lift completion kill a newly started unbound Watch session.
-                if let startedAt = persisted?.startedAt, date < startedAt {
+                if let activeLiveExecution, activeLiveExecution != execution {
+                    rememberRetired(execution)
+                    return
+                }
+                if let startedAt = persisted?.startedAt, endedAt < startedAt {
                     rememberRetired(execution)
                     return
                 }
@@ -207,30 +292,56 @@ final class WatchCompanionLift: NSObject, HKWorkoutSessionDelegate, HKLiveWorkou
                 }
             }
         }
-        await finishSession(execution: execution ?? currentExec, at: date, allowUnbound: false)
+        await finishSessionLocked(execution: execution ?? currentExec, at: date, allowUnbound: false)
     }
 
-    func discardFromPhone(execution: UUID?) {
+    func discardFromPhone(execution: UUID?, endedAt: Date = Date(), activeLiveExecution: UUID? = nil) async {
+        await serialized { [self] in
+            self.discardFromPhoneLocked(
+                execution: execution,
+                endedAt: endedAt,
+                activeLiveExecution: activeLiveExecution
+            )
+        }
+    }
+
+    private func discardFromPhoneLocked(execution: UUID?, endedAt: Date, activeLiveExecution: UUID?) {
+        loadRetiredIfNeeded()
         if let execution, isRetired(execution) { return }
         let currentExec = liveLift?.execution ?? attachedMetadataExecution ?? persisted?.execution
         if let execution {
-            if let currentExec, currentExec != execution { return }
-            if currentExec == nil && session == nil {
+            if let currentExec, currentExec != execution {
                 rememberRetired(execution)
                 return
             }
+            if currentExec == nil {
+                if let activeLiveExecution, activeLiveExecution != execution {
+                    rememberRetired(execution)
+                    return
+                }
+                if let startedAt = persisted?.startedAt, endedAt < startedAt {
+                    rememberRetired(execution)
+                    return
+                }
+                if session == nil {
+                    rememberRetired(execution)
+                    return
+                }
+            }
         }
         if let exec = execution ?? currentExec { rememberRetired(exec) }
-        discardSession()
+        discardSessionLocked()
     }
 
     func endLocallyOnWatch() async {
-        guard !finishing else { return }
-        let exec = liveLift?.execution ?? attachedMetadataExecution ?? persisted?.execution
-        if let exec { rememberRetired(exec) }
-        await finishSession(execution: exec, at: Date(), allowUnbound: true)
-        sendViaLink?(.watchEndedLocally(execution: exec))
-        onEndedLocally?(exec)
+        await serialized { [self] in
+            guard !self.finishing else { return }
+            let exec = self.liveLift?.execution ?? self.attachedMetadataExecution ?? self.persisted?.execution
+            if let exec { self.rememberRetired(exec) }
+            await self.finishSessionLocked(execution: exec, at: Date(), allowUnbound: true)
+            self.sendViaLink?(.watchEndedLocally(execution: exec))
+            self.onEndedLocally?(exec)
+        }
     }
 
     func logCurrentSet() {
@@ -293,12 +404,13 @@ final class WatchCompanionLift: NSObject, HKWorkoutSessionDelegate, HKLiveWorkou
         }
     }
 
-    private func finishSession(execution: UUID?, at date: Date, allowUnbound: Bool) async {
+    private func finishSessionLocked(execution: UUID?, at date: Date, allowUnbound: Bool) async {
         finishing = true
         defer { finishing = false }
+        let myGeneration = sessionGeneration
         if let execution { rememberRetired(execution) }
         guard let workout = session else {
-            clearActiveState()
+            if sessionGeneration == myGeneration { clearActiveState() }
             return
         }
         let builder = workout.associatedWorkoutBuilder()
@@ -313,7 +425,7 @@ final class WatchCompanionLift: NSObject, HKWorkoutSessionDelegate, HKLiveWorkou
             workout.end()
             builder.discardWorkout()
             message = "Workout wasn’t linked to iPhone, so Watch discarded the duplicate recording. Your sets are saved on iPhone."
-            clearActiveState()
+            if sessionGeneration == myGeneration { clearActiveState() }
             return
         }
         if var state = persisted {
@@ -331,10 +443,11 @@ final class WatchCompanionLift: NSObject, HKWorkoutSessionDelegate, HKLiveWorkou
         } catch {
             message = "Check Apple Health. Ballast won’t save this workout twice."
         }
-        clearActiveState()
+        if sessionGeneration == myGeneration { clearActiveState() }
     }
 
-    private func discardSession() {
+    private func discardSessionLocked() {
+        sessionGeneration &+= 1
         if let workout = session {
             session = nil
             workout.end()
@@ -446,7 +559,7 @@ final class WatchCompanionLift: NSObject, HKWorkoutSessionDelegate, HKLiveWorkou
                 case .finish(let exec, let end):
                     await self.finishFromPhone(execution: exec, at: end)
                 case .discard(let exec):
-                    self.discardFromPhone(execution: exec)
+                    await self.discardFromPhone(execution: exec)
                 default:
                     break
                 }

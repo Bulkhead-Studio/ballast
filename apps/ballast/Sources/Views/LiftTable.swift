@@ -43,7 +43,7 @@ struct LiftLine: Identifiable {
     }
     var title: String {
         switch setKind {
-        case .warmup: "Warm-up \(round)"
+        case .warmup: "Warm-up \(displayNumber)"
         case .failure: "Failure Set \(displayNumber)"
         case .dropSet: "Drop Set \(displayNumber)"
         case .normal: "Set \(displayNumber)"
@@ -87,12 +87,14 @@ struct LiftBlock: Identifiable {
         for i in blocks.indices {
             blocks[i].lines.sort { $0.order < $1.order }
             var workingIndex = 0
+            var warmupIndex = 0
             for j in blocks[i].lines.indices {
                 if !blocks[i].lines[j].warmup {
                     workingIndex += 1
                     blocks[i].lines[j].displayNumber = workingIndex
                 } else {
-                    blocks[i].lines[j].displayNumber = blocks[i].lines[j].round
+                    warmupIndex += 1
+                    blocks[i].lines[j].displayNumber = warmupIndex
                 }
             }
         }
@@ -138,7 +140,7 @@ struct LiftTable: View {
     private var exercise: StrengthExercise { block.exercise }
     private var variant: LiftVariant? { library.variant(exercise.variantID) }
     private var loaded: Bool { variant?.kind != .bodyweight }
-    private var ink: Color { BulkheadPalette.gaugeEmerald }
+    private var ink: Color { BallastInk.emerald(for: scheme) }
     private var current: Bool { block.lines.contains { $0.target != nil && $0.target?.id == next?.id } }
     private var readOnly: Bool { log.owner == .watch }
 
@@ -152,6 +154,7 @@ struct LiftTable: View {
 
     var body: some View {
         let previous = calendar.previousWork(for: exercise, excluding: sessionID)
+            .sorted { ($0.round, $0.at) < ($1.round, $1.at) }
         let suggestion = calendar.suggestion(for: exercise)
         let dark = scheme == .dark
 
@@ -521,8 +524,8 @@ struct LiftTable: View {
             .foregroundStyle(logged ? .primary : (active ? .primary : .secondary))
             .lineLimit(1)
             .minimumScaleFactor(0.75)
-            .frame(minWidth: width, minHeight: 34, alignment: .center)
             .padding(.horizontal, 4)
+            .frame(width: width, height: 34, alignment: .center)
             .background(
                 logged
                     ? ink.opacity(dark ? 0.18 : 0.12)

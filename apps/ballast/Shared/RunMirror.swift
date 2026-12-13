@@ -11,12 +11,29 @@ struct RunMetrics: Codable, Equatable, Sendable {
     var bpm: Double?
     var speed: Double?
     var paused = false
+    var activityType: String?
+
+    var resolvedActivity: String { activityType ?? "running" }
+
+    var symbolName: String {
+        switch resolvedActivity {
+        case "cycling": "bicycle"
+        case "walking": "figure.walk"
+        case "swimming": "figure.pool.swim"
+        default: "figure.run"
+        }
+    }
 
     var distance: String { String(format: "%.2f", metres / 1000) }
 
     var pace: String {
         guard let speed, speed > 0.2 else { return "–:––" }
         return Self.clock(1000 / speed)
+    }
+
+    var speedKmh: String {
+        guard let speed, speed > 0.1 else { return "–" }
+        return String(format: "%.1f", speed * 3.6)
     }
 
     static func clock(_ seconds: Double) -> String {
@@ -38,7 +55,7 @@ final class RunMirror: NSObject, HKWorkoutSessionDelegate {
         store.workoutSessionMirroringStartHandler = { [weak self] session in
             Task { @MainActor in
                 switch session.workoutConfiguration.activityType {
-                case .running:
+                case .running, .cycling, .walking, .swimming:
                     guard let self else { return }
                     self.session = session
                     self.metrics = nil
@@ -87,10 +104,18 @@ struct RunMirrorView: View {
     var body: some View {
         if let metrics = RunMirror.shared.metrics {
             HStack(spacing: 12) {
-                Label(metrics.paused ? "Paused" : "Watch", systemImage: metrics.paused ? "pause.fill" : "figure.run")
+                Label(metrics.paused ? "Paused" : "Watch", systemImage: metrics.paused ? "pause.fill" : metrics.symbolName)
                 Spacer()
-                Text(metrics.distance + " km")
-                Text(metrics.pace + " /km")
+                if metrics.resolvedActivity == "swimming" {
+                    Text("\(Int(metrics.metres.rounded())) m")
+                    Text(RunMetrics.clock(metrics.seconds))
+                } else if metrics.resolvedActivity == "cycling" {
+                    Text(metrics.distance + " km")
+                    Text(metrics.speedKmh + " km/h")
+                } else {
+                    Text(metrics.distance + " km")
+                    Text(metrics.pace + " /km")
+                }
                 if let bpm = metrics.bpm { Text(bpm.formatted(.number.precision(.fractionLength(0))) + " bpm") }
             }
             .font(.subheadline.monospacedDigit().weight(.medium))

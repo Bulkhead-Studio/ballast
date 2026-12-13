@@ -331,6 +331,7 @@ public struct LiftRecord: Codable, Equatable, Identifiable, Sendable {
         case removeLastWithKind(Date?, Bool?, LiftSetID, LiftSetKind?)
         case correct(Int, SetPerformance)
         case swap(Int, StrengthExercise?)
+        case swapWithKinds(Int, StrengthExercise?, [String: LiftSetKind]?)
         case restoreKind(LiftSetID, LiftSetKind?)
     }
     private var undo: Undo?
@@ -542,9 +543,13 @@ public struct LiftRecord: Codable, Equatable, Identifiable, Sendable {
             // Do not import the replacement's previous warm-up plan into an active lift.
             exercise.warmups = nil
             try library.validate(exercise)
-            undo = .swap(target.index, replacements[target.index])
+            let previousKinds = pendingKinds
+            let previousReplacement = replacements[target.index]
             replacements[target.index] = exercise
             prunePendingKinds()
+            undo = pendingKinds == previousKinds
+                ? .swap(target.index, previousReplacement)
+                : .swapWithKinds(target.index, previousReplacement, previousKinds)
         case .correct(let id, let result):
             guard let i = rows.firstIndex(where: { $0.id == id }), let old = rows[i].performance else { throw invalid }
             if rows[i].position == nil && !result.warmup { throw invalid }
@@ -572,6 +577,9 @@ public struct LiftRecord: Codable, Equatable, Identifiable, Sendable {
                 }
             case .correct(let index, let prior): rows[index].performance = prior
             case .swap(let index, let prior): replacements[index] = prior
+            case .swapWithKinds(let index, let prior, let priorKinds):
+                replacements[index] = prior
+                pendingKinds = priorKinds
             case .restoreKind(let slotID, let priorKind):
                 var map = pendingKinds ?? [:]
                 if let priorKind { map[slotID.storageKey] = priorKind }

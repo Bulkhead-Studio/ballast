@@ -20,6 +20,7 @@ final class WatchState {
     let run = RunRecorder()
     let companion = WatchCompanionLift()
     private var lastPhoneLiveLift: PhoneLiveLift?
+    private var lastCardioLaunch: WatchCardioLaunch?
     private var unavailableCompanionExec: UUID?
     private var localEndedCompanionExec: UUID?
     private var activationTask: Task<Void, Never>?
@@ -105,20 +106,51 @@ final class WatchState {
 
     func handlePhoneLaunchedWorkout(_ configuration: HKWorkoutConfiguration) async {
         await activate()
-        if configuration.activityType == .running {
-            await startRun(plan: runs.first, includeRoute: configuration.locationType != .indoor)
-            return
+        switch configuration.activityType {
+        case .traditionalStrengthTraining, .functionalStrengthTraining:
+            guard !run.active, !journal.started || journal.complete else {
+                let exec = lastPhoneLiveLift?.execution
+                unavailableCompanionExec = exec
+                link.sendPacket(.healthUnavailable(execution: exec))
+                publish()
+                return
+            }
+            unavailableCompanionExec = nil
+            localEndedCompanionExec = nil
+            await companion.startFromPhone(configuration: configuration, currentSnapshot: lastPhoneLiveLift)
+        case .running, .cycling, .walking, .swimming:
+            guard !companion.active, !run.active, !journal.started || journal.complete else { return }
+            let routeOptIn = UserDefaults.standard.bool(forKey: "run.route")
+            let includeRoute = routeOptIn && configuration.locationType == .outdoor && configuration.activityType != .swimming
+            let matchedPlan: WatchRunPlan? = {
+                guard let launch = lastCardioLaunch,
+                      abs(launch.createdAt.timeIntervalSinceNow) <= 120,
+                      Self.matchesActivity(launch.activity, configuration.activityType) else {
+                    return nil
+                }
+                lastCardioLaunch = nil
+                guard let slotID = launch.plannedSlotID else { return nil }
+                return launch.plan ?? runs.first(where: { $0.id == slotID })
+            }()
+            await startCardio(
+                plan: matchedPlan,
+                includeRoute: includeRoute,
+                activityType: configuration.activityType,
+                locationType: configuration.locationType
+            )
+        default:
+            break
         }
-        guard !run.active, !journal.started || journal.complete else {
-            let exec = lastPhoneLiveLift?.execution
-            unavailableCompanionExec = exec
-            link.sendPacket(.healthUnavailable(execution: exec))
-            publish()
-            return
+    }
+
+    private static func matchesActivity(_ name: String, _ type: HKWorkoutActivityType) -> Bool {
+        switch (name.lowercased(), type) {
+        case ("running", .running), ("trail_running", .running), ("track_running", .running): true
+        case ("cycling", .cycling), ("indoor_cycling", .cycling): true
+        case ("walking", .walking): true
+        case ("swimming", .swimming), ("pool_swimming", .swimming), ("open_water_swimming", .swimming): true
+        default: false
         }
-        unavailableCompanionExec = nil
-        localEndedCompanionExec = nil
-        await companion.startFromPhone(configuration: configuration, currentSnapshot: lastPhoneLiveLift)
     }
 
     private func receiveLivePacket(_ packet: LiftMirrorPacket) {
@@ -133,7 +165,7 @@ final class WatchState {
             Task { await companion.finishFromPhone(execution: exec, at: end) }
         case .discard(let exec):
             if let exec, lastPhoneLiveLift?.execution == exec { lastPhoneLiveLift = nil }
-            companion.discardFromPhone(execution: exec)
+            Task { await companion.discardFromPhone(execution: exec) }
         default:
             break
         }
@@ -159,12 +191,15 @@ final class WatchState {
 
                 let outcomes = reply.endedCompanions ?? []
                 let incomingLive = reply.liveLift
+                if let launch = reply.cardioLaunch {
+                    lastCardioLaunch = launch
+                }
                 if !outcomes.isEmpty || incomingLive != nil {
                     Task { @MainActor [weak self] in
                         guard let self else { return }
                         for outcome in outcomes {
                             if self.lastPhoneLiveLift?.execution == outcome.execution { self.lastPhoneLiveLift = nil }
-                            await self.companion.applyOutcome(outcome)
+                            await self.companion.applyOutcome(outcome, activeLiveExecution: incomingLive?.execution)
                         }
                         if let live = incomingLive {
                             self.lastPhoneLiveLift = live
@@ -192,11 +227,23 @@ final class WatchState {
     }
 
     func startRun(plan: WatchRunPlan?, includeRoute: Bool) async {
-        guard ready, running, !busy, !run.active, !journal.started || journal.complete else { return }
+        guard ready, running, !busy, !companion.active, !run.active, !journal.started || journal.complete else { return }
         if let plan, !runs.contains(plan) { problem = "This run changed. Choose it again."; return }
         busy = true
         defer { busy = false; link.refresh() }
-        await run.start(plan: plan, includeRoute: includeRoute)
+        await run.start(plan: plan, includeRoute: includeRoute, activityType: .running, locationType: .outdoor)
+    }
+
+    func startCardio(
+        plan: WatchRunPlan?,
+        includeRoute: Bool,
+        activityType: HKWorkoutActivityType,
+        locationType: HKWorkoutSessionLocationType
+    ) async {
+        guard ready, running, !busy, !companion.active, !run.active, !journal.started || journal.complete else { return }
+        busy = true
+        defer { busy = false; link.refresh() }
+        await run.start(plan: plan, includeRoute: includeRoute, activityType: activityType, locationType: locationType)
     }
 
     func start(health: Bool) async {

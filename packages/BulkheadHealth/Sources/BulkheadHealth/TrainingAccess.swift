@@ -37,15 +37,17 @@ extension TrainingCalendar {
 
     func effectiveAgentGrant(_ agentID: String, config: BallastConfig, now: Date = Date()) -> AgentGrant? {
         guard config.permitsAgent(agentID) else { return nil }
-        if let explicit = activeAgentGrant(agentID, now: now) {
-            guard agentID != AgentGrant.builtInID || explicit.provider == config.aiMode else { return nil }
-            return explicit.limited(to: config)
-        }
+        // Under single-switch Open MCP, external clients use unified feature-scoped access
+        // so legacy narrow explicit grants cannot permanently lock out upgraded users.
         if agentID != AgentGrant.builtInID,
            Self.validAgentID(agentID),
            config.scopes.ballastMCP,
            config.scopes.openMCPAccess {
             return AgentGrant.openMCP(agentID: agentID).limited(to: config)
+        }
+        if let explicit = activeAgentGrant(agentID, now: now) {
+            guard agentID != AgentGrant.builtInID || explicit.provider == config.aiMode else { return nil }
+            return explicit.limited(to: config)
         }
         return nil
     }

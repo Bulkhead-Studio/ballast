@@ -77,6 +77,10 @@ struct ScaleDashboard: View {
         hasLoadedSummary ? cachedGoalProgress : WeightGoalEngine.evaluate(goal: engine.weightGoal, analysis: activeWeightAnalysis)
     }
 
+    private var activePill: OutlierPillSnapshot? {
+        hasLoadedSummary ? cachedPill : OutlierPillSnapshot(analysis: activeWeightAnalysis, version: engine.archiveVersion)
+    }
+
     private var activeSparklineValues: [Double] {
         if hasLoadedSummary { return cachedSparklineValues }
         let analysis = activeWeightAnalysis
@@ -272,7 +276,7 @@ struct ScaleDashboard: View {
                     heldReviewPill(newest: newestHeld, count: engine.heldWeighIns.count)
                         .padding(.top, 10)
                         .transition(.move(edge: .top).combined(with: .opacity))
-                } else if engine.phase != .measuring, let pill = cachedPill,
+                } else if engine.phase != .measuring, let pill = activePill,
                           pill.isCurrent(version: engine.archiveVersion, latestSyncedAt: engine.latestSyncedAt) {
                     TimelineView(.explicit([pill.date, pill.expires, pill.midnight].sorted())) { context in
                         if context.date >= pill.date && context.date < pill.midnight {
