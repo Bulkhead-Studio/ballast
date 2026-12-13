@@ -252,18 +252,18 @@ private struct FeatureFixture {
         medications: [MedicationRecord(displayName: "Magnesium")],
         recentDoses: []
     )
-    try fixture.store.saveMedications(populated)
-    #expect(try fixture.store.loadMedications()?.medications.count == 1)
+    try fixture.store.saveMedicationsSnapshot(populated)
+    #expect(try fixture.store.loadMedicationsSnapshot()?.medications.count == 1)
 
     // Locked database throws and must keep existing cached medications intact.
     let lockedEngine = fixture.engine(FeatureReader(medications: nil, medicationsLocked: true))
     _ = await lockedEngine.syncNow(now: fixture.now.addingTimeInterval(60))
-    #expect(try fixture.store.loadMedications()?.medications.count == 1)
+    #expect(try fixture.store.loadMedicationsSnapshot()?.medications.count == 1)
 
     // Revoked / empty HealthKit medications snapshot must overwrite cache so stale medications disappear.
     let emptySnapshot = MedicationsSnapshot(updatedAt: fixture.now.addingTimeInterval(120), medications: [], recentDoses: [])
     let revokedEngine = fixture.engine(FeatureReader(medications: emptySnapshot))
     let outcome = await revokedEngine.syncNow(now: fixture.now.addingTimeInterval(120))
     #expect(outcome.status.lastError == nil)
-    #expect(try fixture.store.loadMedications()?.medications.isEmpty == true)
+    #expect(try fixture.store.loadMedicationsSnapshot()?.medications.isEmpty == true)
 }

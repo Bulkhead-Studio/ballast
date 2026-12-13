@@ -347,18 +347,18 @@ private struct AgentSession {
     defer { try? FileManager.default.removeItem(at: dir) }
     let store = CoordinatedContainerFileStore(rootURL: dir)
     let router = BallastCommandRouter(store: store)
-    let owner = UUID()
-    var calendar = try store.loadTrainingCalendar() ?? TrainingCalendar()
-    calendar.ownerID = owner
     // An expired legacy grant must NOT lock out single-switch open MCP access.
-    calendar.agentGrants = [
-        "coach": AgentGrant(
+    let phone = try await grantAccess(store, agentID: "coach", capabilities: [.trainingRead])
+    let owner = try #require(try router.trainingCalendar().ownerID)
+    try await phone.setAgentGrant(
+        agentID: "coach",
+        grant: AgentGrant(
             agentID: "coach",
             capabilities: [.trainingRead],
             expiresAt: Date().addingTimeInterval(-3600)
-        )
-    ]
-    try store.saveTrainingCalendar(calendar)
+        ),
+        now: Date().addingTimeInterval(-7200)
+    )
 
     // Upgraded users with legacy journal: false must still be able to log condition episodes under Open MCP.
     _ = try router.updateConfig(.init(

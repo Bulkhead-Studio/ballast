@@ -15,6 +15,12 @@ final class LiftTests: XCTestCase {
         element.tap()
     }
 
+    private func reveal(_ element: XCUIElement, in app: XCUIApplication) {
+        for _ in 0..<5 where !(element.waitForExistence(timeout: 1) && element.isHittable) {
+            app.swipeUp()
+        }
+    }
+
     private func capture(_ title: String) {
         let attachment = XCTAttachment(screenshot: XCUIScreen.main.screenshot())
         attachment.name = title
@@ -41,7 +47,9 @@ final class LiftTests: XCTestCase {
         app.launchArguments = ["-ballast.hasSeenWelcome", "YES", "-ballast.lift.includeHealth", "NO"]
         app.launch()
         try tap(app.tabBars.buttons["Train"])
-        try tap(app.buttons["Start Empty Lift"])
+        try tap(app.buttons["Add"])
+        try tap(app.buttons["Start Empty Workout"])
+        try tap(app.buttons["Strength Lift"])
         XCTAssertTrue(app.staticTexts["Ready to lift"].waitForExistence(timeout: 5))
         try tap(app.buttons["Add Exercise"])
         try tap(app.buttons["Pull-up"])
@@ -65,7 +73,8 @@ final class LiftTests: XCTestCase {
         try tap(app.buttons["Lift Options"])
         try tap(app.buttons["Finish Early"])
         try tap(app.buttons["Skip Remaining Sets and Finish"])
-        XCTAssertTrue(app.buttons["Start Empty Lift"].waitForExistence(timeout: 5))
+        let startPill = app.buttons.matching(NSPredicate(format: "label BEGINSWITH 'Start '")).firstMatch
+        XCTAssertTrue(startPill.waitForExistence(timeout: 5))
         XCTAssertFalse(resume.exists)
     }
 
@@ -76,7 +85,7 @@ final class LiftTests: XCTestCase {
         try tap(app.buttons["Push-up"])
         try tap(app.buttons["Add 1 Exercise"])
         try tap(app.buttons["Save"])
-        if !session.waitForExistence(timeout: 2) { app.swipeUp() }
+        reveal(session, in: app)
         try tap(session)
         try tap(app.buttons["Start Lift"])
         XCTAssertTrue(app.buttons["Log Set"].waitForExistence(timeout: 5))
@@ -98,7 +107,7 @@ final class LiftTests: XCTestCase {
         XCTAssertTrue(app.staticTexts["Set 3 of 3"].exists)
         try tap(app.buttons["Log Set"])
         try tap(app.buttons["Finish Lift"])
-        if !session.waitForExistence(timeout: 2) { app.swipeUp() }
+        reveal(session, in: app)
         try tap(session)
         XCTAssertTrue(app.buttons["View Log"].waitForExistence(timeout: 5))
     }
@@ -113,7 +122,7 @@ final class LiftTests: XCTestCase {
         app.textFields["Exercise Name"].typeText(custom)
         try tap(app.navigationBars["Custom Exercise"].buttons["Add"])
         try tap(app.buttons["Save"])
-        if !session.waitForExistence(timeout: 2) { app.swipeUp() }
+        reveal(session, in: app)
         try tap(session)
         XCTAssertTrue(app.staticTexts[custom].waitForExistence(timeout: 5))
         try tap(app.buttons["Skip Session"])
@@ -131,7 +140,7 @@ final class LiftTests: XCTestCase {
         try tap(app.buttons["Add Warm-Up"])
         try tap(app.navigationBars.buttons.element(boundBy: 0))
         try tap(app.buttons["Save"])
-        if !session.waitForExistence(timeout: 2) { app.swipeUp() }
+        reveal(session, in: app)
         try tap(session)
         try tap(app.buttons["Start Lift"])
         XCTAssertTrue(app.buttons["Set type for Warm-up 1, Push-up"].waitForExistence(timeout: 5))
@@ -154,7 +163,7 @@ final class LiftTests: XCTestCase {
         capture("Skipped warm-up and second set")
         try tap(app.buttons["Log Set"])
         try tap(app.buttons["Finish Lift"])
-        if !session.waitForExistence(timeout: 2) { app.swipeUp() }
+        reveal(session, in: app)
         try tap(session)
         XCTAssertTrue(app.buttons["View Log"].waitForExistence(timeout: 5))
     }
@@ -182,7 +191,7 @@ final class LiftTests: XCTestCase {
         app.textFields["Load"].typeText("20")
         try tap(app.navigationBars.buttons.element(boundBy: 0))
         try tap(app.buttons["Save"])
-        if !session.waitForExistence(timeout: 2) { app.swipeUp() }
+        reveal(session, in: app)
         try tap(session)
         try tap(app.buttons["Start Lift"])
         try tap(app.buttons["Log Set"])

@@ -196,7 +196,7 @@ import WorkoutKit
         press.warmups = [.init(count: 10, load: 12)]
         let alt = try #require(calendar.strengthLibrary.variant("pushup")?.prescription())
         let slot = TrainingSlot(day: "2026-12-13", title: "Upper", activity: "strength_training", exercises: [press])
-        try calendar.apply(.init(actions: [.put(slot)]), now: now)
+        calendar.entries = [.init(slot: slot)]
         func perform(_ action: LiftAction) throws {
             try calendar.performLift(.init(sessionID: slot.id, revision: calendar.revision, action: action), now: now)
         }
@@ -213,10 +213,10 @@ import WorkoutKit
         try perform(.setKind(firstWork.id, .warmup))
         let liftBefore = try #require(calendar.entries[0].lift)
         let remaining = liftBefore.remaining
-        #expect(liftBefore.display(for: remaining[0]).label == "Warm-up 1")
-        #expect(liftBefore.display(for: remaining[1]).label == "Warm-up 2")
-        #expect(liftBefore.display(for: remaining[2]).label == "Set 1")
-        #expect(liftBefore.display(for: remaining[2]).totalWorking == 2)
+        #expect(liftBefore.display(for: remaining[0]).label == "Warm-up 1 of 2")
+        #expect(liftBefore.display(for: remaining[1]).label == "Warm-up 2 of 2")
+        #expect(liftBefore.display(for: remaining[2]).label == "Set 1 of 2")
+        #expect(liftBefore.display(for: remaining[2]).workingTotal == 2)
 
         // Logging a tagged Failure set and undoing restores the Failure badge on that slot.
         try perform(.setKind(remaining[2].id, .failure))

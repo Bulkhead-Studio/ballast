@@ -119,6 +119,17 @@ struct LiftPrescription: View {
         }
         .navigationTitle(targetOnly ? "Edit Target" : exercise.name)
         .navigationBarTitleDisplayMode(.inline)
+        .sheet(isPresented: $adding) {
+            if let variant {
+                StationEditor(station: GymStation(gym: "", name: "", kind: variant.kind, unit: exercise.unit),
+                              existing: false, fixedKind: true) { station in
+                    library.stations.append(station)
+                    if exercise.unit != station.unit { exercise.clearLoads() }
+                    exercise.stationID = station.id
+                    exercise.unit = station.unit
+                }
+            }
+        }
     }
 
     private var identity: some View {
@@ -265,15 +276,6 @@ struct LiftPrescription: View {
         }
         DisclosureGroup("Gym Inventory (Optional)") {
             Button("Add Station", systemImage: "plus") { adding = true }
-        }
-        .sheet(isPresented: $adding) {
-            StationEditor(station: GymStation(gym: "", name: "", kind: variant.kind, unit: exercise.unit),
-                          existing: false, fixedKind: true) { station in
-                library.stations.append(station)
-                if exercise.unit != station.unit { exercise.clearLoads() }
-                exercise.stationID = station.id
-                exercise.unit = station.unit
-            }
         }
     }
 

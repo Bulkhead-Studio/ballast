@@ -240,7 +240,7 @@ import BulkheadHealth
 
     // Idempotent Watch command packets and bounded endedCompanions round-trip cleanly.
     let commandID = UUID()
-    let logPacket = LiftMirrorPacket.logCurrentSet(execution: live.executionID, targetID: nextTarget.id, commandID: commandID)
+    let logPacket = LiftMirrorPacket.logCurrentSet(execution: live.execution, targetID: nextTarget.id, commandID: commandID)
     #expect(try JSONDecoder().decode(LiftMirrorPacket.self, from: JSONEncoder().encode(logPacket)) == logPacket)
 
     let ended = (0..<12).map { i in

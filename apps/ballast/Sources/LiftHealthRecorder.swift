@@ -57,7 +57,7 @@ final class LiftHealthRecorder: NSObject, HKWorkoutSessionDelegate {
     func startCardioOnWatch(activity: String, indoor: Bool) async throws {
         guard HKHealthStore.isHealthDataAvailable() else { throw CocoaError(.featureUnsupported) }
         let config = HKWorkoutConfiguration()
-        config.activityType = HealthActivityTypeMapper.hkActivityType(from: activity)
+        config.activityType = HealthActivityTypeMapper.activityType(from: activity) ?? .other
         config.locationType = indoor ? .indoor : .outdoor
         try await store.startWatchApp(toHandle: config)
     }
