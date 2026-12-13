@@ -149,6 +149,8 @@ struct PhoneReport: Codable, Sendable {
     let liveLift: PhoneLiveLift?
     let endedCompanions: [CompanionOutcome]?
     let cardioLaunch: WatchCardioLaunch?
+    let maxHeartRateBPM: Double?
+    let restingHeartRateBPM: Double?
 
     init(
         offer: WatchOffer?,
@@ -157,7 +159,9 @@ struct PhoneReport: Codable, Sendable {
         training: TrainingCalendar = .init(),
         liveLift: PhoneLiveLift? = nil,
         endedCompanions: [CompanionOutcome]? = nil,
-        cardioLaunch: WatchCardioLaunch? = nil
+        cardioLaunch: WatchCardioLaunch? = nil,
+        maxHeartRateBPM: Double? = nil,
+        restingHeartRateBPM: Double? = nil
     ) {
         self.offer = offer
         self.released = released
@@ -167,6 +171,8 @@ struct PhoneReport: Codable, Sendable {
         self.liveLift = liveLift
         self.endedCompanions = (endedCompanions?.isEmpty == false) ? Array(endedCompanions!.suffix(8)) : nil
         self.cardioLaunch = cardioLaunch
+        self.maxHeartRateBPM = maxHeartRateBPM
+        self.restingHeartRateBPM = restingHeartRateBPM
     }
 }
 

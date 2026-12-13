@@ -43,8 +43,7 @@ struct TrainView: View {
     }
 
     private var hasOptions: Bool {
-        !state.ownsCalendar || state.config.aiEnabled || program != nil || state.features.running ||
-            (!copyable.isEmpty && maxCopies > 0)
+        !state.ownsCalendar || state.config.aiEnabled || program != nil || (!copyable.isEmpty && maxCopies > 0)
     }
 
     private func enabled(_ slot: TrainingSlot) -> Bool {
@@ -196,7 +195,6 @@ struct TrainView: View {
                         }
                         weekContents
                         fitnessMetricsSection
-                        if state.features.running { otherWatchWorkouts }
                         Section("Recent Workouts") {
                             if recent.isEmpty {
                                 Text("Workouts from Apple Health will appear here.").foregroundStyle(.secondary)
@@ -239,7 +237,7 @@ struct TrainView: View {
                 .padding(.trailing, 18)
                 .padding(.bottom, 16)
             }
-            .confirmationDialog("Undo the last edit and update the Watch schedule?", isPresented: Binding(
+            .confirmationDialog("Undo the last calendar edit?", isPresented: Binding(
                 get: { undoRevision != nil }, set: { if !$0 { undoRevision = nil } }
             ), titleVisibility: .visible, presenting: undoRevision) { revision in
                 Button("Undo Edit") {
@@ -272,7 +270,6 @@ struct TrainView: View {
                                 if !copyable.isEmpty && maxCopies > 0 {
                                     Button("Copy Week", systemImage: "doc.on.doc") { copying = true }
                                 }
-                                if state.features.running { watchAccess }
                             }
                         }
                     }
@@ -881,28 +878,6 @@ struct TrainView: View {
         }.padding(.vertical, 5)
     }
 
-    @ViewBuilder private var otherWatchWorkouts: some View {
-        let others = state.scheduledWatchPlans.filter { !state.training.manages($0) }
-        if !others.isEmpty {
-            Section {
-                DisclosureGroup("Other Watch Workouts (\(others.count))") {
-                    ForEach(Array(others.enumerated()), id: \.offset) { _, plan in
-                        Label {
-                            VStack(alignment: .leading) {
-                                Text(plan.displayName)
-                                if let date = plan.scheduledDate {
-                                    Text(date, format: .dateTime.month().day().hour().minute()).font(.caption).foregroundStyle(.secondary)
-                                }
-                            }
-                        } icon: {
-                            Image(systemName: plan.isComplete ? "checkmark.circle" : trainingIcon(for: plan.activityType))
-                        }
-                    }
-                }
-            }
-        }
-    }
-
     @ViewBuilder private var addActions: some View {
         if state.features.strength { Button("New Strength Session", systemImage: "dumbbell.fill") { add(lift: true) } }
         if state.features.running { Button("New Run", systemImage: "figure.run") { add(lift: false) } }
@@ -941,22 +916,6 @@ struct TrainView: View {
             title: title, activity: activity,
             goal: PlannedWorkoutStep(goalKind: .open)
         )
-    }
-
-    @ViewBuilder private var watchAccess: some View {
-        switch state.watchAuthState {
-        case .notDetermined:
-            Button("Connect Apple Watch", systemImage: "applewatch") {
-                Task { await state.authorizeWorkoutKit() }
-            }
-        case .denied: Text("Apple Watch access denied")
-        case .restricted: Text("Apple Watch access restricted")
-        case .unsupported: Text("Watch scheduling unavailable")
-        case .authorized:
-            Button("Sync Watch Schedule", systemImage: "arrow.clockwise") {
-                Task { await state.refreshTraining() }
-            }
-        }
     }
 }
 

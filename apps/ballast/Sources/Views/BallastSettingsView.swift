@@ -251,8 +251,8 @@ private struct AdvancedSettingsView: View {
                     LabeledContent("CloudKit Push", value: state.cloudKitResult.state.rawValue)
                 }
                 if state.features.running {
-                    LabeledContent("Watch Access", value: state.watchAuthState.rawValue)
-                    LabeledContent("On Apple Watch", value: "\(state.scheduledWatchPlans.count)")
+                    LabeledContent("Ballast Watch", value: state.isWatchAppAvailable ? "Installed" : "Not paired")
+                    LabeledContent("Synced Workouts", value: "\(WatchRunPlan.upcoming(in: state.training).count)")
                 }
                 if state.features.usesHealthSummary, let lastSync = state.syncStatus.lastSuccessAt {
                     LabeledContent("Last sync", value: lastSync.formatted(date: .abbreviated, time: .shortened))

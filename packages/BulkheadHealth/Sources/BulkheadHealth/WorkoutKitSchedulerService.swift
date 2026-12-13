@@ -371,6 +371,38 @@ public struct LiveWorkoutKitScheduler: WatchWorkoutScheduling {
     }
 }
 
+/// Retires WorkoutKit scheduling in favor of Ballast Watch while silently retracting any legacy
+/// Ballast-managed WorkoutKit rows if WorkoutKit was previously authorized. Never prompts or schedules.
+public struct BallastWatchOwnedScheduler: WatchWorkoutScheduling {
+    public init() {}
+
+    public func isSupported() -> Bool { false }
+
+    public func authorizationState() async -> WatchSchedulerAuthState {
+        guard WorkoutScheduler.isSupported else { return .unsupported }
+        let state = await WorkoutScheduler.shared.authorizationState
+        guard state == .authorized else { return .unsupported }
+        let rows = await WorkoutScheduler.shared.scheduledWorkouts
+        return rows.isEmpty ? .unsupported : .authorized
+    }
+
+    public func requestAuthorization() async -> WatchSchedulerAuthState { .unsupported }
+
+    public func schedule(_ planned: PlannedWatchWorkout) async throws -> WorkoutPlan {
+        throw CocoaError(.featureUnsupported)
+    }
+
+    public func remove(_ planned: PlannedWatchWorkout) async throws {
+        try await LiveWorkoutKitScheduler().remove(planned)
+    }
+
+    public func scheduledPlans() async -> [ScheduledWatchPlanSummary] {
+        await LiveWorkoutKitScheduler().scheduledPlans()
+    }
+
+    public var capacity: Int { 0 }
+}
+
 /// Processes agent-written `PlannedWatchWorkout` files in `inbox/planned-workouts/` and synchronizes
 /// them with Apple Watch `WorkoutScheduler` (scheduling `.pending` and removing `.cancelled`).
 public struct InboxSyncReport: Equatable, Sendable {

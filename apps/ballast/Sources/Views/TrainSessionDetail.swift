@@ -1,9 +1,8 @@
-// TrainSessionDetail — Session prescription, verified delivery and optional workout link.
+// TrainSessionDetail — Session prescription, Ballast Watch launch, and optional Apple Health link.
 // INVARIANT: Health recording is opt-in. Linking matches a specific, unclaimed activity.
-// WHY: A calendar slot can be overdue, marked complete by Workout or linked to an actual recording.
+// WHY: Ballast Watch owns cardio recording directly and saves finished workouts to Apple Health.
 
 import SwiftUI
-import WorkoutKit
 import BulkheadHealth
 
 struct TrainSessionDetail: View {
@@ -130,7 +129,6 @@ struct TrainSessionDetail: View {
                 } else {
                     LabeledContent(slot.kind == .pacer ? "Pacer" : "Goal", value: slot.trainSummary)
                 }
-                if state.ownsCalendar, let plan = slot.watchPlan { WorkoutPreviewButton(plan: plan) }
             }
         }
     }
@@ -208,39 +206,37 @@ struct TrainSessionDetail: View {
     }
 
     @ViewBuilder private func watchSection(_ entry: TrainingEntry) -> some View {
-        Section("Apple Watch") {
-            if state.isWatchAppAvailable && LiftHealthRecorder.supportedCardioActivity(from: entry.slot.activity) != nil {
-                Button("Start on Apple Watch", systemImage: "applewatch.radiowaves.left.and.right") {
-                    busy = true
-                    Task {
-                        defer { busy = false }
-                        do {
-                            try await state.launchCardioOnWatch(
-                                entry: entry,
-                                activity: entry.slot.activity,
-                                title: entry.slot.title,
-                                indoor: entry.slot.indoor
-                            )
-                        } catch {
-                            failure = error.localizedDescription
+        let supported = LiftHealthRecorder.supportedCardioActivity(from: entry.slot.activity) != nil
+        if supported {
+            let syncedToWatch = WatchRunPlan.upcoming(in: state.training).contains(where: { $0.id == entry.id })
+            Section {
+                if state.isWatchAppAvailable {
+                    Button("Start on Apple Watch", systemImage: "applewatch.radiowaves.left.and.right") {
+                        busy = true
+                        Task {
+                            defer { busy = false }
+                            do {
+                                try await state.launchCardioOnWatch(
+                                    entry: entry,
+                                    activity: entry.slot.activity,
+                                    title: entry.slot.title,
+                                    indoor: entry.slot.indoor
+                                )
+                            } catch {
+                                failure = error.localizedDescription
+                            }
                         }
                     }
+                } else {
+                    Label("Install Ballast on Apple Watch to start this session", systemImage: "applewatch")
+                        .foregroundStyle(.secondary)
                 }
-            }
-            if entry.slot.time == nil {
-                Button("Set Time for Watch", systemImage: "clock") { editing = entry.slot }
-            } else if entry.delivery == .scheduled {
-                Label("Start in Workout on Apple Watch", systemImage: "applewatch")
-            } else if entry.isLate {
-                Button("Reschedule", systemImage: "calendar") { editing = entry.slot }
-            } else if entry.delivery == .outsideWindow {
-                Text("Syncs when this session is within seven days.").foregroundStyle(.secondary)
-            } else if state.watchAuthState == .notDetermined {
-                Button("Send to Watch", systemImage: "applewatch") { Task { await state.authorizeWorkoutKit() } }
-            } else if state.watchAuthState != .authorized {
-                Text(state.watchAuthState == .unsupported ? "Watch scheduling unavailable" : "Allow scheduling in Watch settings.")
-            } else {
-                Button("Sync Watch Schedule", systemImage: "arrow.clockwise") { Task { await state.refreshTraining() } }
+            } header: {
+                Text("Apple Watch")
+            } footer: {
+                Text(syncedToWatch
+                    ? "Synced to Ballast on Apple Watch for phone-free starts. Finished workouts save directly to Apple Health."
+                    : "Syncs to Ballast on Apple Watch within 7 days of this session. Finished workouts save directly to Apple Health.")
             }
         }
     }
@@ -344,7 +340,7 @@ extension TrainingSlot {
 
 extension TrainingEntry {
     var isLate: Bool {
-        guard status == .planned, delivery != .scheduled, lift == nil, let date = slot.date else { return false }
+        guard status == .planned, lift == nil, let date = slot.date else { return false }
         if slot.time == nil {
             return slot.day < BulkheadHealthCodec.dayString(from: .now, timeZone: TimeZone(identifier: slot.timeZone) ?? .current)
         }
@@ -362,32 +358,6 @@ extension TrainingEntry {
         case .skipped: return "Skipped"
         case .planned: break
         }
-        if isLate { return "Overdue" }
-        guard slot.time != nil else { return nil }
-        guard !slot.isStrength else { return nil }
-        switch delivery {
-        case .scheduled: return "Scheduled"
-        case .capacity: return "Watch queue full"
-        case .unconfirmed: return "Awaiting confirmation"
-        case .pending: return "Pending"
-        case .outsideWindow, .unavailable, .notApplicable: return nil
-        }
-    }
-}
-
-// WHY: WorkoutKit observes the presentation change. Install the modifier before the tap.
-private struct WorkoutPreviewButton: View {
-    let plan: PlannedWatchWorkout
-    @State private var isPresented = false
-
-    var body: some View {
-        switch Result(catching: { try WorkoutPlanBuilder.buildWorkoutPlan(from: plan) }) {
-        case .success(let workout):
-            Button("Preview", systemImage: "applewatch") { isPresented = true }
-                .workoutPreview(workout, isPresented: $isPresented)
-        case .failure(let error):
-            Label(error.localizedDescription, systemImage: "exclamationmark.triangle")
-                .font(.footnote)
-        }
+        return isLate ? "Overdue" : nil
     }
 }

@@ -263,11 +263,22 @@ import BulkheadHealth
         indoor: false,
         plan: nil
     )
-    let report = PhoneReport(offer: nil, released: nil, liveLift: live, endedCompanions: ended, cardioLaunch: cardioLaunch)
+    let report = PhoneReport(
+        offer: nil, released: nil, liveLift: live, endedCompanions: ended, cardioLaunch: cardioLaunch,
+        maxHeartRateBPM: 188, restingHeartRateBPM: 51
+    )
     #expect(report.endedCompanions?.count == 8)
     let roundTripped = try JSONDecoder().decode(PhoneReport.self, from: JSONEncoder().encode(report))
     #expect(roundTripped.endedCompanions == Array(ended.suffix(8)))
     #expect(roundTripped.cardioLaunch == cardioLaunch)
+    #expect(roundTripped.maxHeartRateBPM == 188 && roundTripped.restingHeartRateBPM == 51)
+
+    // Legacy RunMetrics JSON without extended dynamics fields decodes cleanly and formats hour+ clocks.
+    let legacyRunJSON = #"{"metres":5000,"seconds":1500,"bpm":148,"speed":3.333,"paused":false}"#
+    let decodedMetrics = try JSONDecoder().decode(RunMetrics.self, from: Data(legacyRunJSON.utf8))
+    #expect(decodedMetrics.distance == "5.00" && decodedMetrics.hrZone == nil)
+    #expect(RunMetrics.durationClock(1500) == "25:00")
+    #expect(RunMetrics.durationClock(3852) == "1:04:12")
 
     // Legacy CompanionOutcome JSON without endedAt decodes cleanly.
     let legacyJSON = #"{"execution":"00000000-0000-4000-8000-000000000001","discarded":true}"#

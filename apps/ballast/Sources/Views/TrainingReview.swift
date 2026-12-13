@@ -69,7 +69,7 @@ struct TrainingReviewSheet: View {
                         Button("Undo Last Calendar Edit", systemImage: "arrow.uturn.backward") {
                             undoRevision = state.training.revision
                         }
-                        .confirmationDialog("Undo the last edit and update the Watch schedule?", isPresented: Binding(
+                        .confirmationDialog("Undo the last calendar edit?", isPresented: Binding(
                             get: { undoRevision != nil }, set: { if !$0 { undoRevision = nil } }
                         ), titleVisibility: .visible, presenting: undoRevision) { revision in
                             Button("Undo Edit") { perform { try await state.undoTraining(revision) } }
@@ -87,14 +87,11 @@ struct TrainingReviewSheet: View {
                     }
                 }
                 if state.features.running {
-                    Section("Apple Watch") {
-                        if let capacity = state.training.capacity {
-                            LabeledContent("Scheduled", value: "\(state.scheduledWatchPlans.count) / \(capacity)")
-                        }
-                        if let date = state.training.lastReconciledAt {
-                            LabeledContent("Last checked", value: date.formatted(date: .abbreviated, time: .shortened))
-                        }
-                        Text("Timed cardio sessions sync for the next seven days. Your full calendar stays in Ballast.")
+                    let upcomingWatch = WatchRunPlan.upcoming(in: state.training)
+                    Section("Ballast Watch") {
+                        LabeledContent("Watch App", value: state.isWatchAppAvailable ? "Ready" : "Not paired")
+                        LabeledContent("Synced Workouts", value: "\(upcomingWatch.count)")
+                        Text("Planned runs, rides, walks, and swims for the next seven days sync automatically to Ballast on Apple Watch for phone-free starts.")
                             .font(.footnote).foregroundStyle(.secondary)
                     }
                 }

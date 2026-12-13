@@ -15,6 +15,8 @@ final class WatchState {
         var running: Bool?
         var strength: Bool?
         var runs: [WatchRunPlan]?
+        var maxHeartRateBPM: Double?
+        var restingHeartRateBPM: Double?
     }
     private var state = Snapshot()
     let run = RunRecorder()
@@ -26,10 +28,15 @@ final class WatchState {
     private var localEndedCompanionExec: UUID?
     private var activationTask: Task<Void, Never>?
 
-    var running: Bool { state.running == true }
+    var running: Bool { state.running != false }
     var strength: Bool { state.strength != false }
+    var maxHeartRateBPM: Double { state.maxHeartRateBPM ?? 190.0 }
+    var restingHeartRateBPM: Double? { state.restingHeartRateBPM }
     var runs: [WatchRunPlan] {
         (state.runs ?? []).filter { $0.isCurrent() && !run.alreadyRecorded($0.id) }
+    }
+    var upcomingPlans: [WatchRunPlan] {
+        (state.runs ?? []).filter { !$0.isCurrent() && !run.alreadyRecorded($0.id) && ($0.dayOffset() ?? -1) > 0 }
     }
     private let link = LiftLink()
     private let workout = WatchWorkout()
@@ -66,6 +73,10 @@ final class WatchState {
                     self.interrupted()
                 }
                 if !self.recordingHealth {
+                    self.run.configureHeartRateZones(
+                        maxHeartRateBPM: self.maxHeartRateBPM,
+                        restingHeartRateBPM: self.restingHeartRateBPM
+                    )
                     await self.companion.recover()
                     if !self.companion.active { await self.run.recover() }
                 }
@@ -138,7 +149,7 @@ final class WatchState {
                 }
                 lastCardioLaunch = nil
                 guard let slotID = launch.plannedSlotID else { return nil }
-                return launch.plan ?? runs.first(where: { $0.id == slotID })
+                return launch.plan ?? (state.runs ?? []).first(where: { $0.id == slotID })
             }()
             await startCardio(
                 plan: matchedPlan,
@@ -188,6 +199,12 @@ final class WatchState {
                 next.running = reply.running
                 next.strength = reply.strength
                 next.runs = reply.running == true ? reply.runs : nil
+                if let maxHR = reply.maxHeartRateBPM { next.maxHeartRateBPM = maxHR }
+                if let restHR = reply.restingHeartRateBPM { next.restingHeartRateBPM = restHR }
+                run.configureHeartRateZones(
+                    maxHeartRateBPM: next.maxHeartRateBPM ?? 190.0,
+                    restingHeartRateBPM: next.restingHeartRateBPM
+                )
                 if let id = reply.released, id == journal.offer?.execution, journal.complete {
                     try next.journal.release(id)
                     next.health = .off
@@ -237,10 +254,15 @@ final class WatchState {
 
     func startRun(plan: WatchRunPlan?, includeRoute: Bool) async {
         guard ready, running, !busy, !companion.active, !run.active, !journal.started || journal.complete else { return }
-        if let plan, !runs.contains(plan) { problem = "This run changed. Choose it again."; return }
-        busy = true
-        defer { busy = false; link.refresh() }
-        await run.start(plan: plan, includeRoute: includeRoute, activityType: .running, locationType: .outdoor)
+        if let plan {
+            let known = (state.runs ?? []).contains(plan)
+            guard known else { problem = "This workout changed. Choose it again."; return }
+            let hkType = Self.workoutActivityType(for: plan.resolvedActivity)
+            let location: HKWorkoutSessionLocationType = plan.isIndoor ? .indoor : .outdoor
+            await startCardio(plan: plan, includeRoute: includeRoute, activityType: hkType, locationType: location)
+            return
+        }
+        await startCardio(plan: nil, includeRoute: includeRoute, activityType: .running, locationType: .outdoor)
     }
 
     func startCardio(
@@ -253,7 +275,17 @@ final class WatchState {
         guard ready, (running || fromPhone), !busy, !companion.active, !run.active, !journal.started || journal.complete else { return }
         busy = true
         defer { busy = false; link.refresh() }
+        run.configureHeartRateZones(maxHeartRateBPM: maxHeartRateBPM, restingHeartRateBPM: restingHeartRateBPM)
         await run.start(plan: plan, includeRoute: includeRoute, activityType: activityType, locationType: locationType)
+    }
+
+    static func workoutActivityType(for activity: String) -> HKWorkoutActivityType {
+        switch activity.lowercased() {
+        case "cycling": .cycling
+        case "walking": .walking
+        case "swimming": .swimming
+        default: .running
+        }
     }
 
     func start(health: Bool) async {

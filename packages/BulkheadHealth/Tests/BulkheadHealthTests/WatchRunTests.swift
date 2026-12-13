@@ -1,31 +1,57 @@
-// WatchRunTests — Validate run selection, execution recovery and stable identity.
-// INVARIANT: Reconnection cannot restart an interrupted Health save.
-// WHY: A delayed Watch transfer may repeat a plan after the runner has finished.
+// WatchRunTests — Validate cardio plan selection, execution recovery, HR zones, splits, and target coaching.
+// INVARIANT: Reconnection cannot restart an interrupted Health save or emit bogus recovery laps.
+// WHY: Ballast Watch records runs and cardio phone-free and reconciles finished workouts via Apple Health.
 import Foundation
 import Testing
 import HealthKit
 @testable import BulkheadHealth
 
-@Test func runWindowIncludesOnlyBoundedOutdoorPrescriptions() throws {
+@Test func runWindowIncludesBoundedIndoorAndMultiSportCardioPrescriptions() throws {
     let now = Date()
     var calendar = TrainingCalendar()
     let today = BulkheadHealthCodec.dayString(from: now)
     let next = BulkheadHealthCodec.dayString(from: Calendar.current.date(byAdding: .day, value: 7, to: now)!)
-    let outdoor = TrainingSlot(day: today, title: "Intervals", kind: .custom, warmup: .init(goalKind: .timeSeconds, goalValue: 60),
-                               blocks: [.init(iterations: 2, work: .init(goalKind: .distanceMeters, goalValue: 200),
-                                              recovery: .init(goalKind: .timeSeconds, goalValue: 30))], notes: "private")
+    let outdoor = TrainingSlot(
+        day: today, title: "Intervals", kind: .custom,
+        warmup: .init(goalKind: .timeSeconds, goalValue: 60),
+        blocks: [.init(
+            iterations: 2,
+            work: .init(goalKind: .distanceMeters, goalValue: 200, alertKind: .paceRangeSecondsPerKm, alertMin: 270, alertMax: 290),
+            recovery: .init(goalKind: .timeSeconds, goalValue: 30)
+        )],
+        notes: "private"
+    )
+    let treadmill = TrainingSlot(
+        day: today, title: "Treadmill Z2", activity: "running", indoor: true,
+        goal: .init(goalKind: .timeSeconds, goalValue: 1500, alertKind: .heartRateZone, alertMin: 2)
+    )
+    let ride = TrainingSlot(
+        day: today, title: "Zone 2 Ride", activity: "cycling", indoor: false,
+        goal: .init(goalKind: .timeSeconds, goalValue: 2400, alertKind: .powerRangeWatts, alertMin: 180, alertMax: 220)
+    )
     var completed = TrainingEntry(slot: .init(day: today, title: "Finished"))
     completed.status = .completed
     calendar.entries = [
-        TrainingEntry(slot: .init(day: today, title: "Treadmill", indoor: true)),
+        TrainingEntry(slot: treadmill),
+        TrainingEntry(slot: ride),
         TrainingEntry(slot: .init(day: next, title: "Next week")),
         TrainingEntry(slot: .init(day: today, title: "Lift", activity: "strength_training")),
-        completed, TrainingEntry(slot: outdoor)
+        completed,
+        TrainingEntry(slot: outdoor)
     ]
+
     let offered = WatchRunPlan.upcoming(in: calendar, now: now)
-    #expect(offered.map(\.id) == [outdoor.id])
+    #expect(Set(offered.map(\.id)) == Set([outdoor.id, treadmill.id, ride.id]))
     #expect(try !String(decoding: JSONEncoder().encode(offered), as: UTF8.self).contains("private"))
-    let plan = try #require(offered.first)
+
+    let treadmillPlan = try #require(offered.first { $0.id == treadmill.id })
+    #expect(treadmillPlan.isIndoor && treadmillPlan.resolvedActivity == "running")
+    #expect(treadmillPlan.shortSummary == "25 min · Z2")
+
+    let ridePlan = try #require(offered.first { $0.id == ride.id })
+    #expect(ridePlan.resolvedActivity == "cycling" && !ridePlan.isIndoor)
+
+    let plan = try #require(offered.first { $0.id == outdoor.id })
     #expect(plan.steps.count == 5)
     var run = WatchRunRecord(plan: plan)
     let beforeWarmup = !run.advance(seconds: 59, metres: 210)
@@ -37,6 +63,7 @@ import HealthKit
     let distanceDone = run.advance(seconds: 94, metres: 415)
     #expect(distanceDone)
     #expect(run.index == 2)
+    #expect(run.nextStep != nil)
     let stored = try JSONDecoder().decode(WatchRunRecord.self, from: JSONEncoder().encode(run))
     #expect(stored.id == run.id)
     #expect(stored.index == 2)
@@ -62,6 +89,18 @@ import HealthKit
     let blockedReplay = !restored.beginFinish()
     #expect(blockedReplay)
     #expect(!restored.matches(metadata: [:]))
+
+    // Energy goal advancement and backward-compatible decoding without startKcal.
+    let kcalSlot = TrainingSlot(
+        day: BulkheadHealthCodec.dayString(from: Date()),
+        title: "Calorie Burn",
+        goal: .init(goalKind: .energyKcal, goalValue: 200)
+    )
+    let kcalPlan = try #require(WatchRunPlan.plan(for: kcalSlot))
+    var kcalRun = WatchRunRecord(plan: kcalPlan)
+    #expect(!kcalRun.advance(seconds: 600, metres: 1500, activeKcal: 199))
+    #expect(kcalRun.advance(seconds: 610, metres: 1520, activeKcal: 205))
+    #expect(kcalRun.current == nil)
 }
 
 @Test func watchRunPlanHonoursCalendarBoundsAndAvoidsUnboundedExpansion() {
@@ -74,4 +113,116 @@ import HealthKit
     let plans = WatchRunPlan.upcoming(in: schedule)
     #expect(plans.count == 7)
     #expect(!plans.contains(where: { $0.id == large.id }))
+}
+
+@Test func heartRateZonesFollowKarvonenReserveAndMaxHRFallback() throws {
+    // Max 190, Resting 50 -> Reserve 140 -> Z2 is 50+84=134 .. 50+98=148 bpm
+    let z2 = try #require(HeartRateZones.evaluate(bpm: 141, maxHeartRateBPM: 190, restingHeartRateBPM: 50))
+    #expect(z2.zone == 2)
+    #expect(abs(z2.lowerBPM - 134) < 0.01)
+    #expect(abs(z2.upperBPM - 148) < 0.01)
+    #expect(abs(z2.progressInZone - 0.5) < 0.01)
+
+    let z5 = try #require(HeartRateZones.evaluate(bpm: 180, maxHeartRateBPM: 190, restingHeartRateBPM: 50))
+    #expect(z5.zone == 5)
+
+    // Without resting HR -> %MaxHR: Z2 is 60-70% of 200 = 120..140 bpm
+    let fallbackZ2 = try #require(HeartRateZones.evaluate(bpm: 130, maxHeartRateBPM: 200, restingHeartRateBPM: nil))
+    #expect(fallbackZ2.zone == 2)
+    #expect(abs(fallbackZ2.lowerBPM - 120) < 0.01 && abs(fallbackZ2.upperBPM - 140) < 0.01)
+    #expect(HeartRateZones.evaluate(bpm: .nan) == nil)
+}
+
+@Test func runSplitTrackerAutoLapsManualSegmentsAndSafeRecoverySync() throws {
+    var tracker = RunSplitTracker(autoLapMeters: 1000)
+    #expect(tracker.update(elapsedSeconds: 150, totalMetres: 500, bpm: 144) == nil)
+    let km1 = try #require(tracker.update(elapsedSeconds: 300, totalMetres: 1005, bpm: 148))
+    #expect(km1.index == 1 && !km1.isManual)
+    #expect(abs((km1.averageBPM ?? 0) - 146) < 0.01)
+    #expect(abs((km1.paceSecondsPerKm ?? 0) - (300 / 1.005)) < 0.5)
+
+    let seg = try #require(tracker.markManualSegment(elapsedSeconds: 420, totalMetres: 1405, bpm: 162))
+    #expect(seg.index == 2 && seg.isManual)
+    #expect(abs(seg.distanceMeters - 400) < 0.01 && abs(seg.durationSeconds - 120) < 0.01)
+
+    // Recovery mid-run at 3.2 km aligns baseline without emitting a bogus 3.2 km lap.
+    var recovered = RunSplitTracker(autoLapMeters: 1000)
+    recovered.synchronizeRecovered(elapsedSeconds: 960, totalMetres: 3200)
+    #expect(recovered.update(elapsedSeconds: 965, totalMetres: 3215, bpm: 150) == nil)
+    #expect(recovered.splits.isEmpty)
+    let km4 = try #require(recovered.update(elapsedSeconds: 1200, totalMetres: 4010, bpm: 155))
+    #expect(km4.index == 1 && abs(km4.distanceMeters - 810) < 0.1)
+}
+
+@Test func targetZoneCoachInvertsPaceSignAndDebouncesWristCues() throws {
+    var coach = TargetZoneCoach(graceSeconds: 15, driftConfirmSeconds: 8, cooldownSeconds: 25)
+    // Pace target: 4:40 (280s/km) to 5:00 (300s/km)
+    let step = PlannedWorkoutStep(
+        displayName: "Tempo",
+        goalKind: .timeSeconds,
+        goalValue: 600,
+        alertKind: .paceRangeSecondsPerKm,
+        alertMin: 280,
+        alertMax: 300
+    )
+
+    // Running at 5:30/km (speed = 1000/330 m/s) is TOO SLOW -> speedUp, but suppressed during 15s grace period.
+    let grace = try #require(coach.evaluate(
+        step: step, stepIndex: 0, elapsedSeconds: 10, stepElapsedSeconds: 10,
+        speedMetersPerSecond: 1000.0 / 330.0, bpm: 150, powerWatts: nil, cadenceSPM: nil
+    ))
+    #expect(grace.guidance == .speedUp && !grace.shouldCue && grace.gaugePosition < 0.25)
+
+    // After grace (t=20): begins drift confirmation, still no cue until +8s.
+    let driftStart = try #require(coach.evaluate(
+        step: step, stepIndex: 0, elapsedSeconds: 20, stepElapsedSeconds: 20,
+        speedMetersPerSecond: 1000.0 / 330.0, bpm: 150, powerWatts: nil, cadenceSPM: nil
+    ))
+    #expect(!driftStart.shouldCue)
+
+    // Confirmed drift at t=28 -> fires cue once!
+    let driftFire = try #require(coach.evaluate(
+        step: step, stepIndex: 0, elapsedSeconds: 28, stepElapsedSeconds: 28,
+        speedMetersPerSecond: 1000.0 / 330.0, bpm: 150, powerWatts: nil, cadenceSPM: nil
+    ))
+    #expect(driftFire.guidance == .speedUp && driftFire.shouldCue)
+
+    // Inside 25s cooldown (t=40) -> suppressed.
+    let cooldown = try #require(coach.evaluate(
+        step: step, stepIndex: 0, elapsedSeconds: 40, stepElapsedSeconds: 40,
+        speedMetersPerSecond: 1000.0 / 330.0, bpm: 150, powerWatts: nil, cadenceSPM: nil
+    ))
+    #expect(!cooldown.shouldCue)
+
+    // Running at 4:20/km (260s/km) is TOO FAST -> slowDown, gauge > 0.75.
+    let tooFast = try #require(coach.evaluate(
+        step: step, stepIndex: 0, elapsedSeconds: 55, stepElapsedSeconds: 55,
+        speedMetersPerSecond: 1000.0 / 260.0, bpm: 165, powerWatts: nil, cadenceSPM: nil
+    ))
+    #expect(tooFast.guidance == .slowDown && tooFast.gaugePosition > 0.75)
+
+    // Running at 4:50/km (290s/km) is IN ZONE -> inZone, gauge = 0.50.
+    let inZone = try #require(coach.evaluate(
+        step: step, stepIndex: 0, elapsedSeconds: 70, stepElapsedSeconds: 70,
+        speedMetersPerSecond: 1000.0 / 290.0, bpm: 158, powerWatts: nil, cadenceSPM: nil
+    ))
+    #expect(inZone.guidance == .inZone && !inZone.shouldCue && abs(inZone.gaugePosition - 0.5) < 0.01)
+}
+
+@Test func cadenceEstimatorAndElevationTrackerFilterJitter() throws {
+    var cadence = RollingCadenceEstimator(windowSeconds: 15)
+    #expect(cadence.record(elapsedSeconds: 0, cumulativeSteps: 0) == nil)
+    #expect(cadence.record(elapsedSeconds: 2, cumulativeSteps: 6) == nil)
+    // 10 seconds at 180 spm = 30 steps
+    let spm = try #require(cadence.record(elapsedSeconds: 10, cumulativeSteps: 30))
+    #expect(abs(spm - 180) < 0.5)
+
+    var elev = ElevationGainTracker(thresholdMeters: 1.5)
+    elev.record(altitudeMeters: 100, verticalAccuracyMeters: 5)
+    elev.record(altitudeMeters: 100.8, verticalAccuracyMeters: 5) // jitter ignored
+    elev.record(altitudeMeters: 120, verticalAccuracyMeters: 40) // poor accuracy ignored
+    elev.record(altitudeMeters: 104, verticalAccuracyMeters: 6) // +4m climb counted
+    elev.record(altitudeMeters: 101, verticalAccuracyMeters: 6) // descent shifts anchor
+    elev.record(altitudeMeters: 103.5, verticalAccuracyMeters: 6) // +2.5m climb counted
+    #expect(abs(elev.totalGainMeters - 6.5) < 0.01)
 }

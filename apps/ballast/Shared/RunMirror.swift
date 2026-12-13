@@ -12,6 +12,26 @@ struct RunMetrics: Codable, Equatable, Sendable {
     var speed: Double?
     var paused = false
     var activityType: String?
+    var avgSpeed: Double?
+    var currentLapPaceSecondsPerKm: Double?
+    var activeKcal: Double?
+    var cadenceSPM: Double?
+    var powerWatts: Double?
+    var strideLengthMeters: Double?
+    var verticalOscillationCm: Double?
+    var groundContactTimeMs: Double?
+    var elevationGainMeters: Double?
+    var hrZone: Int?
+    var hrZoneProgress: Double?
+    var completedLaps: Int?
+    var lastSplitPaceSecondsPerKm: Double?
+    var lastSplitIndex: Int?
+    var stepTitle: String?
+    var stepRemaining: String?
+    var targetRange: String?
+    var guidance: String?
+    var gaugePosition: Double?
+    var autoPaused: Bool?
 
     var resolvedActivity: String { activityType ?? "running" }
 
@@ -26,9 +46,12 @@ struct RunMetrics: Codable, Equatable, Sendable {
 
     var distance: String { String(format: "%.2f", metres / 1000) }
 
-    var pace: String {
-        guard let speed, speed > 0.2 else { return "–:––" }
-        return Self.clock(1000 / speed)
+    var pace: String { Self.paceString(fromSpeed: speed) }
+    var avgPace: String { Self.paceString(fromSpeed: avgSpeed) }
+
+    var lapPace: String {
+        guard let sec = currentLapPaceSecondsPerKm, sec.isFinite, sec > 0 else { return "–:––" }
+        return Self.clock(sec)
     }
 
     var speedKmh: String {
@@ -36,10 +59,29 @@ struct RunMetrics: Codable, Equatable, Sendable {
         return String(format: "%.1f", speed * 3.6)
     }
 
+    var avgSpeedKmh: String {
+        guard let avgSpeed, avgSpeed > 0.1 else { return "–" }
+        return String(format: "%.1f", avgSpeed * 3.6)
+    }
+
+    static func paceString(fromSpeed speed: Double?) -> String {
+        guard let speed, speed > 0.2 else { return "–:––" }
+        return clock(1000 / speed)
+    }
+
     static func clock(_ seconds: Double) -> String {
         guard seconds.isFinite, seconds >= 0, seconds < 1_000_000 else { return "–:––" }
         let time = Int(seconds.rounded())
         return String(format: "%d:%02d", time / 60, time % 60)
+    }
+
+    static func durationClock(_ seconds: Double) -> String {
+        guard seconds.isFinite, seconds >= 0, seconds < 1_000_000 else { return "0:00" }
+        let total = Int(seconds.rounded())
+        let h = total / 3600
+        let m = (total % 3600) / 60
+        let s = total % 60
+        return h > 0 ? String(format: "%d:%02d:%02d", h, m, s) : String(format: "%d:%02d", m, s)
     }
 }
 
@@ -70,7 +112,7 @@ final class RunMirror: NSObject, HKWorkoutSessionDelegate {
     }
 
     nonisolated func workoutSession(_ workoutSession: HKWorkoutSession, didReceiveDataFromRemoteWorkoutSession data: [Data]) {
-        guard let latest = data.last, latest.count < 2048,
+        guard let latest = data.last, latest.count < 4096,
               let sample = try? JSONDecoder().decode(RunMetrics.self, from: latest) else { return }
         Task { @MainActor in
             guard self.session === workoutSession else { return }
@@ -103,25 +145,67 @@ final class RunMirror: NSObject, HKWorkoutSessionDelegate {
 struct RunMirrorView: View {
     var body: some View {
         if let metrics = RunMirror.shared.metrics {
-            HStack(spacing: 12) {
-                Label(metrics.paused ? "Paused" : "Watch", systemImage: metrics.paused ? "pause.fill" : metrics.symbolName)
-                Spacer()
-                if metrics.resolvedActivity == "swimming" {
-                    Text("\(Int(metrics.metres.rounded())) m")
-                    Text(RunMetrics.clock(metrics.seconds))
-                } else if metrics.resolvedActivity == "cycling" {
-                    Text(metrics.distance + " km")
-                    Text(metrics.speedKmh + " km/h")
-                } else {
-                    Text(metrics.distance + " km")
-                    Text(metrics.pace + " /km")
+            VStack(alignment: .leading, spacing: 6) {
+                HStack(spacing: 10) {
+                    Label(
+                        metrics.paused ? (metrics.autoPaused == true ? "Auto-Paused" : "Paused") : "Watch",
+                        systemImage: metrics.paused ? "pause.fill" : metrics.symbolName
+                    )
+                    .foregroundStyle(metrics.paused ? .orange : .mint)
+                    Spacer()
+                    Text(RunMetrics.durationClock(metrics.seconds))
+                        .foregroundStyle(.secondary)
+                    if let bpm = metrics.bpm {
+                        HStack(spacing: 4) {
+                            Text(bpm.formatted(.number.precision(.fractionLength(0))) + " bpm")
+                                .foregroundStyle(.red)
+                            if let zone = metrics.hrZone {
+                                Text("Z\(zone)")
+                                    .font(.caption2.weight(.bold))
+                                    .padding(.horizontal, 5)
+                                    .padding(.vertical, 1)
+                                    .background(Self.zoneColor(zone).opacity(0.22), in: Capsule())
+                                    .foregroundStyle(Self.zoneColor(zone))
+                            }
+                        }
+                    }
                 }
-                if let bpm = metrics.bpm { Text(bpm.formatted(.number.precision(.fractionLength(0))) + " bpm") }
+                HStack(spacing: 12) {
+                    if metrics.resolvedActivity == "swimming" {
+                        Text("\(Int(metrics.metres.rounded())) m").fontWeight(.semibold)
+                    } else if metrics.resolvedActivity == "cycling" {
+                        Text(metrics.distance + " km").fontWeight(.semibold)
+                        Text(metrics.speedKmh + " km/h").foregroundStyle(.secondary)
+                    } else {
+                        Text(metrics.distance + " km").fontWeight(.semibold)
+                        Text(metrics.pace + " /km").foregroundStyle(.secondary)
+                    }
+                    if let cadence = metrics.cadenceSPM {
+                        Text("\(Int(cadence.rounded())) spm").font(.caption).foregroundStyle(.secondary)
+                    }
+                    Spacer()
+                    if let step = metrics.stepTitle {
+                        Text(metrics.stepRemaining.map { "\(step) · \($0)" } ?? step)
+                            .font(.caption.weight(.medium))
+                            .foregroundStyle(.secondary)
+                            .lineLimit(1)
+                    }
+                }
             }
             .font(.subheadline.monospacedDigit().weight(.medium))
             .padding(14)
             .glassEffect(.regular, in: .rect(cornerRadius: 22))
             .padding(.horizontal)
+        }
+    }
+
+    private static func zoneColor(_ zone: Int) -> Color {
+        switch zone {
+        case 1: .blue
+        case 2: .mint
+        case 3: .yellow
+        case 4: .orange
+        default: .red
         }
     }
 }

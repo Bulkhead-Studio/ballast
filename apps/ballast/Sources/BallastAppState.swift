@@ -1,5 +1,5 @@
 // BallastAppState — Scoped MainActor observable state coordinating BallastCommandRouter,
-// HealthDeltaSyncEngine, WorkoutKit, Ballast MCP and workout completion.
+// HealthDeltaSyncEngine, Ballast Watch sync, Ballast MCP and workout completion.
 // INVARIANT: All heavy HealthKit, NSFileCoordinator, AI, and network work executes off-main;
 // raw webhook secrets stay exclusively in KeychainStore and are never mirrored into UserDefaults.
 // WHY: Keeps UI updates at 120Hz with zero secret leakage and deterministic background/unlock handoffs.
@@ -8,7 +8,6 @@ import Foundation
 import Observation
 import Synchronization
 import UIKit
-import WorkoutKit
 import BulkheadCore
 import BulkheadHealth
 
@@ -113,7 +112,6 @@ final class BallastAppState {
     let containerURL: URL
     let isICloudContainer: Bool
     var cloudKitResult: CloudKitPushResult = CloudKitPushResult(state: .disabled, detail: "Checking iCloud...")
-    var watchAuthState: WatchSchedulerAuthState = .notDetermined
 
     // Watch plans
     private let liftLink = LiftLink()
@@ -125,10 +123,9 @@ final class BallastAppState {
     var trainingReviewCount: Int { trainingRequests.count }
     private var calendarRead = 0
     let trainingDeviceID: UUID
-    var scheduledWatchPlans: [ScheduledWatchPlanSummary] = []
     var trainingError: String?
     var trainingSchedule: [TrainingSession] {
-        TrainingSession.upcomingSchedule(entries: training.entries, watch: scheduledWatchPlans, features: features)
+        TrainingSession.upcomingSchedule(entries: training.entries, watch: [], features: features)
     }
 
     // Webhook settings (non-secret fields only)
@@ -158,7 +155,7 @@ final class BallastAppState {
     private let anchorStore: FileAnchorStore
     private let keychain: SecurityKeychainStore
     let webhookDispatcher: WebhookDispatcher
-    private let watchScheduler: LiveWorkoutKitScheduler
+    private let watchScheduler: BallastWatchOwnedScheduler
     private let inboxProcessor: WorkoutInboxProcessor
     private let cloudKitCoordinator: LiveCloudKitPushCoordinator
     private let syncEngine: HealthDeltaSyncEngine
@@ -210,7 +207,7 @@ final class BallastAppState {
             queueFileURL: localDir.appendingPathComponent("webhook-queue.json"),
             permissions: containerStore
         )
-        self.watchScheduler = LiveWorkoutKitScheduler()
+        self.watchScheduler = BallastWatchOwnedScheduler()
         let key = "ballast.training.device"
         let device = UserDefaults.standard.string(forKey: key).flatMap(UUID.init(uuidString:)) ?? UUID()
         UserDefaults.standard.set(device.uuidString, forKey: key)
@@ -636,6 +633,7 @@ final class BallastAppState {
             if patch.healthspanScope != nil || patch.bodyOutlierDiscovery != nil || patch.vitalsOutlierDiscovery != nil ||
                 patch.sleepGoalHours != nil || patch.maxHeartRateBPM != nil || patch.journalScope != nil {
                 await refreshLocalSnapshot(forceRevisionBump: true)
+                if patch.maxHeartRateBPM != nil { try? publishWatch() }
             } else if config.aiEnabled { await readTraining() }
             statusMessage = "Ballast configuration saved"
         } catch {
@@ -736,9 +734,12 @@ final class BallastAppState {
 
     var ownsCalendar: Bool { training.ownerID == nil || training.ownerID == trainingDeviceID }
 
-    func authorizeWorkoutKit() async {
-        watchAuthState = await watchScheduler.requestAuthorization()
-        await refreshTraining()
+    var resolvedWatchMaxHeartRateBPM: Double {
+        config.maxHeartRateBPM ?? syncStatus.watchConfiguredMaxHeartRateBPM ?? 190.0
+    }
+
+    var resolvedWatchRestingHeartRateBPM: Double? {
+        cockpit?.stress?.restingBaselineBPM ?? restingHistory.compactMap { $0 }.last
     }
 
     func refreshTraining() async {
@@ -795,7 +796,9 @@ final class BallastAppState {
             training: training,
             liveLift: liveLift,
             endedCompanions: endedCompanionHistory,
-            cardioLaunch: activeLaunch
+            cardioLaunch: activeLaunch,
+            maxHeartRateBPM: resolvedWatchMaxHeartRateBPM,
+            restingHeartRateBPM: resolvedWatchRestingHeartRateBPM
         ))
     }
 
@@ -904,7 +907,9 @@ final class BallastAppState {
                     training: training,
                     liveLift: liveLift,
                     endedCompanions: endedCompanionHistory,
-                    cardioLaunch: activeLaunch
+                    cardioLaunch: activeLaunch,
+                    maxHeartRateBPM: resolvedWatchMaxHeartRateBPM,
+                    restingHeartRateBPM: resolvedWatchRestingHeartRateBPM
                 ))
             } else {
                 try publishWatch()
@@ -977,8 +982,6 @@ final class BallastAppState {
             let snapshot = try await Task.detached(priority: .userInitiated) {
                 try router.trainingReviewSnapshot()
             }.value
-            let auth = features.running ? await watchScheduler.authorizationState() : .notDetermined
-            let rows = auth == .authorized ? await watchScheduler.scheduledPlans() : []
             guard generation == calendarRead else { return }
             hasLoadedTraining = true
             if training != snapshot.0 { training = snapshot.0 }
@@ -992,8 +995,6 @@ final class BallastAppState {
             }
             if trainingRequests != snapshot.1.requests { trainingRequests = snapshot.1.requests }
             if trainingUnreadable != snapshot.1.unreadable { trainingUnreadable = snapshot.1.unreadable }
-            if watchAuthState != auth { watchAuthState = auth }
-            if scheduledWatchPlans != rows { scheduledWatchPlans = rows }
         } catch { trainingError = error.localizedDescription }
     }
 

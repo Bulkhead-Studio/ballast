@@ -106,11 +106,24 @@ private struct WatchLiftView: View {
                 }
                 if book.pending != nil { Text("Saved on Watch").font(.caption2).foregroundStyle(.secondary) }
             } else {
-                if state.running { Divider().padding(.vertical, 4) }
-                Image(systemName: "dumbbell.fill").font(.title).foregroundStyle(.mint)
-                Text("Ready for a lift").font(.headline)
-                Text("Prepare a strength session in Train on your iPhone.").font(.footnote).foregroundStyle(.secondary)
-                retry
+                if state.running {
+                    Divider().padding(.vertical, 6)
+                    VStack(spacing: 4) {
+                        Label("Strength", systemImage: "dumbbell.fill")
+                            .font(.caption.weight(.semibold))
+                            .foregroundStyle(.secondary)
+                        Text("Start a lift on iPhone to mirror live sets here.")
+                            .font(.caption2)
+                            .foregroundStyle(.secondary)
+                            .multilineTextAlignment(.center)
+                        retry
+                    }
+                } else {
+                    Image(systemName: "dumbbell.fill").font(.title).foregroundStyle(.mint)
+                    Text("Ready for a lift").font(.headline)
+                    Text("Prepare a strength session in Train on your iPhone.").font(.footnote).foregroundStyle(.secondary)
+                    retry
+                }
             }
         }.disabled(state.busy)
     }
