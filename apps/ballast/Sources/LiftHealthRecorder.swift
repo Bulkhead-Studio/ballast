@@ -27,6 +27,7 @@ final class LiftHealthRecorder: NSObject, HKWorkoutSessionDelegate {
     private let store = HKHealthStore()
     private let key = "ballast.phone.activeLiftRecording"
     private let watchCompanionKey = "ballast.phone.watchCompanionExecution"
+    private let outcomesKey = "ballast.phone.recentCompanionOutcomes.v1"
 
     private var session: HKWorkoutSession?
     private var mirroredSession: HKWorkoutSession?
@@ -40,7 +41,13 @@ final class LiftHealthRecorder: NSObject, HKWorkoutSessionDelegate {
     private var fallbackLog: LiftRecord?
     private var pendingSnapshotData: Data?
     private var phoneClaimedExecutions: Set<UUID> = []
-    private var recentOutcomes: [UUID: CompanionOutcome] = [:]
+    private var recentOutcomes: [UUID: CompanionOutcome] = {
+        guard let data = UserDefaults.standard.data(forKey: "ballast.phone.recentCompanionOutcomes.v1"),
+              let list = try? JSONDecoder().decode([CompanionOutcome].self, from: data) else {
+            return [:]
+        }
+        return Dictionary(list.map { ($0.execution, $0) }, uniquingKeysWith: { _, newer in newer })
+    }()
 
     var hasPendingRecoveryMarker: Bool {
         UserDefaults.standard.string(forKey: watchCompanionKey) != nil ||
@@ -239,31 +246,13 @@ final class LiftHealthRecorder: NSObject, HKWorkoutSessionDelegate {
     }
 
     private func reconcileOrphanedMirroredSession(_ workout: HKWorkoutSession) {
-        if recentOutcomes.isEmpty || recentOutcomes.values.allSatisfy(\.discarded) {
-            if let data = try? JSONEncoder().encode(LiftMirrorPacket.discard(execution: nil)) {
-                Task { try? await workout.sendToRemoteWorkoutSession(data: data) }
-            }
-            return
-        }
-        // Replay every known outcome explicitly (matching by execution UUID on Watch) and keep a transient
-        // delegate to resolve any unknown Watch execution via its first .metrics packet without wildcard-destroying a finish.
+        // Attach a transient delegate and wait for the Watch's .metrics(execution:) packet so we reply
+        // strictly for that exact execution UUID (never replaying unrelated outcomes or wildcard-destroying a finish).
         workout.delegate = self
         if !transientMirroredSessions.contains(where: { $0 === workout }) {
             transientMirroredSessions.append(workout)
             if transientMirroredSessions.count > 4 {
                 transientMirroredSessions.removeFirst()
-            }
-        }
-        let packets: [LiftMirrorPacket] = recentOutcomes.values.map { outcome in
-            outcome.discarded
-                ? .discard(execution: outcome.execution)
-                : .finish(execution: outcome.execution, at: outcome.finishedAt ?? outcome.endedAt)
-        }
-        Task {
-            for packet in packets {
-                if let data = try? JSONEncoder().encode(packet) {
-                    try? await workout.sendToRemoteWorkoutSession(data: data)
-                }
             }
         }
     }
@@ -428,8 +417,14 @@ final class LiftHealthRecorder: NSObject, HKWorkoutSessionDelegate {
 
     private func recordOutcome(_ outcome: CompanionOutcome) {
         recentOutcomes[outcome.execution] = outcome
-        if recentOutcomes.count > 16, let drop = recentOutcomes.keys.first(where: { $0 != outcome.execution }) {
-            recentOutcomes.removeValue(forKey: drop)
+        if recentOutcomes.count > 16 {
+            let trimmed = recentOutcomes.values
+                .sorted { $0.endedAt < $1.endedAt }
+                .suffix(16)
+            recentOutcomes = Dictionary(trimmed.map { ($0.execution, $0) }, uniquingKeysWith: { _, newer in newer })
+        }
+        if let encoded = try? JSONEncoder().encode(Array(recentOutcomes.values)) {
+            UserDefaults.standard.set(encoded, forKey: outcomesKey)
         }
     }
 
@@ -461,18 +456,24 @@ final class LiftHealthRecorder: NSObject, HKWorkoutSessionDelegate {
         Task { @MainActor in
             if self.transientMirroredSessions.contains(where: { $0 === workoutSession }) {
                 for packet in packets {
-                    if case .metrics(let exec, _, _, _) = packet, let exec {
-                        let reply: LiftMirrorPacket
-                        if let outcome = self.recentOutcomes[exec], !outcome.discarded {
-                            reply = .finish(execution: exec, at: outcome.finishedAt ?? outcome.endedAt)
+                    if case .metrics(let exec, _, _, _) = packet {
+                        let reply: LiftMirrorPacket?
+                        if let exec {
+                            if let outcome = self.recentOutcomes[exec], !outcome.discarded {
+                                reply = .finish(execution: exec, at: outcome.finishedAt ?? outcome.endedAt)
+                            } else {
+                                reply = .discard(execution: exec)
+                            }
+                        } else if self.recentOutcomes.values.allSatisfy(\.discarded) {
+                            reply = .discard(execution: nil)
                         } else {
-                            reply = .discard(execution: exec)
+                            reply = nil
                         }
-                        if let encoded = try? JSONEncoder().encode(reply) {
+                        if let reply, let encoded = try? JSONEncoder().encode(reply) {
                             Task { try? await workoutSession.sendToRemoteWorkoutSession(data: encoded) }
+                            self.transientMirroredSessions.removeAll { $0 === workoutSession }
+                            return
                         }
-                        self.transientMirroredSessions.removeAll { $0 === workoutSession }
-                        return
                     }
                 }
                 return

@@ -570,7 +570,7 @@ final class WatchCompanionLift: NSObject, HKWorkoutSessionDelegate, HKLiveWorkou
                 case .snapshot(let lift):
                     await self.applySnapshot(lift)
                 case .finish(let exec, let end):
-                    await self.finishFromPhone(execution: exec, at: end)
+                    await self.finishFromPhone(execution: exec, at: end, endedAt: end)
                 case .discard(let exec):
                     await self.discardFromPhone(execution: exec, fromMirroredSession: true)
                 default:

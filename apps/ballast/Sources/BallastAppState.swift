@@ -453,7 +453,9 @@ final class BallastAppState {
         }
         drainReviews()
         guard features.usesHealthSummary else {
-            if features.training || config.aiEnabled { await refreshTraining() }
+            if features.training || config.aiEnabled || pendingRecorderRestore || LiftHealthRecorder.shared.hasPendingRecoveryMarker {
+                await refreshTraining()
+            }
             return
         }
         if healthSetup == .locked { await restoreHealth(); return }
@@ -740,7 +742,7 @@ final class BallastAppState {
     }
 
     func refreshTraining() async {
-        guard features.training || config.aiEnabled else { return }
+        guard features.training || config.aiEnabled || pendingRecorderRestore || LiftHealthRecorder.shared.hasPendingRecoveryMarker else { return }
         do {
             let report = try await inboxProcessor.processInbox()
             if let message = report.failedIDs.values.first { trainingError = message }
@@ -1072,7 +1074,9 @@ final class BallastAppState {
     // The observer has already processed training requests. Do not re-run the inbox.
     private func refreshAfterSync() async {
         async let display: Void = refreshLocalSnapshot()
-        if features.training || config.aiEnabled { await readTraining() }
+        if features.training || config.aiEnabled || pendingRecorderRestore || LiftHealthRecorder.shared.hasPendingRecoveryMarker {
+            await readTraining()
+        }
         await display
     }
 
