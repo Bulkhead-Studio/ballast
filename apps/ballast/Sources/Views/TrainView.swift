@@ -648,7 +648,7 @@ struct TrainView: View {
     // MARK: - Smart Default Program Selection (#13 fix)
 
     /// Prefer an active program that actually has sessions over an empty placeholder program (e.g. "Test").
-    static func preferredProgram(
+    nonisolated static func preferredProgram(
         in programs: [TrainingProgram],
         entries: [TrainingEntry],
         on day: String
