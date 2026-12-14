@@ -572,7 +572,7 @@ struct TodayCockpitView: View {
 
     private func timelineIcon(_ entry: TimelineEntry) -> String {
         switch entry.kind {
-        case .sleep: "moon.stars.fill"
+        case .sleep: return "moon.stars.fill"
         case .workout:
             if entry.id.hasPrefix("workout."),
                let wid = UUID(uuidString: String(entry.id.dropFirst("workout.".count))),
@@ -585,9 +585,9 @@ struct TodayCockpitView: View {
             if lower.contains("swim") { return "figure.pool.swim" }
             if lower.contains("walk") || lower.contains("hike") { return "figure.walk" }
             return "figure.strengthtraining.traditional"
-        case .weighIn: "scalemass.fill"
-        case .nutrition: "fork.knife"
-        case .journal: "note.text"
+        case .weighIn: return "scalemass.fill"
+        case .nutrition: return "fork.knife"
+        case .journal: return "note.text"
         }
     }
 
