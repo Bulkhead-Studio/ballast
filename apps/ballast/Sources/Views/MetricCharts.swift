@@ -732,13 +732,15 @@ struct DivergingImpactBarChart: View {
 
                         Spacer(minLength: 4)
 
+                        let valStr = driver.value.formatted(.number.precision(.fractionLength(0...1)))
                         if let base = driver.baseline {
-                            Text("\(driver.value.formatted(.number.precision(.fractionLength(0...1)))) vs \(base.formatted(.number.precision(.fractionLength(0...1)))) \(driver.unit)")
+                            let baseStr = base.formatted(.number.precision(.fractionLength(0...1)))
+                            Text("\(valStr) vs \(formatMetricUnit(baseStr, unit: driver.unit))")
                                 .font(.caption2.monospacedDigit())
                                 .foregroundStyle(.secondary)
                                 .lineLimit(1)
                         } else {
-                            Text("\(driver.value.formatted(.number.precision(.fractionLength(0...1)))) \(driver.unit)")
+                            Text(formatMetricUnit(valStr, unit: driver.unit))
                                 .font(.caption2.monospacedDigit())
                                 .foregroundStyle(.secondary)
                         }

@@ -938,7 +938,6 @@ struct HevyExerciseProgressionSheet: View {
     let workouts: [HevyWorkoutRecord]
     @Environment(\.dismiss) private var dismiss
     @Environment(\.colorScheme) private var scheme
-    @Environment(\.dynamicTypeSize) private var textSize
 
     private struct SessionPoint: Identifiable {
         let id: String
