@@ -513,3 +513,72 @@ public struct ElevationGainTracker: Sendable {
         }
     }
 }
+
+public struct HeartRateZoneTracker: Sendable {
+    public private(set) var secondsByZone: [Int: Double] = [:]
+    private var lastElapsedSeconds: Double?
+    private var hrSum = 0.0
+    private var hrCount = 0
+
+    public init() {}
+
+    public var averageBPM: Double? {
+        hrCount > 0 ? hrSum / Double(hrCount) : nil
+    }
+
+    public func seconds(inZone zone: Int) -> Double {
+        secondsByZone[zone] ?? 0
+    }
+
+    /// Resets the elapsed anchor after recovering an in-progress workout so resume gaps never inflate zone time.
+    public mutating func synchronizeRecovered(elapsedSeconds: Double) {
+        guard elapsedSeconds.isFinite, elapsedSeconds >= 0 else { return }
+        lastElapsedSeconds = elapsedSeconds
+    }
+
+    public mutating func record(elapsedSeconds: Double, bpm: Double?, zone: Int?, paused: Bool) {
+        guard elapsedSeconds.isFinite, elapsedSeconds >= 0 else { return }
+        defer { lastElapsedSeconds = elapsedSeconds }
+        guard !paused else { return }
+        if let bpm, bpm.isFinite, bpm > 20, bpm < 260 {
+            hrSum += bpm
+            hrCount += 1
+        }
+        guard let zone, (1...5).contains(zone), let previous = lastElapsedSeconds else { return }
+        let dt = elapsedSeconds - previous
+        // Clamp per-callback elapsed jumps to 15s so background wake gaps do not fabricate zone time.
+        if dt > 0 && dt <= 15.0 {
+            secondsByZone[zone, default: 0] += dt
+        }
+    }
+}
+
+public struct RollingMetricSparkline: Sendable {
+    public let maxPoints: Int
+    public let minIntervalSeconds: Double
+    public private(set) var values: [Double] = []
+    private var lastRecordedElapsed: Double?
+
+    public init(maxPoints: Int = 24, minIntervalSeconds: Double = 5.0) {
+        self.maxPoints = max(4, min(60, maxPoints))
+        self.minIntervalSeconds = max(1.0, minIntervalSeconds)
+    }
+
+    public mutating func record(elapsedSeconds: Double, value: Double) {
+        guard elapsedSeconds.isFinite, value.isFinite, elapsedSeconds >= 0 else { return }
+        if let last = lastRecordedElapsed {
+            if elapsedSeconds < last { return }
+            if elapsedSeconds - last < minIntervalSeconds {
+                if !values.isEmpty {
+                    values[values.count - 1] = value
+                }
+                return
+            }
+        }
+        lastRecordedElapsed = elapsedSeconds
+        values.append(value)
+        if values.count > maxPoints {
+            values.removeFirst(values.count - maxPoints)
+        }
+    }
+}

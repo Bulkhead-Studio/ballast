@@ -299,3 +299,102 @@ import HealthKit
     elev.record(altitudeMeters: 103.5, verticalAccuracyMeters: 6) // +2.5m climb counted
     #expect(abs(elev.totalGainMeters - 6.5) < 0.01)
 }
+
+@Test func heartRateZoneTrackerAndSparklineTrackZoneTimeAndBoundedHistory() throws {
+    var tracker = HeartRateZoneTracker()
+    tracker.record(elapsedSeconds: 0, bpm: 140, zone: 2, paused: false)
+    tracker.record(elapsedSeconds: 10, bpm: 144, zone: 2, paused: false)
+    // Paused intervals do not add zone time or average HR.
+    tracker.record(elapsedSeconds: 20, bpm: 110, zone: 1, paused: true)
+    // Resuming after a 40s gap resets anchor without adding a 40s jump.
+    tracker.record(elapsedSeconds: 60, bpm: 162, zone: 3, paused: false)
+    tracker.record(elapsedSeconds: 65, bpm: 166, zone: 3, paused: false)
+
+    #expect(abs(tracker.seconds(inZone: 2) - 10.0) < 0.01)
+    #expect(abs(tracker.seconds(inZone: 3) - 5.0) < 0.01)
+    #expect(tracker.seconds(inZone: 1) == 0)
+    let avg = try #require(tracker.averageBPM)
+    #expect(abs(avg - ((140 + 144 + 162 + 166) / 4.0)) < 0.01)
+
+    // Recovery sync aligns anchor cleanly.
+    var recovered = HeartRateZoneTracker()
+    recovered.synchronizeRecovered(elapsedSeconds: 500)
+    recovered.record(elapsedSeconds: 504, bpm: 150, zone: 2, paused: false)
+    #expect(abs(recovered.seconds(inZone: 2) - 4.0) < 0.01)
+
+    var spark = RollingMetricSparkline(maxPoints: 6, minIntervalSeconds: 5.0)
+    for t in 0..<45 {
+        spark.record(elapsedSeconds: Double(t), value: Double(200 + t))
+    }
+    spark.record(elapsedSeconds: 50, value: .nan)
+    #expect(spark.values.count == 6)
+    #expect(spark.values.last == 244)
+}
+
+@Test func barbellPlateCalculatorBreaksDownMetricAndImperialLoads() throws {
+    #expect(BarbellPlateCalculator.calculate(totalLoad: 20, unit: "kg") == nil)
+    #expect(BarbellPlateCalculator.calculate(totalLoad: 45, unit: "lb") == nil)
+    #expect(BarbellPlateCalculator.calculate(totalLoad: .nan, unit: "kg") == nil)
+
+    let metric100 = try #require(BarbellPlateCalculator.calculate(totalLoad: 100, unit: "kg"))
+    #expect(metric100.perSideLoad == 40)
+    #expect(metric100.perSideLabel == "40 kg / side")
+    #expect(metric100.plates == [
+        BarbellPlate(weight: 25, count: 1, color: .red),
+        BarbellPlate(weight: 15, count: 1, color: .yellow)
+    ])
+    #expect(metric100.remainderPerSide == 0)
+
+    let metric625 = try #require(BarbellPlateCalculator.calculate(totalLoad: 62.5, unit: "kg"))
+    #expect(metric625.perSideLoad == 21.25)
+    #expect(metric625.perSideLabel == "21.25 kg / side")
+    #expect(metric625.plates == [
+        BarbellPlate(weight: 20, count: 1, color: .blue),
+        BarbellPlate(weight: 1.25, count: 1, color: .silver)
+    ])
+
+    let imperial150 = try #require(BarbellPlateCalculator.calculate(totalLoad: 150, unit: "lb"))
+    #expect(imperial150.perSideLoad == 52.5)
+    #expect(imperial150.perSideLabel == "52.5 lb / side")
+    #expect(imperial150.plates == [
+        BarbellPlate(weight: 45, count: 1, color: .blue),
+        BarbellPlate(weight: 5, count: 1, color: .black),
+        BarbellPlate(weight: 2.5, count: 1, color: .silver)
+    ])
+}
+
+@Test func adjustRestActionNudgesAndEndsRestOnPhoneAndWatch() throws {
+    let today = BulkheadHealthCodec.dayString(from: Date())
+    let ex = StrengthExercise(
+        variantID: "bench.bar", name: "Barbell bench press", sets: 3,
+        minReps: 8, maxReps: 8, load: 100, unit: "kg", restSeconds: 90
+    )
+    let slot = TrainingSlot(day: today, title: "Upper", activity: "strength_training", exercises: [ex])
+    var calendar = TrainingCalendar()
+    calendar.entries = [TrainingEntry(slot: slot)]
+
+    var watch = WatchJournal()
+    let t0 = Date(timeIntervalSince1970: 1_700_000_000)
+    try calendar.performLift(.init(sessionID: slot.id, revision: calendar.revision, action: .prepareWatch(watch.watchID)), now: t0)
+    let offer = try #require(WatchOffer(calendar.entries[0], library: calendar.strengthLibrary))
+    try watch.accept(offer)
+    try watch.record(.start, at: t0)
+    let target = try #require(watch.log?.next)
+    try watch.record(.recordSet(target.id, SetPerformance(segments: [.init(load: 100, count: 8)])), at: t0)
+    #expect(watch.log?.restUntil == t0.addingTimeInterval(90))
+
+    try watch.record(.adjustRest(seconds: 15), at: t0.addingTimeInterval(10))
+    #expect(watch.log?.restUntil == t0.addingTimeInterval(105))
+
+    try watch.record(.adjustRest(seconds: -15), at: t0.addingTimeInterval(20))
+    #expect(watch.log?.restUntil == t0.addingTimeInterval(90))
+
+    // Nudging past remaining time cleanly ends rest.
+    try watch.record(.adjustRest(seconds: -120), at: t0.addingTimeInterval(30))
+    #expect(watch.log?.restUntil == nil)
+
+    // Replays cleanly onto phone calendar.
+    let batch = try #require(watch.pending)
+    try calendar.receive(batch)
+    #expect(calendar.entries[0].lift?.restUntil == nil)
+}

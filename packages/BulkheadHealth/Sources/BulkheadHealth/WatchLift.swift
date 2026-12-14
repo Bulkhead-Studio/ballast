@@ -79,7 +79,7 @@ extension LiftRecord {
         case .discardEmpty:
             guard !rows.contains(where: { $0.performance != nil }) else { throw staleWatch }
             return true
-        case .recordSet, .skipSet, .restoreSkip, .correct, .undo, .finish, .endRest:
+        case .recordSet, .skipSet, .restoreSkip, .correct, .undo, .finish, .endRest, .adjustRest:
             guard position > 0 else { throw staleWatch }
             let op = LiftOperation(id: event.id, sessionID: sessionID, revision: position, action: event.action)
             try apply(op, library: library, now: event.at, actor: .watch)

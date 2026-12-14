@@ -243,6 +243,10 @@ import BulkheadHealth
     #expect(live.loggedSets == 0 && live.totalSets == 2)
     #expect(live.setKind == .failure)
     #expect(live.targetID == nextTarget.id)
+    #expect(live.load == 120)
+    #expect(live.isBarbell == true)
+    #expect(live.isLoaded == true)
+    #expect(live.exerciseSetIndex == 1 && live.exerciseSetTotal == 2)
 
     let encoded = try JSONEncoder().encode(LiftMirrorPacket.snapshot(live))
     let decoded = try JSONDecoder().decode(LiftMirrorPacket.self, from: encoded)
@@ -252,6 +256,14 @@ import BulkheadHealth
     let commandID = UUID()
     let logPacket = LiftMirrorPacket.logCurrentSet(execution: live.execution, targetID: nextTarget.id, commandID: commandID)
     #expect(try JSONDecoder().decode(LiftMirrorPacket.self, from: JSONEncoder().encode(logPacket)) == logPacket)
+    let editedPacket = LiftMirrorPacket.logEditedSet(
+        execution: live.execution, targetID: nextTarget.id, load: 122.5, count: 6, commandID: UUID()
+    )
+    #expect(try JSONDecoder().decode(LiftMirrorPacket.self, from: JSONEncoder().encode(editedPacket)) == editedPacket)
+    let nudgePacket = LiftMirrorPacket.adjustRest(
+        execution: live.execution, deltaSeconds: 15, commandID: UUID(), restUntil: nil
+    )
+    #expect(try JSONDecoder().decode(LiftMirrorPacket.self, from: JSONEncoder().encode(nudgePacket)) == nudgePacket)
 
     let ended = (0..<12).map { i in
         CompanionOutcome(execution: UUID(), finishedAt: Date(timeIntervalSince1970: Double(1_800_000_000 + i)), discarded: i.isMultiple(of: 2))

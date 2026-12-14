@@ -20,6 +20,66 @@ struct PhoneLiveLift: Codable, Equatable, Sendable {
     let setKind: LiftSetKind?
     let targetID: LiftSetID?
     let restUntil: Date?
+    let load: Double?
+    let unit: String?
+    let count: Int?
+    let isTimed: Bool?
+    let isLoaded: Bool?
+    let isBarbell: Bool?
+    let exerciseSetIndex: Int?
+    let exerciseSetTotal: Int?
+    let restDurationSeconds: Double?
+    let nextSetPreview: String?
+
+    init(
+        execution: UUID,
+        sessionID: UUID,
+        title: String,
+        startedAt: Date,
+        recordsHealth: Bool,
+        loggedSets: Int,
+        totalSets: Int,
+        exerciseName: String?,
+        setLabel: String?,
+        setDetail: String?,
+        setKind: LiftSetKind?,
+        targetID: LiftSetID?,
+        restUntil: Date?,
+        load: Double? = nil,
+        unit: String? = nil,
+        count: Int? = nil,
+        isTimed: Bool? = nil,
+        isLoaded: Bool? = nil,
+        isBarbell: Bool? = nil,
+        exerciseSetIndex: Int? = nil,
+        exerciseSetTotal: Int? = nil,
+        restDurationSeconds: Double? = nil,
+        nextSetPreview: String? = nil
+    ) {
+        self.execution = execution
+        self.sessionID = sessionID
+        self.title = title
+        self.startedAt = startedAt
+        self.recordsHealth = recordsHealth
+        self.loggedSets = loggedSets
+        self.totalSets = totalSets
+        self.exerciseName = exerciseName
+        self.setLabel = setLabel
+        self.setDetail = setDetail
+        self.setKind = setKind
+        self.targetID = targetID
+        self.restUntil = restUntil
+        self.load = load
+        self.unit = unit
+        self.count = count
+        self.isTimed = isTimed
+        self.isLoaded = isLoaded
+        self.isBarbell = isBarbell
+        self.exerciseSetIndex = exerciseSetIndex
+        self.exerciseSetTotal = exerciseSetTotal
+        self.restDurationSeconds = restDurationSeconds
+        self.nextSetPreview = nextSetPreview
+    }
 
     static func make(from entry: TrainingEntry, library: StrengthLibrary) -> PhoneLiveLift? {
         guard let log = entry.lift, log.active, log.owner == .phone else { return nil }
@@ -27,14 +87,29 @@ struct PhoneLiveLift: Codable, Equatable, Sendable {
         let remaining = log.remaining
         let next = remaining.first
         let display = next.map { log.display(for: $0) }
+        let variant = next.flatMap { library.variant($0.exercise.variantID) }
         let setDetail: String? = next.map { target in
             let e = target.exercise
-            let variant = library.variant(e.variantID)
             let basis = variant?.kind == .dumbbell ? (e.pairTotal == true ? " pair" : " each")
                 : (variant?.kind == .assistance ? " assist" : "")
             let amount = e.load.map { "\($0.formatted()) \(e.unit)\(basis) × " } ?? ""
             let unit = e.seconds != nil ? "s" : (variant?.measure == .eachSide ? " / side" : " reps")
             return amount + "\(e.seconds ?? e.minReps)" + unit
+        }
+        let restDuration: Double? = {
+            guard let deadline = log.restUntil,
+                  let lastRow = log.rows.last(where: { $0.performance != nil }) else { return nil }
+            let span = deadline.timeIntervalSince(lastRow.at)
+            return span > 0 ? span : nil
+        }()
+        let nextPreview: String? = next.map { target in
+            let e = target.exercise
+            let compactAmount = e.load.map { "\(BarbellPlateLoad.formatWeight($0)) \(e.unit) × " } ?? ""
+            let suffix = e.seconds != nil ? "s" : ""
+            let setWord = display.map { $0.kind == .warmup ? "Warm-up \($0.warmupNumber)" : "Set \($0.workingNumber)" } ?? ""
+            return setWord.isEmpty
+                ? "\(compactAmount)\(e.seconds ?? e.minReps)\(suffix)"
+                : "\(setWord) · \(compactAmount)\(e.seconds ?? e.minReps)\(suffix)"
         }
         return PhoneLiveLift(
             execution: log.id,
@@ -49,7 +124,17 @@ struct PhoneLiveLift: Codable, Equatable, Sendable {
             setDetail: setDetail,
             setKind: display?.kind,
             targetID: next?.id,
-            restUntil: log.restUntil
+            restUntil: log.restUntil,
+            load: next?.exercise.load,
+            unit: next?.exercise.unit,
+            count: next.map { $0.exercise.seconds ?? $0.exercise.minReps },
+            isTimed: next.map { $0.exercise.seconds != nil },
+            isLoaded: variant.map { $0.kind != .bodyweight } ?? (next?.exercise.load != nil),
+            isBarbell: variant?.kind == .barbell,
+            exerciseSetIndex: display.map { $0.kind == .warmup ? $0.warmupNumber : $0.workingNumber },
+            exerciseSetTotal: display.map { $0.kind == .warmup ? $0.warmupTotal : $0.workingTotal },
+            restDurationSeconds: restDuration,
+            nextSetPreview: nextPreview
         )
     }
 }
@@ -108,8 +193,10 @@ enum LiftMirrorPacket: Codable, Equatable, Sendable {
     // Watch -> iPhone
     case metrics(execution: UUID?, bpm: Double?, activeKcal: Double?, state: String)
     case logCurrentSet(execution: UUID, targetID: LiftSetID, commandID: UUID)
+    case logEditedSet(execution: UUID, targetID: LiftSetID, load: Double?, count: Int, commandID: UUID)
     case skipCurrentSet(execution: UUID, targetID: LiftSetID, commandID: UUID)
     case endRest(execution: UUID, commandID: UUID, restUntil: Date?)
+    case adjustRest(execution: UUID, deltaSeconds: Int, commandID: UUID, restUntil: Date?)
     case healthUnavailable(execution: UUID?)
     case watchEndedLocally(execution: UUID?)
     // iPhone -> Watch

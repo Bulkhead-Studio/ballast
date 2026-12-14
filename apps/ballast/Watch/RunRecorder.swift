@@ -23,6 +23,9 @@ final class RunRecorder: NSObject, HKWorkoutSessionDelegate, HKLiveWorkoutBuilde
     private var targetCoach = TargetZoneCoach()
     private var cadenceEstimator = RollingCadenceEstimator()
     private var elevationTracker = ElevationGainTracker()
+    private var zoneTracker = HeartRateZoneTracker()
+    private var powerSparkline = RollingMetricSparkline(maxPoints: 20, minIntervalSeconds: 5.0)
+    private var elevationSparkline = RollingMetricSparkline(maxPoints: 20, minIntervalSeconds: 10.0)
     private let speechSynthesizer = AVSpeechSynthesizer()
 
     override init() {
@@ -164,6 +167,9 @@ final class RunRecorder: NSObject, HKWorkoutSessionDelegate, HKLiveWorkoutBuilde
         targetCoach = TargetZoneCoach()
         cadenceEstimator = RollingCadenceEstimator()
         elevationTracker = ElevationGainTracker()
+        zoneTracker = HeartRateZoneTracker()
+        powerSparkline = RollingMetricSparkline(maxPoints: 20, minIntervalSeconds: 5.0)
+        elevationSparkline = RollingMetricSparkline(maxPoints: 20, minIntervalSeconds: 10.0)
         wasAutoPaused = false
         needsSplitRecoverySync = false
         splitBanner = nil
@@ -340,6 +346,15 @@ final class RunRecorder: NSObject, HKWorkoutSessionDelegate, HKLiveWorkoutBuilde
                         altitudeMeters: point.altitude,
                         verticalAccuracyMeters: point.verticalAccuracy
                     )
+                    if point.verticalAccuracy > 0 && point.verticalAccuracy <= 25.0 {
+                        self.elevationSparkline.record(
+                            elapsedSeconds: self.metrics.seconds,
+                            value: (point.altitude * 10).rounded() / 10
+                        )
+                        if self.elevationSparkline.values.count >= 2 {
+                            self.metrics.elevationHistory = self.elevationSparkline.values
+                        }
+                    }
                     if self.elevationTracker.totalGainMeters >= 1 {
                         self.metrics.elevationGainMeters = self.elevationTracker.totalGainMeters
                     }
@@ -435,7 +450,17 @@ final class RunRecorder: NSObject, HKWorkoutSessionDelegate, HKLiveWorkoutBuilde
         // Auto-lap splits & average/lap pace
         if needsSplitRecoverySync {
             splitTracker.synchronizeRecovered(elapsedSeconds: metrics.seconds, totalMetres: metrics.metres)
+            zoneTracker.synchronizeRecovered(elapsedSeconds: metrics.seconds)
             needsSplitRecoverySync = false
+        }
+        zoneTracker.record(elapsedSeconds: metrics.seconds, bpm: metrics.bpm, zone: metrics.hrZone, paused: paused)
+        metrics.avgBPM = zoneTracker.averageBPM
+        metrics.currentZoneSeconds = metrics.hrZone.map { zoneTracker.seconds(inZone: $0) }
+        if !paused, let watts = metrics.powerWatts, watts > 0 {
+            powerSparkline.record(elapsedSeconds: metrics.seconds, value: watts.rounded())
+            if powerSparkline.values.count >= 2 {
+                metrics.powerHistory = powerSparkline.values
+            }
         }
         metrics.avgSpeed = splitTracker.averageSpeedMetersPerSecond(elapsedSeconds: metrics.seconds, totalMetres: metrics.metres)
         metrics.currentLapPaceSecondsPerKm = splitTracker.currentLapPaceSecondsPerKm(elapsedSeconds: metrics.seconds, totalMetres: metrics.metres)

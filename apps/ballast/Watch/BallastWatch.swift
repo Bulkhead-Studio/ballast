@@ -49,101 +49,214 @@ private struct WatchLiftView: View {
     let state: WatchState
     @State private var effort: Int = 0
     @State private var returning = false
+    @State private var showMenu = false
+    @State private var restEndedAt: Date?
     private var book: WatchJournal { state.journal }
+
     var body: some View {
-        ScrollView {
-            if state.ready && state.running && (!book.started || book.complete) {
-                RunStartView(state: state)
-            }
-            if !state.ready {
-                if state.busy { ProgressView() }
-                else { Button("Retry") { Task { await state.activate() } } }
-            } else if book.complete {
-                Label(book.discarded ? "Returning lift" : "Lift saved", systemImage: "checkmark.circle")
-                Text("Waiting for iPhone").font(.footnote)
-                retry
-            } else if !state.strength && !book.started {
-                if !state.running {
-                    Text("Choose training features in Ballast on iPhone.").font(.footnote)
-                    retry
+        Group {
+            if state.ready, !book.complete, book.started, let log = book.log, let offer = book.offer {
+                activeOfflineLiftView(log: log, offer: offer)
+            } else {
+                ScrollView {
+                    if state.ready && state.running && (!book.started || book.complete) {
+                        RunStartView(state: state)
+                    }
+                    if !state.ready {
+                        if state.busy { ProgressView() }
+                        else { Button("Retry") { Task { await state.activate() } } }
+                    } else if book.complete {
+                        Label(book.discarded ? "Returning lift" : "Lift saved", systemImage: "checkmark.circle")
+                        Text("Waiting for iPhone").font(.footnote)
+                        retry
+                    } else if !state.strength && !book.started {
+                        if !state.running {
+                            Text("Choose training features in Ballast on iPhone.").font(.footnote)
+                            retry
+                        }
+                    } else if let log = book.log, let offer = book.offer {
+                        Text(offer.title).font(.headline)
+                        Text(log.plan.count == 1 ? "1 exercise" : "\(log.plan.count) exercises").foregroundStyle(.secondary)
+                        Button("Start with Health") { Task { await state.start(health: true) } }.buttonStyle(.borderedProminent)
+                        Button("Sets Only") { Task { await state.start(health: false) } }
+                        if !log.rows.contains(where: { $0.performance != nil }) {
+                            Button("Return to iPhone") { returning = true }
+                                .confirmationDialog("Close this empty lift?", isPresented: $returning) {
+                                    Button("Return to iPhone") { state.commit(.discardEmpty) }
+                                }
+                        }
+                        if book.pending != nil { Text("Saved on Watch").font(.caption2).foregroundStyle(.secondary) }
+                    } else {
+                        if state.running {
+                            Divider().padding(.vertical, 6)
+                            VStack(spacing: 4) {
+                                Label("Strength", systemImage: "dumbbell.fill")
+                                    .font(.caption.weight(.semibold))
+                                    .foregroundStyle(.secondary)
+                                Text("Start a lift on iPhone to mirror live sets here.")
+                                    .font(.caption2)
+                                    .foregroundStyle(.secondary)
+                                    .multilineTextAlignment(.center)
+                                retry
+                            }
+                        } else {
+                            Image(systemName: "dumbbell.fill").font(.title).foregroundStyle(.mint)
+                            Text("Ready for a lift").font(.headline)
+                            Text("Prepare a strength session in Train on your iPhone.").font(.footnote).foregroundStyle(.secondary)
+                            retry
+                        }
+                    }
                 }
-            } else if let log = book.log, let offer = book.offer {
-                if !book.started {
-                    Text(offer.title).font(.headline)
-                    Text(log.plan.count == 1 ? "1 exercise" : "\(log.plan.count) exercises").foregroundStyle(.secondary)
-                    Button("Start with Health") { Task { await state.start(health: true) } }.buttonStyle(.borderedProminent)
-                    Button("Sets Only") { Task { await state.start(health: false) } }
-                } else if let target = log.next {
-                    let draft = WatchDraft(target, library: offer.library)
-                    Text(target.exercise.name).font(.headline)
-                    Text(draft.title).foregroundStyle(.secondary).font(.caption)
-                    Button { state.commit(.recordSet(target.id, draft.performance)) } label: {
-                        Label(draft.summary, systemImage: "checkmark")
-                    }.buttonStyle(.borderedProminent)
-                    if let deadline = log.restUntil, deadline > .now {
-                        Button { state.commit(.endRest) } label: {
-                            HStack {
-                                Text("Rest")
-                                Text(timerInterval: min(Date.now, deadline)...deadline, countsDown: true).monospacedDigit()
-                                Image(systemName: "xmark")
+            }
+        }
+        .disabled(state.busy)
+    }
+
+    @ViewBuilder
+    private func activeOfflineLiftView(log: LiftRecord, offer: WatchOffer) -> some View {
+        if let deadline = log.restUntil, deadline != restEndedAt, deadline > .now {
+            let lastRowAt = log.rows.last(where: { $0.performance != nil })?.at
+            let span = lastRowAt.map { deadline.timeIntervalSince($0) } ?? deadline.timeIntervalSinceNow
+            let nextDraft = log.next.map { WatchDraft($0, library: offer.library) }
+            RestCountdownDial(
+                deadline: deadline,
+                totalDuration: max(15, span),
+                bpm: nil,
+                nextPreview: nextDraft.map { "\($0.shortSetLabel) · \($0.compactDetail)" },
+                onSkip: { state.commit(.endRest) },
+                onAdjust: { delta in state.commit(.adjustRest(seconds: delta)) }
+            )
+            .navigationBarBackButtonHidden(true)
+            .toolbar(.hidden, for: .navigationBar)
+            .task(id: deadline) {
+                let delay = max(0, deadline.timeIntervalSinceNow)
+                try? await Task.sleep(for: .seconds(delay))
+                if !Task.isCancelled {
+                    restEndedAt = deadline
+                    WKInterfaceDevice.current().play(.notification)
+                }
+            }
+        } else if let target = log.next {
+            let draft = WatchDraft(target, library: offer.library)
+            let display = log.display(for: target)
+            let setIndex = display.kind == .warmup ? display.warmupNumber : display.workingNumber
+            let setTotal = display.kind == .warmup ? display.warmupTotal : display.workingTotal
+            let targetKey = "\(offer.execution.uuidString)|\(target.id.storageKey)|\(target.exercise.load ?? -1)|\(target.exercise.seconds ?? target.exercise.minReps)"
+            WatchActiveLiftEditor(
+                targetKey: targetKey,
+                startedAt: log.startedAt,
+                bpm: nil,
+                exerciseName: target.exercise.name,
+                setLabel: display.label,
+                setKind: display.kind,
+                exerciseSetIndex: setIndex,
+                exerciseSetTotal: setTotal,
+                initialLoad: target.exercise.load,
+                unit: target.exercise.unit,
+                initialCount: target.exercise.seconds ?? target.exercise.minReps,
+                isTimed: target.exercise.seconds != nil,
+                isLoaded: draft.loaded,
+                isBarbell: draft.isBarbell,
+                disabled: state.busy,
+                onLog: { editedLoad, editedCount, _ in
+                    var updated = draft
+                    for i in updated.performance.segments.indices {
+                        updated.performance.segments[i].load = updated.loaded ? editedLoad : nil
+                        updated.performance.segments[i].count = editedCount
+                    }
+                    WKInterfaceDevice.current().play(.click)
+                    state.commit(.recordSet(target.id, updated.performance))
+                },
+                onMore: { showMenu = true }
+            )
+            .navigationBarBackButtonHidden(true)
+            .toolbar(.hidden, for: .navigationBar)
+            .sheet(isPresented: $showMenu) {
+                NavigationStack {
+                    List {
+                        NavigationLink {
+                            WatchAdjustment(draft: draft, state: state, onLogged: { showMenu = false })
+                        } label: {
+                            Label("Adjust Details", systemImage: "slider.horizontal.3")
+                        }
+                        Button {
+                            showMenu = false
+                            state.commit(.skipSet(target.id))
+                        } label: {
+                            Label("Skip Set", systemImage: "forward.end")
+                        }
+                        if log.canUndo {
+                            Button {
+                                showMenu = false
+                                state.commit(.undo)
+                            } label: {
+                                Label("Undo Last", systemImage: "arrow.uturn.backward")
                             }
                         }
-                    }
-                    NavigationLink("Adjust") { WatchAdjustment(draft: draft, state: state) }
-                    Button("Skip Set") { state.commit(.skipSet(target.id)) }
-                    Text(state.recordingHealth ? "Recording in Health" : "Sets only").font(.caption2)
-                } else if log.rows.contains(where: { $0.performance != nil }) {
-                    Stepper(effort == 0 ? "No rating" : "Effort \(effort)", value: $effort, in: 0...10)
-                    Button("Finish Lift") { state.commit(.finish(effort: effort == 0 ? nil : effort)) }
-                        .buttonStyle(.borderedProminent)
-                }
-                if log.canUndo { Button("Undo") { state.commit(.undo) } }
-                if !log.rows.contains(where: { $0.performance != nil }) {
-                    Button("Return to iPhone") { returning = true }
-                        .confirmationDialog("Close this empty lift?", isPresented: $returning) {
-                            Button("Return to iPhone") { state.commit(.discardEmpty) }
+                        if !log.rows.contains(where: { $0.performance != nil }) {
+                            Button(role: .destructive) {
+                                returning = true
+                            } label: {
+                                Label("Return to iPhone", systemImage: "iphone")
+                            }
                         }
-                }
-                if book.pending != nil { Text("Saved on Watch").font(.caption2).foregroundStyle(.secondary) }
-            } else {
-                if state.running {
-                    Divider().padding(.vertical, 6)
-                    VStack(spacing: 4) {
-                        Label("Strength", systemImage: "dumbbell.fill")
-                            .font(.caption.weight(.semibold))
-                            .foregroundStyle(.secondary)
-                        Text("Start a lift on iPhone to mirror live sets here.")
-                            .font(.caption2)
-                            .foregroundStyle(.secondary)
-                            .multilineTextAlignment(.center)
-                        retry
+                        Section {
+                            Text(state.recordingHealth ? "Recording in Health" : "Sets only")
+                                .font(.caption2)
+                                .foregroundStyle(.secondary)
+                        }
                     }
-                } else {
-                    Image(systemName: "dumbbell.fill").font(.title).foregroundStyle(.mint)
-                    Text("Ready for a lift").font(.headline)
-                    Text("Prepare a strength session in Train on your iPhone.").font(.footnote).foregroundStyle(.secondary)
-                    retry
+                    .confirmationDialog("Close this empty lift?", isPresented: $returning) {
+                        Button("Return to iPhone") {
+                            showMenu = false
+                            state.commit(.discardEmpty)
+                        }
+                    }
                 }
             }
-        }.disabled(state.busy)
+        } else {
+            ScrollView {
+                VStack(spacing: 8) {
+                    if log.rows.contains(where: { $0.performance != nil }) {
+                        Stepper(effort == 0 ? "No rating" : "Effort \(effort)", value: $effort, in: 0...10)
+                        Button("Finish Lift") { state.commit(.finish(effort: effort == 0 ? nil : effort)) }
+                            .buttonStyle(.borderedProminent)
+                    }
+                    if log.canUndo { Button("Undo") { state.commit(.undo) } }
+                    if !log.rows.contains(where: { $0.performance != nil }) {
+                        Button("Return to iPhone") { returning = true }
+                            .confirmationDialog("Close this empty lift?", isPresented: $returning) {
+                                Button("Return to iPhone") { state.commit(.discardEmpty) }
+                            }
+                    }
+                    if book.pending != nil { Text("Saved on Watch").font(.caption2).foregroundStyle(.secondary) }
+                }
+                .padding(.horizontal, 4)
+            }
+        }
     }
+
     private var retry: some View {
         Button("Sync") { Task { await state.activate() } }
     }
 }
 
-private struct WatchDraft {
+private struct WatchDraft: Identifiable {
     let target: LiftTarget
     let title: String
     let basis: String
     let loaded: Bool
+    let isBarbell: Bool
     var performance: SetPerformance
+
+    var id: String { target.id.storageKey }
 
     init(_ target: LiftTarget, library: StrengthLibrary) {
         self.target = target
         let e = target.exercise
         let variant = library.variant(e.variantID)
         loaded = variant?.kind != .bodyweight
+        isBarbell = variant?.kind == .barbell
         let group = e.group.map { "\($0) · " } ?? ""
         title = group + (target.isWarmup ? "Warm-up \(target.round)" : "Set \(target.round) of \(e.sets)")
         basis = variant?.kind == .dumbbell ? (e.pairTotal == true ? " pair" : " each") :
@@ -153,17 +266,22 @@ private struct WatchDraft {
                             warmup: target.isWarmup)
     }
 
-    var summary: String {
+    var shortSetLabel: String {
+        target.isWarmup ? "Warm-up \(target.round)" : "Set \(target.round)"
+    }
+
+    var compactDetail: String {
         let e = target.exercise
-        let amount = e.load.map { "\($0.formatted()) \(e.unit)\(basis) × " } ?? ""
-        let unit = e.seconds != nil ? "s" : (performance.segments.count > 1 ? " per side" : " reps")
-        return amount + "\(e.seconds ?? e.minReps)" + unit
+        let amount = e.load.map { "\(BarbellPlateLoad.formatWeight($0)) \(e.unit) × " } ?? ""
+        let suffix = e.seconds != nil ? "s" : ""
+        return "\(amount)\(e.seconds ?? e.minReps)\(suffix)"
     }
 }
 
 private struct WatchAdjustment: View {
     @State var draft: WatchDraft
     let state: WatchState
+    var onLogged: (() -> Void)? = nil
     @Environment(\.dismiss) private var dismiss
 
     var body: some View {
@@ -188,7 +306,10 @@ private struct WatchAdjustment: View {
             }
             Button("Log Set") {
                 state.commit(.recordSet(draft.target.id, draft.performance))
-                if state.problem == nil { dismiss() }
+                if state.problem == nil {
+                    dismiss()
+                    onLogged?()
+                }
             }
         }
     }

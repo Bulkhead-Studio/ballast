@@ -286,17 +286,20 @@ struct RunSessionView: View {
                 primaryCockpitPage(record: record)
                     .tag(0)
 
+                heartRateZonePage()
+                    .tag(1)
+
                 if record.plan != nil {
                     structuredTargetPage(record: record)
-                        .tag(1)
+                        .tag(2)
                 }
 
                 splitsAndEffortPage()
-                    .tag(2)
+                    .tag(3)
 
                 if hasRunningFormMetrics {
                     runningFormPage()
-                        .tag(3)
+                        .tag(4)
                 }
             }
             .tabViewStyle(.verticalPage)
@@ -310,222 +313,254 @@ struct RunSessionView: View {
     }
 
     private func primaryCockpitPage(record: WatchRunRecord) -> some View {
-        VStack(alignment: .leading, spacing: 2) {
-            // Elapsed clock row
-            HStack(alignment: .firstTextBaseline) {
-                if metrics.paused || isLuminanceReduced {
-                    Text(RunMetrics.durationClock(metrics.seconds))
-                        .foregroundStyle(metrics.paused ? .orange : .yellow)
-                } else {
-                    let start = Date.now.addingTimeInterval(-metrics.seconds)
-                    Text(timerInterval: start...Date.distantFuture, countsDown: false)
-                        .foregroundStyle(.yellow)
-                }
-                Spacer(minLength: 2)
-                if metrics.paused {
-                    Text(metrics.autoPaused == true ? "AUTO" : "PAUSED")
-                        .font(.caption2.weight(.bold))
-                        .foregroundStyle(.orange)
-                } else if !isLuminanceReduced {
-                    Image(systemName: metrics.symbolName)
-                        .font(.caption)
-                        .foregroundStyle(.mint)
-                }
-            }
-            .font(.system(.title3, design: .rounded).weight(.semibold))
+        ZStack {
+            WatchAmbientBackground(tint: metrics.paused ? .orange : .mint)
 
-            // Hero Distance
-            HStack(alignment: .firstTextBaseline, spacing: 3) {
-                if metrics.resolvedActivity == "swimming" {
-                    Text("\(Int(metrics.metres.rounded()))")
-                        .font(.system(.largeTitle, design: .rounded).bold())
-                    Text("m").font(.headline).foregroundStyle(.secondary)
-                } else {
-                    Text(metrics.distance)
-                        .font(.system(.largeTitle, design: .rounded).bold())
-                    Text("km").font(.headline).foregroundStyle(.secondary)
+            VStack(alignment: .leading, spacing: 4) {
+                // Elapsed clock + activity pill
+                HStack(alignment: .center) {
+                    if metrics.paused || isLuminanceReduced {
+                        Text(RunMetrics.durationClock(metrics.seconds))
+                            .foregroundStyle(metrics.paused ? .orange : .yellow)
+                    } else {
+                        let start = Date.now.addingTimeInterval(-metrics.seconds)
+                        Text(timerInterval: start...Date.distantFuture, countsDown: false)
+                            .foregroundStyle(.yellow)
+                    }
+                    Spacer(minLength: 4)
+                    if metrics.paused {
+                        Text(metrics.autoPaused == true ? "AUTO" : "PAUSED")
+                            .font(.system(size: 10, weight: .bold, design: .rounded))
+                            .padding(.horizontal, 6)
+                            .padding(.vertical, 2)
+                            .background(Color.orange.opacity(0.22), in: Capsule())
+                            .foregroundStyle(.orange)
+                    } else if !isLuminanceReduced {
+                        Image(systemName: metrics.symbolName)
+                            .font(.caption.weight(.semibold))
+                            .foregroundStyle(.mint)
+                            .padding(5)
+                            .background(Color.mint.opacity(0.16), in: Circle())
+                    }
                 }
-            }
-            .foregroundStyle(.mint)
+                .font(.system(.title3, design: .rounded).weight(.semibold))
 
-            // Current Pace / Speed + Average
-            HStack(alignment: .firstTextBaseline, spacing: 6) {
+                // Hero Distance
+                HStack(alignment: .firstTextBaseline, spacing: 3) {
+                    if metrics.resolvedActivity == "swimming" {
+                        Text("\(Int(metrics.metres.rounded()))")
+                            .font(.system(size: 36, weight: .bold, design: .rounded))
+                        Text("m").font(.headline).foregroundStyle(.secondary)
+                    } else {
+                        Text(metrics.distance)
+                            .font(.system(size: 36, weight: .bold, design: .rounded))
+                        Text("km").font(.headline).foregroundStyle(.secondary)
+                    }
+                }
+                .foregroundStyle(.mint)
+
+                // Symmetrical 2-column Pace / Avg grid
                 if metrics.resolvedActivity == "cycling" {
-                    Text(metrics.speedKmh).font(.system(.title2, design: .rounded).bold())
-                    Text("km/h").font(.caption).foregroundStyle(.secondary)
-                    if metrics.avgSpeed != nil {
-                        Spacer(minLength: 2)
-                        Text("Avg \(metrics.avgSpeedKmh)")
-                            .font(.caption2)
-                            .foregroundStyle(.secondary)
+                    HStack(spacing: 8) {
+                        cockpitMetricCol(label: "SPEED", value: metrics.speedKmh, unit: "km/h")
+                        cockpitMetricCol(label: "AVG", value: metrics.avgSpeedKmh, unit: "km/h")
                     }
                 } else if metrics.resolvedActivity != "swimming" {
-                    Text(metrics.pace).font(.system(.title2, design: .rounded).bold())
-                    Text("/km").font(.caption).foregroundStyle(.secondary)
-                    if metrics.avgSpeed != nil {
-                        Spacer(minLength: 2)
-                        Text("Avg \(metrics.avgPace)")
-                            .font(.caption2)
-                            .foregroundStyle(.secondary)
+                    HStack(spacing: 8) {
+                        cockpitMetricCol(label: "PACE", value: metrics.pace, unit: "/km")
+                        cockpitMetricCol(label: "AVG", value: metrics.avgPace, unit: "/km")
                     }
                 }
-            }
 
-            // Heart Rate + 5-Zone Bar
-            HStack(spacing: 6) {
-                if let bpm = metrics.bpm {
-                    HStack(spacing: 2) {
-                        Text(bpm.formatted(.number.precision(.fractionLength(0))))
-                            .font(.system(.title3, design: .rounded).bold())
+                // Rounded HR + Zone pill
+                HStack(spacing: 6) {
+                    HStack(spacing: 3) {
+                        Text(metrics.bpm.map { "\(Int($0.rounded()))" } ?? "––")
+                            .font(.system(.callout, design: .rounded).bold())
+                            .foregroundStyle(.white)
                         Image(systemName: "heart.fill")
                             .font(.caption2)
                             .foregroundStyle(.red)
                     }
-                } else {
-                    Text("–– ♥").font(.title3).foregroundStyle(.secondary)
-                }
 
-                if let zone = metrics.hrZone {
-                    Text("Z\(zone)")
-                        .font(.caption2.weight(.bold))
-                        .padding(.horizontal, 5)
-                        .padding(.vertical, 1)
-                        .background(Self.zoneColor(zone).opacity(isLuminanceReduced ? 0.15 : 0.28), in: Capsule())
-                        .foregroundStyle(Self.zoneColor(zone))
-
-                    if !isLuminanceReduced {
-                        zoneStrip(activeZone: zone)
+                    if let zone = metrics.hrZone {
+                        Rectangle()
+                            .fill(Color.white.opacity(0.18))
+                            .frame(width: 1, height: 12)
+                        Text("ZONE \(zone)")
+                            .font(.system(size: 10, weight: .bold, design: .rounded))
+                            .foregroundStyle(WatchPalette.zoneColor(zone))
+                        Spacer(minLength: 2)
+                        if !isLuminanceReduced {
+                            zoneStrip(activeZone: zone)
+                        }
+                    } else {
+                        Spacer(minLength: 0)
                     }
                 }
-            }
-            .padding(.top, 2)
+                .padding(.horizontal, 8)
+                .padding(.vertical, 5)
+                .background(WatchPalette.surface, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
 
-            // Compact Interval / Target Strip
-            if let stepTitle = metrics.stepTitle {
-                HStack(spacing: 4) {
-                    if let guidance = metrics.guidance {
-                        Circle()
-                            .fill(Self.guidanceColor(guidance))
-                            .frame(width: 6, height: 6)
+                // Compact Interval / Target Strip
+                if let stepTitle = metrics.stepTitle {
+                    HStack(spacing: 4) {
+                        if let guidance = metrics.guidance {
+                            Circle()
+                                .fill(WatchPalette.guidanceColor(guidance))
+                                .frame(width: 6, height: 6)
+                        }
+                        Text(stepTitle).lineLimit(1)
+                        Spacer(minLength: 2)
+                        if let remaining = metrics.stepRemaining {
+                            Text(remaining).fontWeight(.semibold).foregroundStyle(.white)
+                        }
                     }
-                    Text(stepTitle).lineLimit(1)
-                    Spacer(minLength: 2)
-                    if let remaining = metrics.stepRemaining {
-                        Text(remaining).fontWeight(.semibold)
-                    }
-                }
-                .font(.caption2)
-                .foregroundStyle(.secondary)
-                .padding(.top, 2)
-            } else if record.plan != nil {
-                Label("Goal reached", systemImage: "checkmark.circle.fill")
                     .font(.caption2)
-                    .foregroundStyle(.mint)
-                    .padding(.top, 2)
+                    .foregroundStyle(.secondary)
+                    .padding(.horizontal, 2)
+                } else if record.plan != nil {
+                    Label("Goal reached", systemImage: "checkmark.circle.fill")
+                        .font(.caption2)
+                        .foregroundStyle(.mint)
+                        .padding(.horizontal, 2)
+                }
+
+                Spacer(minLength: 0)
+            }
+            .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
+            .padding(.horizontal, 8)
+            .padding(.top, 4)
+            .padding(.bottom, 14)
+            .monospacedDigit()
+            .lineLimit(1)
+            .minimumScaleFactor(0.72)
+        }
+    }
+
+    private func cockpitMetricCol(label: String, value: String, unit: String) -> some View {
+        VStack(alignment: .leading, spacing: 0) {
+            Text(label)
+                .font(.system(size: 9, weight: .bold, design: .rounded))
+                .foregroundStyle(.secondary)
+            HStack(alignment: .firstTextBaseline, spacing: 2) {
+                Text(value)
+                    .font(.system(.title3, design: .rounded).bold())
+                    .foregroundStyle(.white)
+                Text(unit)
+                    .font(.system(size: 10, weight: .medium, design: .rounded))
+                    .foregroundStyle(.secondary)
             }
         }
-        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .leading)
-        .padding(.horizontal, 6)
-        .monospacedDigit()
-        .lineLimit(1)
-        .minimumScaleFactor(0.72)
+        .frame(maxWidth: .infinity, alignment: .leading)
+    }
+
+    private func heartRateZonePage() -> some View {
+        let activeZone = metrics.hrZone
+        let accent = activeZone.map(WatchPalette.zoneColor) ?? .mint
+        return ZStack {
+            WatchAmbientBackground(tint: accent, ringHalo: true)
+
+            VStack(spacing: 4) {
+                HeartRateZoneDial(
+                    bpm: metrics.bpm,
+                    zone: activeZone,
+                    zoneProgress: metrics.hrZoneProgress
+                )
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+
+                HStack(spacing: 0) {
+                    VStack(spacing: 1) {
+                        Text("IN ZONE")
+                            .font(.system(size: 8.5, weight: .bold, design: .rounded))
+                            .foregroundStyle(.secondary)
+                        Text(metrics.currentZoneSeconds.map(RunMetrics.durationClock) ?? "0:00")
+                            .font(.system(.footnote, design: .rounded).bold())
+                            .foregroundStyle(.white)
+                    }
+                    .frame(maxWidth: .infinity)
+
+                    Rectangle()
+                        .fill(Color.white.opacity(0.16))
+                        .frame(width: 1, height: 22)
+
+                    VStack(spacing: 1) {
+                        Text("AVG HR")
+                            .font(.system(size: 8.5, weight: .bold, design: .rounded))
+                            .foregroundStyle(.secondary)
+                        Text(metrics.avgBPM.map { "\(Int($0.rounded()))" } ?? "––")
+                            .font(.system(.footnote, design: .rounded).bold())
+                            .foregroundStyle(.white)
+                    }
+                    .frame(maxWidth: .infinity)
+                }
+                .padding(.vertical, 6)
+                .background(WatchPalette.surface, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+            }
+            .padding(.horizontal, 8)
+            .padding(.top, 4)
+            .padding(.bottom, 14)
+            .monospacedDigit()
+        }
     }
 
     private func structuredTargetPage(record: WatchRunRecord) -> some View {
-        VStack(alignment: .leading, spacing: 6) {
-            if let step = record.current {
-                HStack {
-                    Text(step.displayName ?? "Step \(record.index + 1)")
-                        .font(.headline)
-                        .lineLimit(1)
-                    Spacer(minLength: 4)
-                    Text("\(record.index + 1)/\(max(1, record.totalSteps))")
-                        .font(.caption2)
-                        .foregroundStyle(.secondary)
-                }
+        let accent = metrics.guidance.map(WatchPalette.guidanceColor) ?? .mint
+        return ZStack {
+            WatchAmbientBackground(tint: accent, ringHalo: true)
 
-                if let remaining = metrics.stepRemaining {
-                    Text(remaining)
-                        .font(.system(.title, design: .rounded).bold())
-                        .foregroundStyle(.mint)
-                } else {
-                    Text("Open step")
-                        .font(.title3.weight(.semibold))
-                        .foregroundStyle(.mint)
-                }
+            VStack(spacing: 4) {
+                if let step = record.current {
+                    HStack {
+                        Text(step.displayName ?? "Step \(record.index + 1)")
+                            .font(.caption.weight(.bold))
+                            .foregroundStyle(.white)
+                            .lineLimit(1)
+                        Spacer(minLength: 4)
+                        Text("\(record.index + 1)/\(max(1, record.totalSteps))")
+                            .font(.caption2.weight(.semibold))
+                            .foregroundStyle(.secondary)
+                    }
 
-                if let range = metrics.targetRange {
-                    targetGaugeView(
-                        range: range,
-                        guidance: metrics.guidance ?? "inZone",
-                        position: metrics.gaugePosition ?? 0.5
+                    TargetPaceDial(
+                        remaining: metrics.stepRemaining ?? "Open",
+                        guidance: metrics.guidance,
+                        rangeLabel: metrics.targetRange ?? Self.staticTargetLabel(for: step),
+                        gaugePosition: metrics.gaugePosition
                     )
-                } else if let fallbackTarget = Self.staticTargetLabel(for: step) {
-                    Text("Target \(fallbackTarget)")
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
-                }
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
 
-                Spacer(minLength: 2)
-
-                if let next = record.nextStep {
-                    Text("Next: \(next.displayName ?? Self.stepDurationHint(next))")
-                        .font(.caption2)
-                        .foregroundStyle(.secondary)
-                        .lineLimit(1)
+                    HStack(spacing: 4) {
+                        Text(record.nextStep != nil ? "Next:" : "Final step")
+                            .font(.system(size: 10, weight: .semibold, design: .rounded))
+                            .foregroundStyle(.secondary)
+                        if let next = record.nextStep {
+                            Text(next.displayName ?? Self.stepDurationHint(next))
+                                .font(.system(size: 10.5, weight: .bold, design: .rounded))
+                                .foregroundStyle(.white)
+                                .lineLimit(1)
+                        }
+                    }
+                    .frame(maxWidth: .infinity)
+                    .padding(.vertical, 5)
+                    .padding(.horizontal, 8)
+                    .background(WatchPalette.surface, in: Capsule())
                 } else {
-                    Text("Final step")
+                    Spacer()
+                    Label("Goal Reached", systemImage: "checkmark.seal.fill")
+                        .font(.headline)
+                        .foregroundStyle(.mint)
+                    Text("Swipe right to end & save, or keep going.")
                         .font(.caption2)
                         .foregroundStyle(.secondary)
-                }
-            } else {
-                Spacer()
-                Label("Goal Reached", systemImage: "checkmark.seal.fill")
-                    .font(.headline)
-                    .foregroundStyle(.mint)
-                Text("Swipe right to end & save, or keep going.")
-                    .font(.caption2)
-                    .foregroundStyle(.secondary)
-                Spacer()
-            }
-        }
-        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .leading)
-        .padding(.horizontal, 6)
-        .padding(.vertical, 6)
-        .monospacedDigit()
-    }
-
-    private func targetGaugeView(range: String, guidance: String, position: Double) -> some View {
-        VStack(alignment: .leading, spacing: 4) {
-            HStack {
-                Text(Self.guidanceTitle(guidance))
-                    .font(.caption.weight(.bold))
-                    .foregroundStyle(Self.guidanceColor(guidance))
-                Spacer(minLength: 2)
-                Text(range)
-                    .font(.caption2)
-                    .foregroundStyle(.secondary)
-                    .lineLimit(1)
-            }
-
-            GeometryReader { geo in
-                let w = max(20, geo.size.width)
-                let clamped = max(0.04, min(0.96, position))
-                ZStack(alignment: .leading) {
-                    Capsule()
-                        .fill(Color.secondary.opacity(0.25))
-                        .frame(height: 8)
-                    Capsule()
-                        .fill(Color.mint.opacity(isLuminanceReduced ? 0.35 : 0.65))
-                        .frame(width: w * 0.50, height: 8)
-                        .offset(x: w * 0.25)
-                    Circle()
-                        .fill(Self.guidanceColor(guidance))
-                        .frame(width: 12, height: 12)
-                        .offset(x: w * clamped - 6)
+                        .multilineTextAlignment(.center)
+                    Spacer()
                 }
             }
-            .frame(height: 14)
+            .padding(.horizontal, 8)
+            .padding(.top, 4)
+            .padding(.bottom, 14)
+            .monospacedDigit()
         }
     }
 
@@ -538,11 +573,66 @@ struct RunSessionView: View {
 
     private func splitsAndEffortPage() -> some View {
         let items = splitsEffortItems()
-        return metricGridPage(
-            title: "Splits & Effort",
-            emptyMessage: "Live splits, cadence, calories, and elevation appear as you move.",
-            items: items
-        )
+        let powerSeries = metrics.powerHistory ?? []
+        let elevSeries = metrics.elevationHistory ?? []
+        return ZStack {
+            Color.black.ignoresSafeArea()
+            ScrollView {
+                VStack(alignment: .leading, spacing: 6) {
+                    Text("Splits & Effort")
+                        .font(.caption2.weight(.semibold))
+                        .foregroundStyle(.secondary)
+                        .textCase(.uppercase)
+
+                    if items.isEmpty && powerSeries.count < 3 && elevSeries.count < 3 {
+                        Text("Live splits, cadence, calories, and elevation appear as you move.")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                            .padding(.top, 16)
+                    } else {
+                        if !items.isEmpty {
+                            LazyVGrid(columns: [GridItem(.flexible(), spacing: 6), GridItem(.flexible(), spacing: 6)], alignment: .leading, spacing: 6) {
+                                ForEach(items, id: \.label) { item in
+                                    VStack(alignment: .leading, spacing: 1) {
+                                        Text(item.label)
+                                            .font(.caption2)
+                                            .foregroundStyle(.secondary)
+                                        Text(item.value)
+                                            .font(.system(.callout, design: .rounded).bold())
+                                            .foregroundStyle(item.tint)
+                                            .lineLimit(1)
+                                            .minimumScaleFactor(0.75)
+                                    }
+                                }
+                            }
+                        }
+
+                        if !isLuminanceReduced, powerSeries.count >= 3, let watts = metrics.powerWatts {
+                            MiniSparkline(
+                                title: "Power",
+                                currentLabel: "\(Int(watts.rounded())) W",
+                                values: powerSeries,
+                                tint: .orange
+                            )
+                        }
+
+                        if !isLuminanceReduced, elevSeries.count >= 3 {
+                            let gain = Int((metrics.elevationGainMeters ?? 0).rounded())
+                            MiniSparkline(
+                                title: "Elevation",
+                                currentLabel: gain > 0 ? "+\(gain) m" : "\(Int((elevSeries.last ?? 0).rounded())) m",
+                                values: elevSeries,
+                                tint: .green
+                            )
+                        }
+                    }
+                }
+                .padding(.horizontal, 8)
+                .padding(.top, 6)
+                .padding(.bottom, 16)
+                .monospacedDigit()
+            }
+        }
     }
 
     private func runningFormPage() -> some View {
@@ -657,11 +747,11 @@ struct RunSessionView: View {
         HStack(spacing: 2) {
             ForEach(1...5, id: \.self) { z in
                 Capsule()
-                    .fill(Self.zoneColor(z).opacity(z == activeZone ? 1.0 : 0.22))
+                    .fill(WatchPalette.zoneColor(z).opacity(z == activeZone ? 1.0 : 0.22))
                     .frame(height: z == activeZone ? 6 : 4)
             }
         }
-        .frame(maxWidth: 56)
+        .frame(maxWidth: 44)
     }
 
     private func splitToast(_ split: RunSplit) -> some View {
@@ -686,32 +776,6 @@ struct RunSessionView: View {
         .padding(.vertical, 5)
         .background(.ultraThinMaterial, in: Capsule())
         .padding(.top, 2)
-    }
-
-    private static func zoneColor(_ zone: Int) -> Color {
-        switch zone {
-        case 1: .blue
-        case 2: .mint
-        case 3: .yellow
-        case 4: .orange
-        default: .red
-        }
-    }
-
-    private static func guidanceColor(_ guidance: String) -> Color {
-        switch guidance {
-        case "speedUp": .cyan
-        case "slowDown": .orange
-        default: .mint
-        }
-    }
-
-    private static func guidanceTitle(_ guidance: String) -> String {
-        switch guidance {
-        case "speedUp": "Speed Up"
-        case "slowDown": "Slow Down"
-        default: "In Zone"
-        }
     }
 
     private static func staticTargetLabel(for step: PlannedWorkoutStep) -> String? {

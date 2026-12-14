@@ -23,6 +23,10 @@ struct RunMetrics: Codable, Equatable, Sendable {
     var elevationGainMeters: Double?
     var hrZone: Int?
     var hrZoneProgress: Double?
+    var avgBPM: Double?
+    var currentZoneSeconds: Double?
+    var powerHistory: [Double]?
+    var elevationHistory: [Double]?
     var completedLaps: Int?
     var lastSplitPaceSecondsPerKm: Double?
     var lastSplitSpeedMetersPerSecond: Double?

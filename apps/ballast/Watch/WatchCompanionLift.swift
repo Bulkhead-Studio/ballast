@@ -364,6 +364,13 @@ final class WatchCompanionLift: NSObject, HKWorkoutSessionDelegate, HKLiveWorkou
         sendCommand(.logCurrentSet(execution: lift.execution, targetID: targetID, commandID: UUID()))
     }
 
+    func logEditedSet(load: Double?, count: Int) {
+        guard !commandInFlight, let lift = liveLift, let targetID = lift.targetID else { return }
+        beginCommandDebounce()
+        WKInterfaceDevice.current().play(.click)
+        sendCommand(.logEditedSet(execution: lift.execution, targetID: targetID, load: load, count: count, commandID: UUID()))
+    }
+
     func skipCurrentSet() {
         guard !commandInFlight, let lift = liveLift, let targetID = lift.targetID else { return }
         beginCommandDebounce()
@@ -375,6 +382,11 @@ final class WatchCompanionLift: NSObject, HKWorkoutSessionDelegate, HKLiveWorkou
         guard let lift = liveLift else { return }
         WKInterfaceDevice.current().play(.click)
         sendCommand(.endRest(execution: lift.execution, commandID: UUID(), restUntil: lift.restUntil))
+    }
+
+    func adjustRest(deltaSeconds: Int) {
+        guard let lift = liveLift else { return }
+        sendCommand(.adjustRest(execution: lift.execution, deltaSeconds: deltaSeconds, commandID: UUID(), restUntil: lift.restUntil))
     }
 
     private func beginCommandDebounce() {
@@ -602,101 +614,96 @@ final class WatchCompanionLift: NSObject, HKWorkoutSessionDelegate, HKLiveWorkou
 
 struct WatchCompanionLiftView: View {
     let companion: WatchCompanionLift
-    @State private var confirmEnd = false
+    @State private var showMenu = false
+    @State private var confirmEndFromPlaceholder = false
+    @State private var confirmEndFromMenu = false
     @State private var restEndedAt: Date?
 
     var body: some View {
-        ScrollView {
-            VStack(spacing: 10) {
-                HStack {
-                    if let started = companion.liveLift?.startedAt {
-                        Text(started, style: .timer)
-                            .font(.caption.weight(.semibold).monospacedDigit())
-                            .foregroundStyle(.mint)
-                    } else {
-                        Text("Live Lift")
-                            .font(.caption.weight(.semibold))
-                            .foregroundStyle(.mint)
-                    }
-                    Spacer()
-                    if let bpm = companion.bpm {
-                        HStack(spacing: 3) {
-                            Image(systemName: "heart.fill")
-                                .font(.caption2)
-                                .foregroundStyle(.red)
-                            Text("\(Int(bpm.rounded()))")
-                                .font(.caption.weight(.bold).monospacedDigit())
+        Group {
+            if let lift = companion.liveLift {
+                if let deadline = lift.restUntil, deadline != restEndedAt, deadline > .now {
+                    RestCountdownDial(
+                        deadline: deadline,
+                        totalDuration: lift.restDurationSeconds ?? max(60, deadline.timeIntervalSinceNow),
+                        bpm: companion.bpm,
+                        nextPreview: lift.nextSetPreview ?? lift.setDetail,
+                        onSkip: { companion.endRest() },
+                        onAdjust: { delta in companion.adjustRest(deltaSeconds: delta) }
+                    )
+                    .task(id: deadline) {
+                        let delay = max(0, deadline.timeIntervalSinceNow)
+                        try? await Task.sleep(for: .seconds(delay))
+                        if !Task.isCancelled {
+                            restEndedAt = deadline
+                            WKInterfaceDevice.current().play(.notification)
                         }
                     }
+                } else if let exercise = lift.exerciseName, let targetID = lift.targetID {
+                    let targetKey = "\(lift.execution.uuidString)|\(targetID.storageKey)|\(lift.load ?? -1)|\(lift.count ?? -1)"
+                    WatchActiveLiftEditor(
+                        targetKey: targetKey,
+                        startedAt: lift.startedAt,
+                        bpm: companion.bpm,
+                        exerciseName: exercise,
+                        setLabel: lift.setLabel ?? "Set \(lift.loggedSets + 1)",
+                        setKind: lift.setKind ?? .normal,
+                        exerciseSetIndex: lift.exerciseSetIndex ?? (lift.loggedSets + 1),
+                        exerciseSetTotal: lift.exerciseSetTotal ?? max(1, lift.totalSets),
+                        initialLoad: lift.load,
+                        unit: lift.unit ?? "kg",
+                        initialCount: lift.count ?? 8,
+                        isTimed: lift.isTimed == true,
+                        isLoaded: lift.isLoaded ?? (lift.load != nil),
+                        isBarbell: lift.isBarbell == true,
+                        disabled: companion.commandInFlight,
+                        onLog: { load, count, edited in
+                            if edited {
+                                companion.logEditedSet(load: load, count: count)
+                            } else {
+                                companion.logCurrentSet()
+                            }
+                        },
+                        onMore: { showMenu = true }
+                    )
+                } else {
+                    finishedPlaceholder(lift: lift)
                 }
-
-                if let lift = companion.liveLift {
-                    if let deadline = lift.restUntil, deadline != restEndedAt, deadline > .now {
-                        Button {
-                            companion.endRest()
-                        } label: {
-                            HStack(spacing: 6) {
-                                Image(systemName: "timer")
-                                Text(timerInterval: min(Date.now, deadline)...deadline, countsDown: true)
-                                    .monospacedDigit().bold()
-                                Spacer(minLength: 2)
-                                Image(systemName: "xmark.circle.fill")
-                                    .foregroundStyle(.secondary)
-                            }
+            } else {
+                ZStack {
+                    Color.black.ignoresSafeArea()
+                    VStack(spacing: 8) {
+                        ProgressView()
+                        Text("Syncing lift from iPhone…")
                             .font(.footnote)
-                        }
-                        .tint(.orange)
-                        .task(id: deadline) {
-                            let delay = max(0, deadline.timeIntervalSinceNow)
-                            try? await Task.sleep(for: .seconds(delay))
-                            if !Task.isCancelled {
-                                restEndedAt = deadline
-                                WKInterfaceDevice.current().play(.notification)
-                            }
-                        }
-                    }
-
-                    if let exercise = lift.exerciseName, lift.targetID != nil {
-                        VStack(spacing: 3) {
-                            Text(exercise)
-                                .font(.headline)
-                                .multilineTextAlignment(.center)
-                                .lineLimit(2)
-                            if let label = lift.setLabel {
-                                Text(label)
-                                    .font(.caption)
-                                    .foregroundStyle(setKindColor(lift.setKind))
-                            }
-                        }
-                        .padding(.top, 2)
-
-                        Button {
-                            companion.logCurrentSet()
-                        } label: {
-                            Label(lift.setDetail ?? "Log Set", systemImage: "checkmark")
-                                .font(.headline)
-                        }
-                        .buttonStyle(.borderedProminent)
-                        .tint(.mint)
-                        .disabled(companion.commandInFlight)
-
-                        Button("Skip Set", systemImage: "forward.end") {
-                            companion.skipCurrentSet()
-                        }
-                        .font(.footnote)
-                        .disabled(companion.commandInFlight)
-                    } else {
-                        Image(systemName: "checkmark.circle.fill")
-                            .font(.title2)
-                            .foregroundStyle(.mint)
-                        Text(lift.totalSets == 0 ? "Add an exercise on iPhone" : "All sets logged")
-                            .font(.headline)
-                            .multilineTextAlignment(.center)
-                        Text("Finish your lift on iPhone.")
-                            .font(.caption2)
                             .foregroundStyle(.secondary)
+                            .multilineTextAlignment(.center)
                     }
+                    .padding()
+                }
+            }
+        }
+        .navigationBarBackButtonHidden(true)
+        .toolbar(.hidden, for: .navigationBar)
+        .sheet(isPresented: $showMenu) {
+            companionMenuSheet
+        }
+    }
 
+    private func finishedPlaceholder(lift: PhoneLiveLift) -> some View {
+        ZStack {
+            WatchAmbientBackground(tint: .mint)
+            ScrollView {
+                VStack(spacing: 8) {
+                    Image(systemName: "checkmark.circle.fill")
+                        .font(.title2)
+                        .foregroundStyle(.mint)
+                    Text(lift.totalSets == 0 ? "Add an exercise on iPhone" : "All sets logged")
+                        .font(.headline)
+                        .multilineTextAlignment(.center)
+                    Text("Finish your lift on iPhone.")
+                        .font(.caption2)
+                        .foregroundStyle(.secondary)
                     HStack(spacing: 6) {
                         Text("\(lift.loggedSets)/\(lift.totalSets) sets")
                         if let kcal = companion.activeKcal, kcal >= 1 {
@@ -706,37 +713,70 @@ struct WatchCompanionLiftView: View {
                     }
                     .font(.caption2.monospacedDigit())
                     .foregroundStyle(.secondary)
-                } else {
-                    ProgressView()
-                    Text("Syncing lift from iPhone…")
-                        .font(.footnote)
-                        .foregroundStyle(.secondary)
-                        .multilineTextAlignment(.center)
-                }
-
-                if companion.recordingHealth {
-                    Button("End on Watch", role: .destructive) {
-                        confirmEnd = true
-                    }
-                    .font(.caption2)
-                    .padding(.top, 6)
-                    .confirmationDialog("Finish Watch recording?", isPresented: $confirmEnd) {
-                        Button("Finish Workout", role: .destructive) {
-                            Task { await companion.endLocallyOnWatch() }
+                    if companion.recordingHealth {
+                        Button("End on Watch", role: .destructive) {
+                            confirmEndFromPlaceholder = true
                         }
+                        .font(.caption2)
+                        .padding(.top, 4)
                     }
                 }
+                .padding()
             }
-            .padding(.horizontal, 4)
+        }
+        .confirmationDialog("Finish Watch recording?", isPresented: $confirmEndFromPlaceholder) {
+            Button("Finish Workout", role: .destructive) {
+                Task { await companion.endLocallyOnWatch() }
+            }
         }
     }
 
-    private func setKindColor(_ kind: LiftSetKind?) -> Color {
-        switch kind {
-        case .warmup: .orange
-        case .failure: .red
-        case .dropSet: .blue
-        case .normal, nil: .secondary
+    private var companionMenuSheet: some View {
+        List {
+            if let lift = companion.liveLift {
+                Section {
+                    HStack {
+                        Text("Progress")
+                        Spacer()
+                        Text("\(lift.loggedSets)/\(lift.totalSets) sets")
+                            .foregroundStyle(.secondary)
+                    }
+                    .font(.caption)
+                    if let kcal = companion.activeKcal, kcal >= 1 {
+                        HStack {
+                            Text("Active Energy")
+                            Spacer()
+                            Text("\(Int(kcal.rounded())) kcal")
+                                .foregroundStyle(.secondary)
+                        }
+                        .font(.caption)
+                    }
+                }
+
+                if lift.targetID != nil {
+                    Button {
+                        showMenu = false
+                        companion.skipCurrentSet()
+                    } label: {
+                        Label("Skip Set", systemImage: "forward.end")
+                    }
+                    .disabled(companion.commandInFlight)
+                }
+            }
+
+            if companion.recordingHealth {
+                Button(role: .destructive) {
+                    confirmEndFromMenu = true
+                } label: {
+                    Label("End on Watch", systemImage: "xmark.circle")
+                }
+            }
+        }
+        .confirmationDialog("Finish Watch recording?", isPresented: $confirmEndFromMenu) {
+            Button("Finish Workout", role: .destructive) {
+                showMenu = false
+                Task { await companion.endLocallyOnWatch() }
+            }
         }
     }
 }

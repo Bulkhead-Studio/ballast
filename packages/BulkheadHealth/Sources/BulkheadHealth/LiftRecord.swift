@@ -199,7 +199,7 @@ public enum LiftAction: Codable, Equatable, Sendable {
     case recordSet(LiftSetID, SetPerformance), skipSet(LiftSetID), restoreSkip(UUID), setKind(LiftSetID, LiftSetKind)
     case prepareWatch(UUID), setWatchAside
     case start, record(SetPerformance), skip, swap(StrengthExercise), correct(UUID, SetPerformance)
-    case undo, finish(effort: Int?), finishEarly(effort: Int?), endRest, discardEmpty
+    case undo, finish(effort: Int?), finishEarly(effort: Int?), endRest, adjustRest(seconds: Int), discardEmpty
 }
 
 public struct LiftOperation: Codable, Equatable, Sendable {
@@ -590,6 +590,16 @@ public struct LiftRecord: Codable, Equatable, Identifiable, Sendable {
         case .endRest:
             restUntil = nil
             restEnded = true
+        case .adjustRest(let delta):
+            guard active, (-600...600).contains(delta), let current = restUntil else { return }
+            let adjusted = current.addingTimeInterval(Double(delta))
+            if adjusted <= now {
+                restUntil = nil
+                restEnded = true
+            } else {
+                restUntil = min(adjusted, now.addingTimeInterval(3600))
+                restEnded = false
+            }
         case .finishEarly(let effort):
             guard finishedAt == nil, rows.contains(where: { $0.performance != nil }),
                   (1...10).contains(effort ?? 1) else { throw invalid }

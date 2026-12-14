@@ -870,6 +870,26 @@ final class BallastAppState {
             let segments = sides.map { SetSegment(load: target.exercise.load, count: target.exercise.seconds ?? target.exercise.minReps, side: $0) }
             let result = SetPerformance(segments: segments, kind: log.pendingSetKind(for: target))
             try? await performLift(.init(id: commandID, sessionID: entry.id, revision: training.revision, action: .recordSet(target.id, result)))
+        case .logEditedSet(let execution, let targetID, let editedLoad, let editedCount, let commandID):
+            guard let entry = training.entries.first(where: { $0.lift?.id == execution && $0.lift?.owner == .phone && $0.lift?.active == true }),
+                  let log = entry.lift,
+                  let target = log.remaining.first(where: { $0.id == targetID }) else { return }
+            let library = training.strengthLibrary
+            let variant = library.variant(target.exercise.variantID)
+            let isTimed = target.exercise.seconds != nil
+            let clampedCount = max(0, min(isTimed ? 86_400 : 1_000, editedCount))
+            let resolvedLoad: Double?
+            if variant?.kind == .bodyweight {
+                resolvedLoad = nil
+            } else if let editedLoad, editedLoad.isFinite, editedLoad >= 0, editedLoad <= 2_500 {
+                resolvedLoad = editedLoad
+            } else {
+                resolvedLoad = target.exercise.load
+            }
+            let sides: [SetSegment.Side?] = variant?.measure == .eachSide ? [.left, .right] : [nil]
+            let segments = sides.map { SetSegment(load: resolvedLoad, count: clampedCount, side: $0) }
+            let result = SetPerformance(segments: segments, kind: log.pendingSetKind(for: target))
+            try? await performLift(.init(id: commandID, sessionID: entry.id, revision: training.revision, action: .recordSet(target.id, result)))
         case .skipCurrentSet(let execution, let targetID, let commandID):
             guard let entry = training.entries.first(where: { $0.lift?.id == execution && $0.lift?.owner == .phone && $0.lift?.active == true }),
                   let log = entry.lift,
@@ -880,6 +900,11 @@ final class BallastAppState {
                   let log = entry.lift,
                   expectedRestUntil == nil || log.restUntil == expectedRestUntil else { return }
             try? await performLift(.init(id: commandID, sessionID: entry.id, revision: training.revision, action: .endRest))
+        case .adjustRest(let execution, let deltaSeconds, let commandID, let expectedRestUntil):
+            guard let entry = training.entries.first(where: { $0.lift?.id == execution && $0.lift?.owner == .phone && $0.lift?.active == true }),
+                  let log = entry.lift,
+                  expectedRestUntil == nil || log.restUntil == expectedRestUntil else { return }
+            try? await performLift(.init(id: commandID, sessionID: entry.id, revision: training.revision, action: .adjustRest(seconds: deltaSeconds)))
         case .healthUnavailable(let execution):
             await LiftHealthRecorder.shared.handleWatchHealthUnavailable(execution: execution)
         case .watchEndedLocally(let execution):
