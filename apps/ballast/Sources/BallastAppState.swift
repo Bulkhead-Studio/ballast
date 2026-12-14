@@ -62,6 +62,7 @@ final class BallastAppState {
     var cockpit: BallastCockpitSnapshot?
     var recoveryExplanation: RecoveryExplanation?
     var trendsReport: BallastTrendsReport?
+    var detailTrendPoints: [DailyTrendPoint] = []
     var trainACWR: EWMAACWRAssessment?
     var trainPersonalRecords: [CardioPersonalRecord] = []
     var conditionsSnapshot: HealthConditionsSnapshot = .empty
@@ -154,6 +155,7 @@ final class BallastAppState {
 
     private var didBootstrap = false
     private var trendsWindowDays: Int = 30
+    private var detailTrendsRevision: Int?
     private var snapshotRead = 0
 
     nonisolated static func resolveStorage() -> (url: URL, isICloudBacked: Bool) {
@@ -288,6 +290,8 @@ final class BallastAppState {
                     self.recoveryExplanation = nil
                     self.trendsReport = nil
                     self.trendsRevision = nil
+                    self.detailTrendPoints = []
+                    self.detailTrendsRevision = nil
                     self.cockpit = nil
                 }
                 if clearingRuns && !self.features.training && !self.config.aiEnabled {
@@ -633,7 +637,32 @@ final class BallastAppState {
         guard !Task.isCancelled, version == reportRevision, days == trendsWindowDays, features.recovery else { return }
         trendsReport = report
         trendsUnavailable = report == nil
-        if report != nil { trendsRevision = version }
+        if report != nil {
+            trendsRevision = version
+            if days >= 30 {
+                detailTrendPoints = report?.points ?? []
+                detailTrendsRevision = version
+            }
+        }
+    }
+
+    /// Loads at least `days` of trend points for modal detail sheets without mutating Biology's selected window.
+    func ensureDetailTrends(days: Int = 30) async {
+        guard features.recovery else { return }
+        if let report = trendsReport, report.daysRequested >= days, trendsRevision == reportRevision {
+            detailTrendPoints = report.points
+            detailTrendsRevision = reportRevision
+            return
+        }
+        guard detailTrendsRevision != reportRevision || detailTrendPoints.isEmpty else { return }
+        let version = reportRevision
+        let router = commandRouter
+        let report = await Task.detached(priority: .userInitiated) {
+            try? router.trends(days: days)
+        }.value
+        guard !Task.isCancelled, version == reportRevision, features.recovery, let report else { return }
+        detailTrendPoints = report.points
+        detailTrendsRevision = version
     }
 
     func setMCPEnabled(_ enabled: Bool) async {
@@ -799,6 +828,16 @@ final class BallastAppState {
         let store = containerStore
         return await Task.detached(priority: .userInitiated) {
             (try? store.loadWorkouts(since: nil, activityType: nil, limit: limit)) ?? []
+        }.value
+    }
+
+    func loadHealthWorkout(matchingID id: UUID) async -> WorkoutDeltaRecord? {
+        if let cached = recentWorkouts.first(where: { $0.externalUUID == id }) {
+            return cached
+        }
+        let store = containerStore
+        return await Task.detached(priority: .userInitiated) {
+            try? store.loadWorkout(matchingID: id)
         }.value
     }
 
@@ -1275,7 +1314,7 @@ final class BallastAppState {
         if let hevyID = resolvedHevyID {
             hevyWorkouts.removeAll { $0.id == hevyID }
         }
-        reportRevision += 1
+        await refreshLocalSnapshot(forceRevisionBump: true)
         statusMessage = "Removed from Ballast history"
     }
 

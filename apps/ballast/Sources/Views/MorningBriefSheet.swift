@@ -120,6 +120,7 @@ struct MorningBriefSheet: View {
                     .minimumScaleFactor(0.72)
                     .padding(.horizontal, 6)
             }
+            .dynamicTypeSize(...DynamicTypeSize.xxLarge)
             .frame(width: 68, height: 68)
 
             Text(title)
@@ -159,7 +160,15 @@ struct MorningBriefSheet: View {
 
             if let sleep = cockpit.sleep {
                 HStack(spacing: 10) {
-                    let debtColor = sleep.sleepDebtHours >= 1.5 ? coral : (sleep.sleepDebtHours > 0.2 ? brass : seafoam)
+                    let debt = sleep.sleepDebtHours
+                    let debtColor = debt >= 1.5 ? coral : (debt > 0.2 ? brass : seafoam)
+                    let debtPill: String = if abs(debt) < 0.05 {
+                        "0.0h debt"
+                    } else if debt < 0 {
+                        String(format: "+%.1fh surplus", abs(debt))
+                    } else {
+                        String(format: "−%.1fh debt", debt)
+                    }
                     Image(systemName: "moon.stars.fill")
                         .font(.caption.weight(.bold))
                         .foregroundStyle(BallastTheme.steelBlue(for: scheme))
@@ -169,7 +178,7 @@ struct MorningBriefSheet: View {
                     Spacer()
                     Text(String(format: "%.1fh", sleep.targetNeedHours))
                         .font(.caption.weight(.bold).monospacedDigit())
-                    Text(String(format: "%+.1fh debt", sleep.sleepDebtHours))
+                    Text(debtPill)
                         .font(.caption2.weight(.bold).monospacedDigit())
                         .foregroundStyle(debtColor)
                         .padding(.horizontal, 7)

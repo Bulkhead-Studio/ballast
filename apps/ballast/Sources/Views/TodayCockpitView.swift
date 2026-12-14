@@ -262,19 +262,23 @@ struct TodayCockpitView: View {
                                         .foregroundStyle(.primary)
                                 }
 
-                                HStack(spacing: 16) {
+                                HStack(spacing: 12) {
                                     if let avgHR = stress.daytimeAverageHeartRateBPM {
                                         VStack(alignment: .leading, spacing: 1) {
                                             Text("\(Int(avgHR.rounded())) bpm")
                                                 .font(.subheadline.weight(.bold).monospacedDigit())
-                                            Text("Daytime HR").font(.caption2).foregroundStyle(.secondary)
+                                                .lineLimit(1)
+                                                .minimumScaleFactor(0.75)
+                                            Text("Daytime HR").font(.caption2).foregroundStyle(.secondary).lineLimit(1)
                                         }
                                     }
                                     if let baseHR = stress.restingBaselineBPM {
                                         VStack(alignment: .leading, spacing: 1) {
                                             Text("\(Int(baseHR.rounded())) bpm")
                                                 .font(.subheadline.weight(.bold).monospacedDigit())
-                                            Text("Baseline").font(.caption2).foregroundStyle(.secondary)
+                                                .lineLimit(1)
+                                                .minimumScaleFactor(0.75)
+                                            Text("Baseline").font(.caption2).foregroundStyle(.secondary).lineLimit(1)
                                         }
                                     }
                                     if let avgHR = stress.daytimeAverageHeartRateBPM, let baseHR = stress.restingBaselineBPM {
@@ -283,7 +287,9 @@ struct TodayCockpitView: View {
                                             Text(String(format: "%+d", diff))
                                                 .font(.subheadline.weight(.bold).monospacedDigit())
                                                 .foregroundStyle(stressColor(stress.score))
-                                            Text("Delta").font(.caption2).foregroundStyle(.secondary)
+                                                .lineLimit(1)
+                                                .minimumScaleFactor(0.75)
+                                            Text("Delta").font(.caption2).foregroundStyle(.secondary).lineLimit(1)
                                         }
                                     }
                                 }
@@ -346,6 +352,7 @@ struct TodayCockpitView: View {
                     .font(.caption2.weight(.semibold))
                     .foregroundStyle(tint)
             }
+            .dynamicTypeSize(...DynamicTypeSize.xxLarge)
         }
         .frame(width: 68, height: 68)
     }

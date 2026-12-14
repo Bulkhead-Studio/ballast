@@ -26,6 +26,7 @@ struct TrainView: View {
     @State private var showUpdateToast = false
     @State private var selectedDay: String?
     @State private var selectedPRWorkout: WorkoutHistoryView.HistoryItem?
+    @State private var prLookupTask: Task<Void, Never>?
     @State private var newSlot: TrainingSlot?
     @State private var editingProgram: TrainingProgram?
     @State private var copying = false
@@ -178,8 +179,9 @@ struct TrainView: View {
                 }
             }
             .sheet(item: $selectedPRWorkout) { item in
-            WorkoutHistoryDetailSheet(state: state, item: item) {}
-        }
+                WorkoutHistoryDetailSheet(state: state, item: item) {}
+            }
+            .onDisappear { prLookupTask?.cancel() }
         .sheet(item: $newSlot) { slot in
                 TrainSessionEditor(state: state, slot: slot, isNew: true, onSave: focus)
             }
@@ -894,10 +896,9 @@ struct TrainView: View {
     }
 
     private func openPRWorkout(_ pr: CardioPersonalRecord) {
-        Task {
-            let hw = state.recentWorkouts.first { $0.externalUUID == pr.workoutID }
-                ?? (await state.loadHealthWorkoutsForHistory(limit: 200)).first { $0.externalUUID == pr.workoutID }
-            guard let hw else { return }
+        prLookupTask?.cancel()
+        prLookupTask = Task {
+            guard let hw = await state.loadHealthWorkout(matchingID: pr.workoutID), !Task.isCancelled else { return }
             let sup = state.workoutSupplements[hw.externalUUID]
             let title = sup?.title ?? hw.brandName ?? WorkoutActivityCatalog.descriptor(for: hw.activityType).displayName
             selectedPRWorkout = WorkoutHistoryView.HistoryItem(

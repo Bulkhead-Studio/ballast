@@ -25,7 +25,8 @@ extension AgentGrant {
             healthspan: records && body ? original.healthspan : nil,
             bodyComposition: body ? original.bodyComposition : nil, nutrition: nutrition ? original.nutrition : nil,
             timeline: timeline, personalRecords: records ? original.personalRecords : [],
-            limitedAccessWarning: original.limitedAccessWarning, vitalsBaselines: original.vitalsBaselines
+            limitedAccessWarning: original.limitedAccessWarning, vitalsBaselines: original.vitalsBaselines,
+            activity: original.activity
         )
         if body { report.bodyTrends = original.bodyTrends }
         return report
@@ -36,10 +37,33 @@ extension AgentGrant {
         let records = allows(.workoutsRead)
         let nutrition = allows(.nutritionRead)
         let points = original.points.map { row in
-            DailyTrendPoint(day: row.day, recoveryScore: row.recoveryScore, sleepScore: row.sleepScore,
-                            sleepHours: row.sleepHours, strainScore: row.strainScore, hrvMs: row.hrvMs,
-                            restingHeartRateBPM: row.restingHeartRateBPM, weightKg: body ? row.weightKg : nil,
-                            energyKcal: nutrition ? row.energyKcal : nil, hrvSeries: row.hrvSeries)
+            DailyTrendPoint(
+                day: row.day,
+                recoveryScore: row.recoveryScore,
+                sleepScore: row.sleepScore,
+                sleepHours: row.sleepHours,
+                strainScore: row.strainScore,
+                hrvMs: row.hrvMs,
+                restingHeartRateBPM: row.restingHeartRateBPM,
+                weightKg: body ? row.weightKg : nil,
+                energyKcal: nutrition ? row.energyKcal : nil,
+                hrvSeries: row.hrvSeries,
+                whoopStrain: row.whoopStrain,
+                stressScore: row.stressScore,
+                energyLevel: row.energyLevel,
+                respiratoryRateBPM: row.respiratoryRateBPM,
+                oxygenSaturationPercent: row.oxygenSaturationPercent,
+                wristTemperatureCelsius: row.wristTemperatureCelsius,
+                vo2Max: row.vo2Max,
+                deepHours: row.deepHours,
+                remHours: row.remHours,
+                coreHours: row.coreHours,
+                awakeHours: row.awakeHours,
+                bedtimeMinutesFromMidnight: row.bedtimeMinutesFromMidnight,
+                wakeMinutesFromMidnight: row.wakeMinutesFromMidnight,
+                steps: row.steps,
+                exerciseMinutes: row.exerciseMinutes
+            )
         }
         var report = BallastTrendsReport(
             daysRequested: original.daysRequested, points: points,

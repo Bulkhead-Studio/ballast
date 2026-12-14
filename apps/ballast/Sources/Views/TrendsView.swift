@@ -150,6 +150,7 @@ struct TrendsView: View {
                     Canvas { context, size in
                         let center = CGPoint(x: size.width / 2, y: size.height * 0.66)
                         let r = min(size.width * 0.42, size.height * 0.58)
+                        guard r > 24 else { return }
                         let startDeg = 160.0
                         let spanDeg = 220.0
 
@@ -211,6 +212,7 @@ struct TrendsView: View {
                             .font(.caption2.monospacedDigit())
                             .foregroundStyle(.secondary)
                     }
+                    .dynamicTypeSize(...DynamicTypeSize.xxLarge)
                     .offset(y: 22)
                 }
 
@@ -391,7 +393,8 @@ struct TrendsView: View {
                         normalBand: 50...85,
                         yDomain: 0...100,
                         precision: 0,
-                        higherIsBetter: true
+                        higherIsBetter: true,
+                        defaultWindowDays: selectedWindowDays
                     )
                 } label: {
                     BiomarkerSparklineRow(
@@ -415,6 +418,9 @@ struct TrendsView: View {
                     guard let d = BulkheadHealthCodec.date(fromDayString: pt.day), let v = pt.hrvMs else { return nil }
                     return MetricSeriesPoint(day: pt.day, date: d, value: v)
                 }
+                let hrvBand: ClosedRange<Double>? = avg > 0
+                    ? (avg * 0.85)...(avg * 1.15)
+                    : nil
                 NavigationLink {
                     BiologyMetricDetailView(
                         title: "Resting HRV",
@@ -422,9 +428,10 @@ struct TrendsView: View {
                         unit: "ms",
                         points: series,
                         tint: BallastTheme.seafoam(for: scheme),
-                        normalBand: (avg * 0.85)...(avg * 1.15),
+                        normalBand: hrvBand,
                         precision: 1,
-                        higherIsBetter: true
+                        higherIsBetter: true,
+                        defaultWindowDays: selectedWindowDays
                     )
                 } label: {
                     BiomarkerSparklineRow(
@@ -457,7 +464,8 @@ struct TrendsView: View {
                         tint: BallastTheme.coral(for: scheme),
                         normalBand: (avg - 2.5)...(avg + 2.5),
                         precision: 1,
-                        higherIsBetter: false
+                        higherIsBetter: false,
+                        defaultWindowDays: selectedWindowDays
                     )
                 } label: {
                     BiomarkerSparklineRow(
@@ -491,7 +499,8 @@ struct TrendsView: View {
                         tint: BallastTheme.steelBlue(for: scheme),
                         normalBand: (goal - 0.5)...(goal + 0.75),
                         precision: 1,
-                        higherIsBetter: true
+                        higherIsBetter: true,
+                        defaultWindowDays: selectedWindowDays
                     )
                 } label: {
                     BiomarkerSparklineRow(
@@ -622,6 +631,7 @@ struct TrendsView: View {
                         .lineStyle(StrokeStyle(lineWidth: 1.2, dash: [3, 3]))
                 }
             }
+            .chartPlotStyle { $0.clipped() }
             .chartYScale(domain: 0...100)
             .chartXSelection(value: $scrubbedRecoveryDate)
             .chartXAxis {
@@ -693,6 +703,7 @@ struct TrendsView: View {
                             .lineStyle(StrokeStyle(lineWidth: 1.2, dash: [3, 3]))
                     }
                 }
+                .chartPlotStyle { $0.clipped() }
                 .chartXSelection(value: $scrubbedHRVDate)
                 .chartXAxis {
                     AxisMarks(values: .automatic(desiredCount: 5)) { _ in
@@ -739,7 +750,7 @@ struct TrendsView: View {
     }
 }
 
-private struct BiologyMetricDetailView: View {
+struct BiologyMetricDetailView: View {
     let title: String
     let icon: String
     let unit: String
@@ -749,9 +760,12 @@ private struct BiologyMetricDetailView: View {
     var yDomain: ClosedRange<Double>? = nil
     var precision: Int = 1
     var higherIsBetter: Bool? = nil
+    var defaultWindowDays: Int = 30
     @Environment(\.colorScheme) private var scheme
 
     var body: some View {
+        let options = points.count > 30 ? [7, 30, 60] : [7, 14, 30]
+        let resolvedDefault = options.contains(defaultWindowDays) ? defaultWindowDays : (options.last ?? 30)
         ScrollView {
             VStack(spacing: 16) {
                 BaselineRangeChart(
@@ -764,13 +778,15 @@ private struct BiologyMetricDetailView: View {
                     yDomainOverride: yDomain,
                     precision: precision,
                     higherIsBetter: higherIsBetter,
+                    windowOptions: options,
+                    defaultWindowDays: resolvedDefault,
                     chartHeight: 210
                 )
 
-                if points.count >= 2 {
+                if points.count >= 10 {
                     let recent7 = Array(points.suffix(7))
-                    let prior7 = Array(points.dropLast(min(7, points.count)).suffix(7))
-                    if !recent7.isEmpty && !prior7.isEmpty {
+                    let prior7 = Array(points.dropLast(7).suffix(7))
+                    if recent7.count >= 3 && prior7.count >= 3 {
                         let recentAvg = recent7.map(\.value).reduce(0, +) / Double(recent7.count)
                         let priorAvg = prior7.map(\.value).reduce(0, +) / Double(prior7.count)
                         let fmt: (Double) -> String = { v in

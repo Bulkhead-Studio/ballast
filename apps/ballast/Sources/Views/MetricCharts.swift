@@ -40,8 +40,11 @@ struct BaselineRangeChart: View {
     var higherIsBetter: Bool? = nil
     var statusText: String? = nil
     var statusColor: Color? = nil
+    var fallbackValue: Double? = nil
     var allowWindowToggle: Bool = true
+    var windowOptions: [Int] = [7, 14, 30]
     var defaultWindowDays: Int = 30
+    var useExactTimestamps: Bool = false
     var chartHeight: CGFloat = 176
 
     @Environment(\.colorScheme) private var scheme
@@ -61,8 +64,11 @@ struct BaselineRangeChart: View {
         higherIsBetter: Bool? = nil,
         statusText: String? = nil,
         statusColor: Color? = nil,
+        fallbackValue: Double? = nil,
         allowWindowToggle: Bool = true,
+        windowOptions: [Int] = [7, 14, 30],
         defaultWindowDays: Int = 30,
+        useExactTimestamps: Bool = false,
         chartHeight: CGFloat = 176
     ) {
         self.title = title
@@ -77,15 +83,35 @@ struct BaselineRangeChart: View {
         self.higherIsBetter = higherIsBetter
         self.statusText = statusText
         self.statusColor = statusColor
+        self.fallbackValue = fallbackValue
         self.allowWindowToggle = allowWindowToggle
+        self.windowOptions = windowOptions
         self.defaultWindowDays = defaultWindowDays
+        self.useExactTimestamps = useExactTimestamps
         self.chartHeight = chartHeight
         _windowDays = State(initialValue: defaultWindowDays)
     }
 
+    private var finitePoints: [MetricSeriesPoint] {
+        points.filter { $0.value.isFinite }
+    }
+
+    private var safeNormalBand: ClosedRange<Double>? {
+        guard let b = normalBand, b.lowerBound.isFinite, b.upperBound.isFinite, b.upperBound > b.lowerBound else {
+            return nil
+        }
+        return b
+    }
+
+    private var safeBaselineMedian: Double? {
+        guard let m = baselineMedian, m.isFinite else { return nil }
+        return m
+    }
+
     private var visiblePoints: [MetricSeriesPoint] {
-        guard !points.isEmpty else { return [] }
-        let sorted = points.sorted { $0.date < $1.date }
+        let valid = finitePoints
+        guard !valid.isEmpty else { return [] }
+        let sorted = valid.sorted { $0.date < $1.date }
         guard allowWindowToggle else { return sorted }
         guard let anchor = sorted.last?.date,
               let cutoff = Calendar.current.date(byAdding: .day, value: -(windowDays - 1), to: anchor) else {
@@ -105,21 +131,26 @@ struct BaselineRangeChart: View {
     }
 
     private var computedBaseline: Double? {
-        if let baselineMedian { return baselineMedian }
+        if let safeBaselineMedian { return safeBaselineMedian }
         let vals = visiblePoints.map(\.value).sorted()
         guard !vals.isEmpty else { return nil }
         return vals[vals.count / 2]
     }
 
     private var yDomain: ClosedRange<Double> {
-        if let override = yDomainOverride { return override }
+        if let override = yDomainOverride,
+           override.lowerBound.isFinite,
+           override.upperBound.isFinite,
+           override.upperBound > override.lowerBound {
+            return override
+        }
         var vals = visiblePoints.map(\.value)
-        if let band = normalBand {
+        if let band = safeNormalBand {
             vals.append(band.lowerBound)
             vals.append(band.upperBound)
         }
         if let med = computedBaseline { vals.append(med) }
-        guard let lo = vals.min(), let hi = vals.max() else { return 0...100 }
+        guard let lo = vals.min(), let hi = vals.max(), lo.isFinite, hi.isFinite else { return 0...100 }
         let span = max(hi - lo, max(abs(lo) * 0.08, 1.0))
         let pad = span * 0.16
         return (lo - pad)...(hi + pad)
@@ -146,11 +177,12 @@ struct BaselineRangeChart: View {
                     }
 
                     HStack(alignment: .lastTextBaseline, spacing: 5) {
-                        Text(active.map { formatNumber($0.value) } ?? "—")
+                        let heroValue: Double? = active?.value ?? (fallbackValue?.isFinite == true ? fallbackValue : nil)
+                        Text(heroValue.map { formatNumber($0) } ?? "—")
                             .font(.system(.title, design: .rounded, weight: .bold))
                             .monospacedDigit()
                             .foregroundStyle(.primary)
-                            .contentTransition(.numericText(value: active?.value ?? 0))
+                            .contentTransition(.numericText(value: heroValue ?? 0))
 
                         if !unit.isEmpty {
                             Text(unit)
@@ -181,7 +213,7 @@ struct BaselineRangeChart: View {
 
                 Spacer(minLength: 4)
 
-                if allowWindowToggle && points.count > 7 {
+                if allowWindowToggle && finitePoints.count > (windowOptions.first ?? 7) {
                     windowPills
                 }
             }
@@ -218,7 +250,7 @@ struct BaselineRangeChart: View {
 
     private var windowPills: some View {
         HStack(spacing: 3) {
-            ForEach([7, 14, 30], id: \.self) { days in
+            ForEach(windowOptions, id: \.self) { days in
                 let active = windowDays == days
                 Button("\(days)D") {
                     withAnimation(.snappy(duration: 0.2)) {
@@ -244,13 +276,11 @@ struct BaselineRangeChart: View {
         let domain = yDomain
         let coral = BallastTheme.coral(for: scheme)
         Chart {
-            if let band = normalBand {
+            if let band = safeNormalBand {
                 let lo = max(domain.lowerBound, band.lowerBound)
                 let hi = min(domain.upperBound, band.upperBound)
-                if hi > lo, let firstDate = displayed.first?.date, let lastDate = displayed.last?.date {
+                if hi > lo {
                     RectangleMark(
-                        xStart: .value("Start", firstDate),
-                        xEnd: .value("End", lastDate),
                         yStart: .value("BandLow", lo),
                         yEnd: .value("BandHigh", hi)
                     )
@@ -265,59 +295,114 @@ struct BaselineRangeChart: View {
             }
 
             ForEach(displayed) { pt in
-                AreaMark(
-                    x: .value("Date", pt.date, unit: .day),
-                    yStart: .value("Floor", domain.lowerBound),
-                    yEnd: .value("Value", pt.value)
-                )
-                .foregroundStyle(
-                    LinearGradient(
-                        colors: [tint.opacity(dark ? 0.28 : 0.18), tint.opacity(0.01)],
-                        startPoint: .top,
-                        endPoint: .bottom
+                if useExactTimestamps {
+                    AreaMark(
+                        x: .value("Date", pt.date),
+                        yStart: .value("Floor", domain.lowerBound),
+                        yEnd: .value("Value", pt.value)
                     )
-                )
-                .interpolationMethod(.catmullRom)
+                    .foregroundStyle(
+                        LinearGradient(
+                            colors: [tint.opacity(dark ? 0.28 : 0.18), tint.opacity(0.01)],
+                            startPoint: .top,
+                            endPoint: .bottom
+                        )
+                    )
+                    .interpolationMethod(.catmullRom)
 
-                LineMark(
-                    x: .value("Date", pt.date, unit: .day),
-                    y: .value("Value", pt.value)
-                )
-                .foregroundStyle(tint)
-                .lineStyle(StrokeStyle(lineWidth: 2.3, lineCap: .round, lineJoin: .round))
-                .interpolationMethod(.catmullRom)
+                    LineMark(
+                        x: .value("Date", pt.date),
+                        y: .value("Value", pt.value)
+                    )
+                    .foregroundStyle(tint)
+                    .lineStyle(StrokeStyle(lineWidth: 2.3, lineCap: .round, lineJoin: .round))
+                    .interpolationMethod(.catmullRom)
 
-                if pt.isFlagged {
-                    PointMark(
+                    if pt.isFlagged {
+                        PointMark(
+                            x: .value("Date", pt.date),
+                            y: .value("Value", pt.value)
+                        )
+                        .foregroundStyle(coral)
+                        .symbolSize(42)
+                    }
+                } else {
+                    AreaMark(
+                        x: .value("Date", pt.date, unit: .day),
+                        yStart: .value("Floor", domain.lowerBound),
+                        yEnd: .value("Value", pt.value)
+                    )
+                    .foregroundStyle(
+                        LinearGradient(
+                            colors: [tint.opacity(dark ? 0.28 : 0.18), tint.opacity(0.01)],
+                            startPoint: .top,
+                            endPoint: .bottom
+                        )
+                    )
+                    .interpolationMethod(.catmullRom)
+
+                    LineMark(
                         x: .value("Date", pt.date, unit: .day),
                         y: .value("Value", pt.value)
                     )
-                    .foregroundStyle(coral)
-                    .symbolSize(42)
+                    .foregroundStyle(tint)
+                    .lineStyle(StrokeStyle(lineWidth: 2.3, lineCap: .round, lineJoin: .round))
+                    .interpolationMethod(.catmullRom)
+
+                    if pt.isFlagged {
+                        PointMark(
+                            x: .value("Date", pt.date, unit: .day),
+                            y: .value("Value", pt.value)
+                        )
+                        .foregroundStyle(coral)
+                        .symbolSize(42)
+                    }
                 }
             }
 
             if let last = displayed.last, scrubbedPoint == nil {
-                PointMark(x: .value("Date", last.date, unit: .day), y: .value("Value", last.value))
-                    .foregroundStyle(tint.opacity(0.28))
-                    .symbolSize(140)
-                PointMark(x: .value("Date", last.date, unit: .day), y: .value("Value", last.value))
-                    .foregroundStyle(tint)
-                    .symbolSize(46)
+                if useExactTimestamps {
+                    PointMark(x: .value("Date", last.date), y: .value("Value", last.value))
+                        .foregroundStyle(tint.opacity(0.28))
+                        .symbolSize(140)
+                    PointMark(x: .value("Date", last.date), y: .value("Value", last.value))
+                        .foregroundStyle(tint)
+                        .symbolSize(46)
+                } else {
+                    PointMark(x: .value("Date", last.date, unit: .day), y: .value("Value", last.value))
+                        .foregroundStyle(tint.opacity(0.28))
+                        .symbolSize(140)
+                    PointMark(x: .value("Date", last.date, unit: .day), y: .value("Value", last.value))
+                        .foregroundStyle(tint)
+                        .symbolSize(46)
+                }
             }
 
             if let scrubbed = scrubbedPoint {
-                RuleMark(x: .value("Selected", scrubbed.date, unit: .day))
-                    .foregroundStyle(tint.opacity(0.5))
-                    .lineStyle(StrokeStyle(lineWidth: 1.4, dash: [3, 3]))
-                PointMark(x: .value("Selected", scrubbed.date, unit: .day), y: .value("Value", scrubbed.value))
-                    .foregroundStyle(tint.opacity(0.32))
-                    .symbolSize(180)
-                PointMark(x: .value("Selected", scrubbed.date, unit: .day), y: .value("Value", scrubbed.value))
-                    .foregroundStyle(tint)
-                    .symbolSize(58)
+                if useExactTimestamps {
+                    RuleMark(x: .value("Selected", scrubbed.date))
+                        .foregroundStyle(tint.opacity(0.5))
+                        .lineStyle(StrokeStyle(lineWidth: 1.4, dash: [3, 3]))
+                    PointMark(x: .value("Selected", scrubbed.date), y: .value("Value", scrubbed.value))
+                        .foregroundStyle(tint.opacity(0.32))
+                        .symbolSize(180)
+                    PointMark(x: .value("Selected", scrubbed.date), y: .value("Value", scrubbed.value))
+                        .foregroundStyle(tint)
+                        .symbolSize(58)
+                } else {
+                    RuleMark(x: .value("Selected", scrubbed.date, unit: .day))
+                        .foregroundStyle(tint.opacity(0.5))
+                        .lineStyle(StrokeStyle(lineWidth: 1.4, dash: [3, 3]))
+                    PointMark(x: .value("Selected", scrubbed.date, unit: .day), y: .value("Value", scrubbed.value))
+                        .foregroundStyle(tint.opacity(0.32))
+                        .symbolSize(180)
+                    PointMark(x: .value("Selected", scrubbed.date, unit: .day), y: .value("Value", scrubbed.value))
+                        .foregroundStyle(tint)
+                        .symbolSize(58)
+                }
             }
         }
+        .chartPlotStyle { $0.clipped() }
         .chartYScale(domain: domain)
         .chartXSelection(value: $selectedDate)
         .chartYAxis {
@@ -373,9 +458,14 @@ struct BaselineRangeChart: View {
     }
 
     private func formatNumber(_ value: Double) -> String {
-        precision == 0
-            ? "\(Int(value.rounded()))"
-            : String(format: "%.\(precision)f", value)
+        guard value.isFinite else { return "—" }
+        if precision == 0 {
+            if let rounded = Int(exactly: value.rounded()) {
+                return "\(rounded)"
+            }
+            return String(format: "%.0f", value)
+        }
+        return String(format: "%.\(precision)f", value)
     }
 }
 
@@ -392,7 +482,7 @@ struct SegmentedTickDial: View {
     @Environment(\.colorScheme) private var scheme
 
     var body: some View {
-        let clamped = max(0, min(1, progress))
+        let clamped = progress.isFinite ? max(0, min(1, progress)) : 0
         let seafoam = BallastTheme.seafoam(for: scheme)
         ZStack {
             Canvas { context, size in
@@ -459,10 +549,13 @@ struct SegmentedTickDial: View {
                 Text(subtitle)
                     .font(.caption.weight(.bold))
                     .foregroundStyle(tint)
+                    .lineLimit(1)
+                    .minimumScaleFactor(0.75)
                     .padding(.horizontal, 9)
                     .padding(.vertical, 2.5)
                     .background(tint.opacity(0.14), in: Capsule())
             }
+            .dynamicTypeSize(...DynamicTypeSize.xxLarge)
             .offset(y: 4)
         }
         .accessibilityElement(children: .ignore)
@@ -651,76 +744,84 @@ struct SleepStagesCard: View {
 
     var body: some View {
         let items = stages
-        let totalTracked = max(0.01, items.reduce(0) { $0 + $1.hours })
+        let hasRestorative = (sleep.restorativePercent ?? 0) > 0
+        if !items.isEmpty || hasRestorative {
+            let totalTracked = max(0.01, items.reduce(0) { $0 + $1.hours })
 
-        VStack(alignment: .leading, spacing: 12) {
-            HStack {
-                Text("Sleep Stages")
-                    .font(.headline.weight(.bold))
-                Spacer()
-                if let bed = sleep.bedtime, let wake = sleep.wakeTime {
-                    HStack(spacing: 4) {
-                        Image(systemName: "moon.stars.fill")
-                            .font(.caption2)
-                            .foregroundStyle(BallastTheme.steelBlue(for: scheme))
-                        Text("\(bed.formatted(date: .omitted, time: .shortened)) → \(wake.formatted(date: .omitted, time: .shortened))")
-                            .font(.caption.weight(.semibold).monospacedDigit())
-                            .foregroundStyle(.secondary)
-                    }
-                }
-            }
-
-            if !items.isEmpty {
-                GeometryReader { geo in
-                    let totalGap = CGFloat(max(0, items.count - 1)) * 3
-                    let availW = max(1, geo.size.width - totalGap)
-                    HStack(spacing: 3) {
-                        ForEach(items) { stage in
-                            RoundedRectangle(cornerRadius: 5, style: .continuous)
-                                .fill(stage.color)
-                                .frame(width: max(6, availW * (stage.hours / totalTracked)))
+            VStack(alignment: .leading, spacing: 12) {
+                HStack {
+                    Text("Sleep Stages")
+                        .font(.headline.weight(.bold))
+                    Spacer()
+                    if let bed = sleep.bedtime, let wake = sleep.wakeTime {
+                        HStack(spacing: 4) {
+                            Image(systemName: "moon.stars.fill")
+                                .font(.caption2)
+                                .foregroundStyle(BallastTheme.steelBlue(for: scheme))
+                            Text("\(bed.formatted(date: .omitted, time: .shortened)) → \(wake.formatted(date: .omitted, time: .shortened))")
+                                .font(.caption.weight(.semibold).monospacedDigit())
+                                .foregroundStyle(.secondary)
                         }
                     }
                 }
-                .frame(height: 16)
 
-                LazyVGrid(columns: [GridItem(.flexible(), spacing: 8), GridItem(.flexible(), spacing: 8)], spacing: 8) {
-                    ForEach(items) { stage in
-                        let pct = Int(((stage.hours / totalTracked) * 100).rounded())
-                        HStack(spacing: 8) {
-                            Circle()
-                                .fill(stage.color)
-                                .frame(width: 9, height: 9)
-                            VStack(alignment: .leading, spacing: 1) {
-                                Text(stage.name)
-                                    .font(.caption.weight(.semibold))
-                                    .foregroundStyle(.secondary)
-                                HStack(spacing: 4) {
-                                    Text(formatHours(stage.hours))
-                                        .font(.subheadline.weight(.bold).monospacedDigit())
-                                    Text("\(pct)%")
-                                        .font(.caption2.weight(.semibold).monospacedDigit())
-                                        .foregroundStyle(.secondary)
-                                }
+                if !items.isEmpty {
+                    GeometryReader { geo in
+                        let gap: CGFloat = 3
+                        let totalGap = CGFloat(max(0, items.count - 1)) * gap
+                        let availW = max(1, geo.size.width - totalGap)
+                        let rawWeights = items.map { max(0.03, $0.hours / totalTracked) }
+                        let weightSum = max(0.01, rawWeights.reduce(0, +))
+                        HStack(spacing: gap) {
+                            ForEach(Array(items.enumerated()), id: \.element.id) { idx, stage in
+                                RoundedRectangle(cornerRadius: 5, style: .continuous)
+                                    .fill(stage.color)
+                                    .frame(width: max(2, availW * (rawWeights[idx] / weightSum)))
                             }
-                            Spacer(minLength: 0)
                         }
-                        .padding(10)
-                        .background(BallastTheme.well(for: scheme), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+                        .frame(width: geo.size.width, alignment: .leading)
+                        .clipped()
                     }
+                    .frame(height: 16)
+
+                    LazyVGrid(columns: [GridItem(.flexible(), spacing: 8), GridItem(.flexible(), spacing: 8)], spacing: 8) {
+                        ForEach(items) { stage in
+                            let pct = Int(((stage.hours / totalTracked) * 100).rounded())
+                            HStack(spacing: 8) {
+                                Circle()
+                                    .fill(stage.color)
+                                    .frame(width: 9, height: 9)
+                                VStack(alignment: .leading, spacing: 1) {
+                                    Text(stage.name)
+                                        .font(.caption.weight(.semibold))
+                                        .foregroundStyle(.secondary)
+                                    HStack(spacing: 4) {
+                                        Text(formatHours(stage.hours))
+                                            .font(.subheadline.weight(.bold).monospacedDigit())
+                                        Text("\(pct)%")
+                                            .font(.caption2.weight(.semibold).monospacedDigit())
+                                            .foregroundStyle(.secondary)
+                                    }
+                                }
+                                Spacer(minLength: 0)
+                            }
+                            .padding(10)
+                            .background(BallastTheme.well(for: scheme), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+                        }
+                    }
+                } else if let restPct = sleep.restorativePercent, restPct > 0 {
+                    TargetZoneGaugeBar(
+                        valueFraction: min(1.0, restPct / 60.0),
+                        zoneRange: (30.0 / 60.0)...(50.0 / 60.0),
+                        tint: BallastTheme.seafoam(for: scheme),
+                        leftLabel: "0%",
+                        centerLabel: "Restorative \(Int(restPct.rounded()))%",
+                        rightLabel: "60%"
+                    )
                 }
-            } else if let restPct = sleep.restorativePercent {
-                TargetZoneGaugeBar(
-                    valueFraction: min(1.0, restPct / 60.0),
-                    zoneRange: (30.0 / 60.0)...(50.0 / 60.0),
-                    tint: BallastTheme.seafoam(for: scheme),
-                    leftLabel: "0%",
-                    centerLabel: "Restorative \(Int(restPct.rounded()))%",
-                    rightLabel: "60%"
-                )
             }
+            .ballastCard(cornerRadius: 20, padding: 16)
         }
-        .ballastCard(cornerRadius: 20, padding: 16)
     }
 
     private func formatHours(_ hours: Double) -> String {
@@ -748,9 +849,11 @@ struct SleepScheduleChart: View {
         points.suffix(14).compactMap { pt in
             guard let date = BulkheadHealthCodec.date(fromDayString: pt.day),
                   let bedMin = pt.bedtimeMinutesFromMidnight,
-                  let wakeMin = pt.wakeMinutesFromMidnight else { return nil }
+                  let wakeMin = pt.wakeMinutesFromMidnight,
+                  bedMin.isFinite, wakeMin.isFinite else { return nil }
             let startH = bedMin / 60.0
-            let endH = wakeMin / 60.0
+            var endH = wakeMin / 60.0
+            if endH <= startH { endH += 24.0 }
             guard endH > startH, (endH - startH) <= 16 else { return nil }
             return NightWindow(id: pt.day, date: date, startHour: startH, endHour: endH)
         }
@@ -791,7 +894,7 @@ struct SleepScheduleChart: View {
                         )
                         .foregroundStyle(
                             LinearGradient(
-                                colors: [blue, seafoam.opacity(0.85)],
+                                colors: [seafoam.opacity(0.88), blue],
                                 startPoint: .top,
                                 endPoint: .bottom
                             )
@@ -800,7 +903,7 @@ struct SleepScheduleChart: View {
                     }
                 }
                 .chartYAxis {
-                    AxisMarks(position: .trailing, values: .stride(by: 3)) { value in
+                    AxisMarks(position: .trailing, values: .automatic(desiredCount: 4)) { value in
                         AxisGridLine(stroke: StrokeStyle(lineWidth: 0.6))
                             .foregroundStyle(Color.primary.opacity(0.08))
                         if let h = value.as(Double.self) {
@@ -860,33 +963,32 @@ struct EnergyWaterfallCard: View {
 
             // Proportional breakdown of morning start -> remaining + strain drain + stress drain
             GeometryReader { geo in
-                let w = geo.size.width
-                let remFrac = Double(max(0, energy.currentLevel)) / 100.0
-                let strainFrac = Double(max(0, energy.strainDrain)) / 100.0
-                let stressFrac = Double(max(0, energy.stressDrain)) / 100.0
+                let innerW = max(1, geo.size.width - 4)
+                let rem = Double(max(0, energy.currentLevel))
+                let strain = Double(max(0, energy.strainDrain))
+                let stress = Double(max(0, energy.stressDrain))
+                let denom = max(100.0, rem + strain + stress)
+                let activeSegments: [(Double, Color)] = [
+                    (rem, seafoam),
+                    (strain, brass.opacity(0.82)),
+                    (stress, coral.opacity(0.82))
+                ].filter { $0.0 > 0 }
+                let gap: CGFloat = 2
+                let availW = max(1, innerW - CGFloat(max(0, activeSegments.count - 1)) * gap)
                 ZStack(alignment: .leading) {
                     RoundedRectangle(cornerRadius: 8, style: .continuous)
                         .fill(Color.primary.opacity(scheme == .dark ? 0.10 : 0.07))
-                    HStack(spacing: 2) {
-                        if remFrac > 0 {
+                    HStack(spacing: gap) {
+                        ForEach(Array(activeSegments.enumerated()), id: \.offset) { _, seg in
                             RoundedRectangle(cornerRadius: 6, style: .continuous)
-                                .fill(seafoam)
-                                .frame(width: max(6, w * remFrac))
-                        }
-                        if strainFrac > 0 {
-                            RoundedRectangle(cornerRadius: 6, style: .continuous)
-                                .fill(brass.opacity(0.82))
-                                .frame(width: max(4, w * strainFrac))
-                        }
-                        if stressFrac > 0 {
-                            RoundedRectangle(cornerRadius: 6, style: .continuous)
-                                .fill(coral.opacity(0.82))
-                                .frame(width: max(4, w * stressFrac))
+                                .fill(seg.1)
+                                .frame(width: max(2, availW * (seg.0 / denom)))
                         }
                         Spacer(minLength: 0)
                     }
                     .padding(2)
                 }
+                .clipShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
             }
             .frame(height: 22)
 
@@ -974,6 +1076,7 @@ struct MethodologyInfoButton: View {
         Button("Methodology", systemImage: "info.circle") {
             showing = true
         }
+        .labelStyle(.iconOnly)
         .popover(isPresented: $showing) {
             VStack(alignment: .leading, spacing: 10) {
                 Text(title)

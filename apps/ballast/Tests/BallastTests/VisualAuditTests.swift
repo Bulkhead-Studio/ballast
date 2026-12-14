@@ -137,7 +137,7 @@ import BulkheadHealth
 
     let router = BallastCommandRouter(store: store, timeZone: utc)
     let today = try router.todayData(day: "2026-12-14", referenceDate: anchor)
-    let trends = try router.trends(days: 30, referenceDate: anchor)
+    let trends = try router.trends(days: 30)
     let explanation = BallastPhysiologyEngine.explanation(for: today.cockpit)
 
     let state = BallastAppState(resolved: (directory, false))
@@ -145,12 +145,18 @@ import BulkheadHealth
     state.recoveryExplanation = explanation
     state.morningBrief = BallastAIService.deterministicMorningBrief(for: today.cockpit)
     state.trendsReport = trends
+    state.detailTrendPoints = trends.points
     state.recentWorkouts = today.recent
     state.hrvHistory = today.hrv
     state.restingHistory = today.resting
     await state.loadCachedHevyData()
 
-    let outDir = ProcessInfo.processInfo.environment["BALLAST_VISUAL_AUDIT_DIR"].map { URL(fileURLWithPath: $0) }
+    let outDir: URL? = {
+        guard let raw = ProcessInfo.processInfo.environment["BALLAST_VISUAL_AUDIT_DIR"]?
+            .trimmingCharacters(in: .whitespacesAndNewlines),
+              !raw.isEmpty else { return nil }
+        return URL(fileURLWithPath: raw)
+    }()
     if let outDir {
         try FileManager.default.createDirectory(at: outDir, withIntermediateDirectories: true)
     }
@@ -188,39 +194,114 @@ import BulkheadHealth
         )
     }
 
-    let screens: [(name: String, height: CGFloat, view: AnyView)] = [
-        ("01_today_cockpit", 1360, AnyView(TodayCockpitView(state: state))),
-        ("02_detail_recovery", 1220, AnyView(DailyDetailSheet(detail: .recovery, cockpit: today.cockpit, explanation: explanation, state: state))),
-        ("03_detail_sleep", 1220, AnyView(DailyDetailSheet(detail: .sleep, cockpit: today.cockpit, explanation: explanation, state: state))),
-        ("04_detail_strain", 1180, AnyView(DailyDetailSheet(detail: .strain, cockpit: today.cockpit, explanation: explanation, state: state))),
-        ("05_detail_energy", 980, AnyView(DailyDetailSheet(detail: .energy, cockpit: today.cockpit, explanation: explanation, state: state))),
-        ("06_detail_stress", 980, AnyView(DailyDetailSheet(detail: .stress, cockpit: today.cockpit, explanation: explanation, state: state))),
-        ("07_detail_vitals", 1240, AnyView(DailyDetailSheet(detail: .vitals(metric: "resting_heart_rate"), cockpit: today.cockpit, explanation: explanation, state: state))),
-        ("08_morning_brief", 960, AnyView(MorningBriefSheet(state: state))),
-        ("09_biology_trends", 1380, AnyView(TrendsView(state: state)))
+    var allScreens: [(name: String, view: AnyView)] = [
+        ("01_today_cockpit", AnyView(TodayCockpitView(state: state))),
+        ("02_detail_recovery", AnyView(DailyDetailSheet(detail: .recovery, cockpit: today.cockpit, explanation: explanation, state: state))),
+        ("03_detail_sleep", AnyView(DailyDetailSheet(detail: .sleep, cockpit: today.cockpit, explanation: explanation, state: state))),
+        ("04_detail_strain", AnyView(DailyDetailSheet(detail: .strain, cockpit: today.cockpit, explanation: explanation, state: state))),
+        ("05_detail_energy", AnyView(DailyDetailSheet(detail: .energy, cockpit: today.cockpit, explanation: explanation, state: state))),
+        ("06_detail_stress", AnyView(DailyDetailSheet(detail: .stress, cockpit: today.cockpit, explanation: explanation, state: state))),
+        ("07_detail_vitals", AnyView(DailyDetailSheet(detail: .vitals(metric: "resting_heart_rate"), cockpit: today.cockpit, explanation: explanation, state: state))),
+        ("08_morning_brief", AnyView(MorningBriefSheet(state: state))),
+        ("09_biology_trends", AnyView(TrendsView(state: state)))
     ]
-    var allScreens = screens
     if let workoutItem {
-        allScreens.append(("10_workout_strength", 1160, AnyView(WorkoutHistoryDetailSheet(state: state, item: workoutItem) {})))
+        allScreens.append(("10_workout_strength", AnyView(WorkoutHistoryDetailSheet(state: state, item: workoutItem) {})))
     }
     if let runItem {
-        allScreens.append(("11_workout_cardio", 1120, AnyView(WorkoutHistoryDetailSheet(state: state, item: runItem) {})))
+        allScreens.append(("11_workout_cardio", AnyView(WorkoutHistoryDetailSheet(state: state, item: runItem) {})))
+    }
+    if let load = today.cockpit.strain.acwr {
+        allScreens.append(("12_training_load", AnyView(NavigationStack { TrainingLoadDetailView(load: load, points: trends.points) })))
+    }
+    if let sri = trends.sleepRegularityIndex {
+        allScreens.append(("13_sleep_regularity", AnyView(NavigationStack { SleepRegularityDetailView(score: sri, points: trends.points) })))
+    }
+    if !state.hevyWorkouts.isEmpty {
+        allScreens.append(("14_hevy_progression", AnyView(HevyExerciseProgressionSheet(title: "Bench Press (Barbell)", templateID: "tpl-bench", workouts: state.hevyWorkouts))))
+    }
+    let hrvSeries = trends.points.compactMap { pt -> MetricSeriesPoint? in
+        guard let d = BulkheadHealthCodec.date(fromDayString: pt.day), let v = pt.hrvMs else { return nil }
+        return MetricSeriesPoint(day: pt.day, date: d, value: v)
+    }
+    if !hrvSeries.isEmpty {
+        allScreens.append(("15_biology_metric", AnyView(NavigationStack {
+            BiologyMetricDetailView(
+                title: "Resting HRV",
+                icon: "waveform.path.ecg",
+                unit: "ms",
+                points: hrvSeries,
+                tint: .teal,
+                normalBand: 52...70,
+                precision: 1,
+                higherIsBetter: true
+            )
+        })))
+    }
+
+    let scene = UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }.first
+    let bounds = scene?.coordinateSpace.bounds ?? CGRect(x: 0, y: 0, width: 393, height: 852)
+    let window: UIWindow = scene.map { UIWindow(windowScene: $0) } ?? UIWindow(frame: bounds)
+    window.frame = bounds
+    defer {
+        window.isHidden = true
+        window.rootViewController = nil
+    }
+
+    let format = UIGraphicsImageRendererFormat()
+    format.scale = 2.0
+    format.opaque = true
+
+    func findScrollView(in root: UIView) -> UIScrollView? {
+        if let sv = root as? UIScrollView, sv.contentSize.height > sv.bounds.height + 40 {
+            return sv
+        }
+        for sub in root.subviews {
+            if let found = findScrollView(in: sub) { return found }
+        }
+        return nil
+    }
+
+    func captureWindow() throws -> Data {
+        let renderer = UIGraphicsImageRenderer(bounds: bounds, format: format)
+        let image = renderer.image { _ in
+            window.drawHierarchy(in: bounds, afterScreenUpdates: true)
+        }
+        let png = try #require(image.pngData())
+        #expect(image.size.width >= 320)
+        #expect(image.size.height >= 600)
+        #expect(png.count > 10_000)
+        return png
     }
 
     for scheme in [ColorScheme.dark, ColorScheme.light] {
         let suffix = scheme == .dark ? "dark" : "light"
+        window.overrideUserInterfaceStyle = scheme == .dark ? .dark : .light
         for item in allScreens {
-            let framed = item.view
-                .frame(width: 393, height: item.height)
-                .environment(\.colorScheme, scheme)
-            let renderer = ImageRenderer(content: framed)
-            renderer.scale = 2.0
-            let image = try #require(renderer.uiImage)
-            #expect(image.size.width >= 390)
-            #expect(image.size.height >= 800)
-            if let outDir, let png = image.pngData() {
-                let target = outDir.appending(path: "\(item.name)_\(suffix).png")
-                try png.write(to: target)
+            let host = UIHostingController(rootView: item.view.environment(\.colorScheme, scheme))
+            host.view.frame = bounds
+            window.rootViewController = host
+            window.makeKeyAndVisible()
+            host.view.setNeedsLayout()
+            host.view.layoutIfNeeded()
+            try await Task.sleep(for: .milliseconds(90))
+
+            let topPNG = try captureWindow()
+            if let outDir {
+                try topPNG.write(to: outDir.appending(path: "\(item.name)_\(suffix).png"))
+                if let sv = findScrollView(in: host.view) {
+                    let maxY = max(0, sv.contentSize.height - sv.bounds.height + sv.adjustedContentInset.bottom)
+                    if maxY > 80 {
+                        if maxY > bounds.height * 0.85 {
+                            sv.setContentOffset(CGPoint(x: 0, y: maxY * 0.5), animated: false)
+                            try await Task.sleep(for: .milliseconds(60))
+                            try captureWindow().write(to: outDir.appending(path: "\(item.name)_\(suffix)_mid.png"))
+                        }
+                        sv.setContentOffset(CGPoint(x: 0, y: maxY), animated: false)
+                        try await Task.sleep(for: .milliseconds(60))
+                        try captureWindow().write(to: outDir.appending(path: "\(item.name)_\(suffix)_scrolled.png"))
+                    }
+                }
             }
         }
     }

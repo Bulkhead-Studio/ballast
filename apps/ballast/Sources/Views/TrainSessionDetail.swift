@@ -19,6 +19,7 @@ struct TrainSessionDetail: View {
     @State private var target: TrainTarget?
     @State private var removalRevision: Int?
     @State private var inspectedHistory: WorkoutHistoryView.HistoryItem?
+    @State private var historyLookupTask: Task<Void, Never>?
     @State private var busy = false
     @State private var failure: String?
 
@@ -89,6 +90,7 @@ struct TrainSessionDetail: View {
         .sheet(item: $inspectedHistory) { item in
             WorkoutHistoryDetailSheet(state: state, item: item) {}
         }
+        .onDisappear { historyLookupTask?.cancel() }
         .sheet(item: $copying) { slot in
             TrainSessionEditor(state: state, slot: slot, isNew: true, onSave: onSave)
         }
@@ -119,12 +121,17 @@ struct TrainSessionDetail: View {
                 let peak = max(1.0, top.map(\.effectiveSets).max() ?? 1.0)
                 let seafoam = BallastTheme.seafoam(for: scheme)
                 Section("Target Muscles") {
-                    VStack(spacing: 8) {
+                    VStack(spacing: 10) {
                         ForEach(top) { item in
-                            HStack(spacing: 10) {
-                                Text(item.muscle.displayName)
-                                    .font(.caption.weight(.semibold))
-                                    .frame(width: 90, alignment: .leading)
+                            VStack(alignment: .leading, spacing: 4) {
+                                HStack {
+                                    Text(item.muscle.displayName)
+                                        .font(.caption.weight(.semibold))
+                                    Spacer()
+                                    Text("\(item.effectiveSets.formatted(.number.precision(.fractionLength(0...1)))) sets")
+                                        .font(.caption.weight(.bold).monospacedDigit())
+                                        .foregroundStyle(seafoam)
+                                }
                                 GeometryReader { geo in
                                     ZStack(alignment: .leading) {
                                         Capsule().fill(Color.primary.opacity(scheme == .dark ? 0.10 : 0.08))
@@ -134,10 +141,6 @@ struct TrainSessionDetail: View {
                                     }
                                 }
                                 .frame(height: 7)
-                                Text(item.effectiveSets.formatted(.number.precision(.fractionLength(0...1))))
-                                    .font(.caption.weight(.bold).monospacedDigit())
-                                    .foregroundStyle(seafoam)
-                                    .frame(width: 32, alignment: .trailing)
                             }
                         }
                     }
@@ -247,20 +250,30 @@ struct TrainSessionDetail: View {
         Section {
             if let linkedHevy {
                 Button {
-                    let hk = entry.workoutID.flatMap { wid in state.recentWorkouts.first { $0.externalUUID == wid } }
-                    inspectedHistory = WorkoutHistoryView.HistoryItem(
-                        id: "hevy-\(linkedHevy.id)",
-                        start: linkedHevy.startTime,
-                        end: linkedHevy.endTime,
-                        durationSeconds: linkedHevy.durationSeconds,
-                        title: linkedHevy.title,
-                        activityType: "strength_training",
-                        isStrength: true,
-                        healthWorkout: hk,
-                        hevyWorkout: linkedHevy,
-                        legacyLift: entry.lift,
-                        supplement: hk.flatMap { state.workoutSupplements[$0.externalUUID] }
-                    )
+                    historyLookupTask?.cancel()
+                    let healthID = entry.workoutID ?? linkedHevy.linkedHealthWorkoutID
+                    let legacyLift = entry.lift
+                    historyLookupTask = Task {
+                        let hk: WorkoutDeltaRecord? = if let healthID {
+                            await state.loadHealthWorkout(matchingID: healthID)
+                        } else {
+                            nil
+                        }
+                        guard !Task.isCancelled else { return }
+                        inspectedHistory = WorkoutHistoryView.HistoryItem(
+                            id: "hevy-\(linkedHevy.id)",
+                            start: linkedHevy.startTime,
+                            end: linkedHevy.endTime,
+                            durationSeconds: linkedHevy.durationSeconds,
+                            title: linkedHevy.title,
+                            activityType: "strength_training",
+                            isStrength: true,
+                            healthWorkout: hk,
+                            hevyWorkout: linkedHevy,
+                            legacyLift: legacyLift,
+                            supplement: hk.flatMap { state.workoutSupplements[$0.externalUUID] }
+                        )
+                    }
                 } label: {
                     HStack {
                         VStack(alignment: .leading, spacing: 6) {

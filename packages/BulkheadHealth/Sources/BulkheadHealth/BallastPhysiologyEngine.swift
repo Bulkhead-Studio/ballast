@@ -1029,7 +1029,7 @@ public struct BallastPhysiologyEngine: Sendable {
                 awakeHours: sleep.map { $0.awakeHours > 0 ? $0.awakeHours : nil } ?? nil,
                 bedtimeMinutesFromMidnight: sleep?.bedtime.map { Self.signedMinutesFromMidnight($0, timeZone: timeZone) },
                 wakeMinutesFromMidnight: sleep?.wakeTime.map { Self.signedMinutesFromMidnight($0, timeZone: timeZone) },
-                steps: summary.activity?.steps.map { Int($0.rounded()) },
+                steps: summary.activity?.steps.flatMap { $0.isFinite ? Int(exactly: $0.rounded()) : nil },
                 exerciseMinutes: summary.activity?.exerciseMinutes
             )
         }

@@ -712,4 +712,28 @@ private func buildBaselineHistory(
     #expect(decodedPoint.strainScore == 42)
     #expect(decodedPoint.whoopStrain == nil)
     #expect(decodedPoint.respiratoryRateBPM == nil)
+
+    // AgentGrant forwarding preserves new cockpit activity and enriched trend fields while still redacting gated scopes.
+    let recoveryOnly = AgentGrant(scopes: [.recoveryRead])
+    let narrowedCockpit = recoveryOnly.cockpit(cockpit)
+    #expect(narrowedCockpit.activity?.steps == 9840.0)
+    #expect(narrowedCockpit.bodyComposition == nil)
+    #expect(narrowedCockpit.nutrition == nil)
+
+    let narrowedTrends = recoveryOnly.trends(trends)
+    let narrowedPoint = try #require(narrowedTrends.points.first)
+    #expect(narrowedPoint.respiratoryRateBPM == 14.2)
+    #expect(narrowedPoint.oxygenSaturationPercent == 98.4)
+    #expect(narrowedPoint.wristTemperatureCelsius == 36.4)
+    #expect(narrowedPoint.vo2Max == 49.5)
+    #expect(narrowedPoint.deepHours == 1.5)
+    #expect(narrowedPoint.remHours == 1.8)
+    #expect(narrowedPoint.steps == 9840)
+    #expect(narrowedPoint.exerciseMinutes == 48)
+    #expect(narrowedPoint.whoopStrain == pt.whoopStrain)
+    #expect(narrowedPoint.stressScore == pt.stressScore)
+    #expect(narrowedPoint.energyLevel == pt.energyLevel)
+    #expect(narrowedPoint.bedtimeMinutesFromMidnight == -45.0)
+    #expect(narrowedPoint.weightKg == nil)
+    #expect(narrowedPoint.energyKcal == nil)
 }

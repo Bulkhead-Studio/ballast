@@ -325,9 +325,15 @@ struct WorkoutHistoryDetailSheet: View {
     let onDidDelete: () -> Void
     @Environment(\.dismiss) private var dismiss
     @Environment(\.colorScheme) private var scheme
+    struct InspectedHevyExercise: Identifiable {
+        let id: String
+        let title: String
+        let templateID: String
+    }
+
     @State private var editingNotes = false
     @State private var confirmDelete = false
-    @State private var inspectedExerciseTitle: String?
+    @State private var inspectedExercise: InspectedHevyExercise?
 
     var body: some View {
         NavigationStack {
@@ -407,10 +413,12 @@ struct WorkoutHistoryDetailSheet: View {
                     }
                 }
             }
-            .sheet(isPresented: Binding(get: { inspectedExerciseTitle != nil }, set: { if !$0 { inspectedExerciseTitle = nil } })) {
-                if let title = inspectedExerciseTitle {
-                    HevyExerciseProgressionSheet(title: title, workouts: state.hevyWorkouts)
-                }
+            .sheet(item: $inspectedExercise) { target in
+                HevyExerciseProgressionSheet(
+                    title: target.title,
+                    templateID: target.templateID,
+                    workouts: state.hevyWorkouts
+                )
             }
         }
     }
@@ -520,7 +528,11 @@ struct WorkoutHistoryDetailSheet: View {
             ForEach(Array(hevy.exercises.enumerated()), id: \.offset) { _, exercise in
                 VStack(alignment: .leading, spacing: 8) {
                     Button {
-                        inspectedExerciseTitle = exercise.title
+                        inspectedExercise = InspectedHevyExercise(
+                            id: exercise.exerciseTemplateId.isEmpty ? exercise.title : exercise.exerciseTemplateId,
+                            title: exercise.title,
+                            templateID: exercise.exerciseTemplateId
+                        )
                     } label: {
                         HStack {
                             Text(exercise.title)
@@ -604,13 +616,8 @@ struct WorkoutHistoryDetailSheet: View {
     }
 
     private func healthTelemetrySection(_ hw: WorkoutDeltaRecord) -> some View {
-        let hasMetrics = hw.averageHeartRateBPM != nil
-            || hw.activeEnergyKcal != nil
-            || hw.runningPowerAvgWatts != nil
-            || hw.cyclingPowerAvgWatts != nil
-            || hw.elevationAscendedMeters != nil
-            || !hw.heartRateZones.isEmpty
-            || !hw.segments.isEmpty
+        let kpis = telemetryKPIs(for: hw)
+        let hasMetrics = !kpis.isEmpty || !hw.heartRateZones.isEmpty || !hw.segments.isEmpty
 
         return Group {
             if hasMetrics {
@@ -620,7 +627,6 @@ struct WorkoutHistoryDetailSheet: View {
                         .padding(.horizontal, 2)
 
                     // Compact telemetry metrics grid
-                    let kpis = telemetryKPIs(for: hw)
                     if !kpis.isEmpty {
                         LazyVGrid(columns: [GridItem(.flexible(), spacing: 8), GridItem(.flexible(), spacing: 8)], spacing: 8) {
                             ForEach(kpis, id: \.label) { kpi in
@@ -701,9 +707,11 @@ struct WorkoutHistoryDetailSheet: View {
                     GeometryReader { geo in
                         ZStack(alignment: .leading) {
                             Capsule().fill(Color.primary.opacity(scheme == .dark ? 0.10 : 0.08))
-                            Capsule()
-                                .fill(tint)
-                                .frame(width: max(6, geo.size.width * fraction))
+                            if z.durationSeconds > 0 {
+                                Capsule()
+                                    .fill(tint)
+                                    .frame(width: max(6, geo.size.width * fraction))
+                            }
                         }
                     }
                     .frame(height: 9)
@@ -720,7 +728,7 @@ struct WorkoutHistoryDetailSheet: View {
     private func lapSplitsCard(_ segments: [WorkoutSegmentRecord]) -> some View {
         let seafoam = BallastTheme.seafoam(for: scheme)
         let pacedLaps = segments.enumerated().compactMap { idx, seg -> (lap: Int, paceSec: Double, duration: Double)? in
-            guard let pace = seg.paceSecondsPerKilometer, pace > 0 else { return nil }
+            guard let pace = seg.paceSecondsPerKilometer, pace.isFinite, pace > 0 else { return nil }
             return (idx + 1, pace, seg.durationSeconds)
         }
         return VStack(alignment: .leading, spacing: 10) {
@@ -728,22 +736,37 @@ struct WorkoutHistoryDetailSheet: View {
                 .font(.subheadline.weight(.bold))
 
             if pacedLaps.count >= 2 {
-                let minP = pacedLaps.map(\.paceSec).min() ?? 240
-                let maxP = pacedLaps.map(\.paceSec).max() ?? 420
-                Chart(pacedLaps, id: \.lap) { lap in
+                let chartedLaps = Array(pacedLaps.prefix(24))
+                let minP = chartedLaps.map(\.paceSec).min() ?? 240
+                let maxP = chartedLaps.map(\.paceSec).max() ?? 420
+                let lowY = max(0, (minP - 30) / 60.0)
+                let highY = max(lowY + 0.5, (maxP + 20) / 60.0)
+                Chart(chartedLaps, id: \.lap) { lap in
                     BarMark(
-                        x: .value("Lap", "L\(lap.lap)"),
+                        x: .value("Lap", lap.lap),
                         y: .value("Pace", lap.paceSec / 60.0)
                     )
                     .foregroundStyle(lap.paceSec <= minP + 8 ? seafoam : BallastTheme.steelBlue(for: scheme))
                     .cornerRadius(4)
                 }
-                .chartYScale(domain: max(0, (minP - 30) / 60.0)...((maxP + 20) / 60.0))
+                .chartPlotStyle { $0.clipped() }
+                .chartYScale(domain: lowY...highY)
+                .chartXAxis {
+                    AxisMarks(values: .automatic(desiredCount: min(6, chartedLaps.count))) { value in
+                        if let n = value.as(Int.self) {
+                            AxisValueLabel {
+                                Text("L\(n)")
+                                    .font(.caption2.monospacedDigit())
+                                    .foregroundStyle(.secondary)
+                            }
+                        }
+                    }
+                }
                 .chartYAxis {
                     AxisMarks(position: .trailing, values: .automatic(desiredCount: 3)) { value in
                         AxisGridLine(stroke: StrokeStyle(lineWidth: 0.6))
                             .foregroundStyle(Color.primary.opacity(0.08))
-                        if let m = value.as(Double.self) {
+                        if let m = value.as(Double.self), m.isFinite {
                             let s = Int((m * 60).rounded())
                             AxisValueLabel {
                                 Text(String(format: "%d:%02d", s / 60, s % 60))
@@ -753,7 +776,7 @@ struct WorkoutHistoryDetailSheet: View {
                         }
                     }
                 }
-                .frame(height: 120)
+                .frame(height: 124)
             }
 
             ForEach(Array(segments.prefix(12).enumerated()), id: \.offset) { idx, seg in
@@ -770,7 +793,7 @@ struct WorkoutHistoryDetailSheet: View {
                             .font(.caption.monospacedDigit())
                             .foregroundStyle(.secondary)
                     }
-                    if let pace = seg.paceSecondsPerKilometer {
+                    if let pace = seg.paceSecondsPerKilometer, pace.isFinite, pace > 0 {
                         let s = Int(pace.rounded())
                         Text(String(format: "%d:%02d/km", s / 60, s % 60))
                             .font(.caption.weight(.bold).monospacedDigit())
@@ -778,6 +801,12 @@ struct WorkoutHistoryDetailSheet: View {
                     }
                 }
                 .padding(.vertical, 2)
+            }
+
+            if segments.count > 12 {
+                Text("+\(segments.count - 12) more laps recorded in Apple Health")
+                    .font(.caption2)
+                    .foregroundStyle(.secondary)
             }
         }
         .ballastCard(cornerRadius: 18, padding: 14)
@@ -863,8 +892,9 @@ struct WorkoutHistoryDetailSheet: View {
 
 // MARK: - Hevy Exercise Progression Sheet (Interactive e1RM & Tonnage Chart)
 
-private struct HevyExerciseProgressionSheet: View {
+struct HevyExerciseProgressionSheet: View {
     let title: String
+    var templateID: String = ""
     let workouts: [HevyWorkoutRecord]
     @Environment(\.dismiss) private var dismiss
     @Environment(\.colorScheme) private var scheme
@@ -879,9 +909,16 @@ private struct HevyExerciseProgressionSheet: View {
     }
 
     private var sessions: [SessionPoint] {
+        let trimmedTemplate = templateID.trimmingCharacters(in: .whitespacesAndNewlines)
         let targetNorm = MergedStrengthExercise.normalizeName(title)
         return workouts.compactMap { workout -> SessionPoint? in
-            let matching = workout.exercises.filter { MergedStrengthExercise.normalizeName($0.title) == targetNorm }
+            let matching = workout.exercises.filter { ex in
+                if !trimmedTemplate.isEmpty && !ex.exerciseTemplateId.isEmpty {
+                    return ex.exerciseTemplateId == trimmedTemplate
+                }
+                guard !targetNorm.isEmpty else { return ex.title == title }
+                return MergedStrengthExercise.normalizeName(ex.title) == targetNorm
+            }
             guard !matching.isEmpty else { return nil }
             let working = matching.flatMap(\.workingSets)
             let best1RM = matching.compactMap(\.best1RMKg).max()
@@ -910,7 +947,7 @@ private struct HevyExerciseProgressionSheet: View {
     var body: some View {
         let rows = sessions
         let e1rmSeries = rows.compactMap { s -> MetricSeriesPoint? in
-            guard let v = s.best1RM, v > 0 else { return nil }
+            guard let v = s.best1RM, v.isFinite, v > 0 else { return nil }
             return MetricSeriesPoint(id: "rm-\(s.id)", day: BulkheadHealthCodec.dayString(from: s.date), date: s.date, value: v)
         }
         let seafoam = BallastTheme.seafoam(for: scheme)
@@ -929,11 +966,12 @@ private struct HevyExerciseProgressionSheet: View {
                             precision: 1,
                             higherIsBetter: true,
                             allowWindowToggle: false,
+                            useExactTimestamps: true,
                             chartHeight: 190
                         )
                     }
 
-                    let tonnageSeries = rows.filter { $0.tonnage > 0 }.map {
+                    let tonnageSeries = rows.filter { $0.tonnage.isFinite && $0.tonnage > 0 }.map {
                         MetricSeriesPoint(id: "vol-\($0.id)", day: BulkheadHealthCodec.dayString(from: $0.date), date: $0.date, value: $0.tonnage)
                     }
                     if tonnageSeries.count >= 2 {
@@ -946,6 +984,7 @@ private struct HevyExerciseProgressionSheet: View {
                             precision: 0,
                             higherIsBetter: true,
                             allowWindowToggle: false,
+                            useExactTimestamps: true,
                             chartHeight: 150
                         )
                     }

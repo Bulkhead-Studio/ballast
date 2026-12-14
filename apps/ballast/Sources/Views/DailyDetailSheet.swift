@@ -40,7 +40,7 @@ struct DailyDetailSheet: View {
     }
 
     private var trendPoints: [DailyTrendPoint] {
-        state.trendsReport?.points ?? []
+        state.detailTrendPoints.isEmpty ? (state.trendsReport?.points ?? []) : state.detailTrendPoints
     }
 
     var body: some View {
@@ -93,9 +93,7 @@ struct DailyDetailSheet: View {
                 }
             }
             .task {
-                if state.trendsReport == nil || (state.trendsReport?.daysRequested ?? 0) < 30 {
-                    await state.reloadTrends(days: max(30, state.trendsWindowDays))
-                }
+                await state.ensureDetailTrends(days: 30)
             }
             .sheet(item: $selectedWorkoutItem) { item in
                 WorkoutHistoryDetailSheet(state: state, item: item) {}
@@ -226,7 +224,7 @@ struct DailyDetailSheet: View {
                 id: check.metric,
                 metric: check.metric,
                 title: Self.fullMetricName(check.metric),
-                valueText: "\(check.value.formatted(.number.precision(.fractionLength(0...1)))) \(check.unit)".trimmingCharacters(in: .whitespaces),
+                valueText: formatVitalValue(check.value, metric: check.metric, unit: check.unit),
                 statusText: statusText,
                 statusIcon: statusIcon,
                 statusColor: tint,
@@ -313,9 +311,14 @@ struct DailyDetailSheet: View {
                 )
 
                 HStack(spacing: 8) {
+                    let debt = sleep.sleepDebtHours
+                    let debtTitle = debt < -0.05 ? "Surplus" : "Sleep Debt"
+                    let debtValue = abs(debt) < 0.05
+                        ? "0.0h"
+                        : (debt < 0 ? String(format: "+%.1fh", abs(debt)) : String(format: "−%.1fh", debt))
                     compactKPI(
-                        title: sleep.sleepDebtHours <= 0 ? "Surplus" : "Sleep Debt",
-                        value: String(format: "%+.1fh", -sleep.sleepDebtHours),
+                        title: debtTitle,
+                        value: debtValue,
                         color: debtColor
                     )
                     if let eff = sleep.efficiencyPercent {
@@ -386,6 +389,7 @@ struct DailyDetailSheet: View {
                         .cornerRadius(5)
                     }
                 }
+                .chartPlotStyle { $0.clipped() }
                 .chartYScale(domain: 0...maxH)
                 .chartYAxis {
                     AxisMarks(position: .trailing, values: .automatic(desiredCount: 4)) { value in
@@ -675,6 +679,7 @@ struct DailyDetailSheet: View {
     @ViewBuilder
     private var vitalsView: some View {
         let monitor = cockpit.healthMonitor
+        let activeCheck = monitor.checks.first(where: { $0.metric == selectedVitalMetric }) ?? monitor.checks.first
         let statusTint: Color = switch monitor.status {
         case .nominal: BallastTheme.seafoam(for: scheme)
         case .watch: BallastTheme.brass(for: scheme)
@@ -704,7 +709,7 @@ struct DailyDetailSheet: View {
             ScrollView(.horizontal, showsIndicators: false) {
                 HStack(spacing: 8) {
                     ForEach(monitor.checks) { check in
-                        let isSelected = check.metric == selectedVitalMetric
+                        let isSelected = check.metric == activeCheck?.metric
                         let accent = vitalColor(check.metric)
                         Button {
                             withAnimation(.snappy(duration: 0.2)) {
@@ -736,11 +741,18 @@ struct DailyDetailSheet: View {
         }
 
         // Featured Interactive 30-Day Normal-Band Chart
-        if let activeCheck = monitor.checks.first(where: { $0.metric == selectedVitalMetric }) ?? monitor.checks.first {
+        if let activeCheck {
             let series = chartPoints(for: activeCheck.metric)
             let (statusText, _) = checkStatusBadge(activeCheck.status)
             let statusCol = checkStatusColor(activeCheck.status)
             let band = normalBand(for: activeCheck, series: series)
+            let direction: Bool? = if activeCheck.metric.hasPrefix("hrv") || activeCheck.metric == "spo2" {
+                true
+            } else if activeCheck.metric == "resting_heart_rate" {
+                false
+            } else {
+                nil
+            }
 
             BaselineRangeChart(
                 title: Self.fullMetricName(activeCheck.metric),
@@ -751,83 +763,94 @@ struct DailyDetailSheet: View {
                 baselineMedian: activeCheck.baselineMedian,
                 normalBand: band,
                 precision: activeCheck.metric == "wrist_temperature" ? 2 : 1,
-                higherIsBetter: activeCheck.metric.hasPrefix("hrv") || activeCheck.metric == "spo2",
+                higherIsBetter: direction,
                 statusText: statusText,
-                statusColor: statusCol
+                statusColor: statusCol,
+                fallbackValue: activeCheck.value
             )
+            .id(activeCheck.metric)
         }
 
         // Full Biomarker Z-Score Range Matrix (tap any card to focus chart above)
-        VStack(alignment: .leading, spacing: 10) {
-            Text("Overnight Range Matrix")
-                .font(.headline.weight(.bold))
-                .padding(.horizontal, 2)
+        if !monitor.checks.isEmpty {
+            VStack(alignment: .leading, spacing: 10) {
+                Text("Overnight Range Matrix")
+                    .font(.headline.weight(.bold))
+                    .padding(.horizontal, 2)
 
-            ForEach(monitor.checks) { check in
-                let isFocused = check.metric == selectedVitalMetric
-                let statusCol = checkStatusColor(check.status)
-                let (statusText, statusIcon) = checkStatusBadge(check.status)
-                let zFrac: Double = {
-                    if let z = check.zScore {
-                        return max(0.05, min(0.95, 0.5 + z / 5.2))
-                    }
-                    switch check.status {
-                    case .elevated: return 0.86
-                    case .depressed: return 0.14
-                    case .inRange, .cycleExpected: return 0.50
-                    }
-                }()
-
-                Button {
-                    withAnimation(.snappy(duration: 0.2)) {
-                        selectedVitalMetric = check.metric
-                    }
-                } label: {
-                    VStack(spacing: 8) {
-                        HStack(spacing: 8) {
-                            Image(systemName: Self.metricIcon(check.metric))
-                                .font(.caption.weight(.bold))
-                                .foregroundStyle(vitalColor(check.metric))
-                                .frame(width: 26, height: 26)
-                                .background(vitalColor(check.metric).opacity(0.14), in: Circle())
-                            Text(Self.fullMetricName(check.metric))
-                                .font(.subheadline.weight(.semibold))
-                                .foregroundStyle(.primary)
-                            Spacer()
-                            HStack(spacing: 4) {
-                                Image(systemName: statusIcon)
-                                    .font(.caption2)
-                                Text(statusText)
-                                    .font(.caption2.weight(.bold))
-                            }
-                            .foregroundStyle(statusCol)
-                            .padding(.horizontal, 8)
-                            .padding(.vertical, 3)
-                            .background(statusCol.opacity(0.14), in: Capsule())
-
-                            Text("\(check.value.formatted(.number.precision(.fractionLength(0...1)))) \(check.unit)")
-                                .font(.subheadline.weight(.bold).monospacedDigit())
-                                .foregroundStyle(.primary)
+                ForEach(monitor.checks) { check in
+                    let isFocused = check.metric == activeCheck?.metric
+                    let statusCol = checkStatusColor(check.status)
+                    let (statusText, statusIcon) = checkStatusBadge(check.status)
+                    let zFrac: Double = {
+                        if let z = check.zScore {
+                            return max(0.05, min(0.95, 0.5 + z / 5.2))
                         }
+                        switch check.status {
+                        case .elevated: return 0.86
+                        case .depressed: return 0.14
+                        case .inRange, .cycleExpected: return 0.50
+                        }
+                    }()
 
-                        TargetZoneGaugeBar(
-                            valueFraction: zFrac,
-                            zoneRange: 0.24...0.76,
-                            tint: statusCol,
-                            leftLabel: "Low",
-                            centerLabel: check.baselineMedian.map { "Med \($0.formatted(.number.precision(.fractionLength(0...1))))" } ?? "Normal",
-                            rightLabel: "High",
-                            height: 7
+                    Button {
+                        withAnimation(.snappy(duration: 0.2)) {
+                            selectedVitalMetric = check.metric
+                        }
+                    } label: {
+                        VStack(spacing: 8) {
+                            HStack(spacing: 8) {
+                                Image(systemName: Self.metricIcon(check.metric))
+                                    .font(.caption.weight(.bold))
+                                    .foregroundStyle(vitalColor(check.metric))
+                                    .frame(width: 26, height: 26)
+                                    .background(vitalColor(check.metric).opacity(0.14), in: Circle())
+                                Text(Self.fullMetricName(check.metric))
+                                    .font(.subheadline.weight(.semibold))
+                                    .foregroundStyle(.primary)
+                                Spacer()
+                                HStack(spacing: 4) {
+                                    Image(systemName: statusIcon)
+                                        .font(.caption2)
+                                    Text(statusText)
+                                        .font(.caption2.weight(.bold))
+                                }
+                                .foregroundStyle(statusCol)
+                                .padding(.horizontal, 8)
+                                .padding(.vertical, 3)
+                                .background(statusCol.opacity(0.14), in: Capsule())
+
+                                Text(formatVitalValue(check.value, metric: check.metric, unit: check.unit))
+                                    .font(.subheadline.weight(.bold).monospacedDigit())
+                                    .foregroundStyle(.primary)
+                            }
+
+                            TargetZoneGaugeBar(
+                                valueFraction: zFrac,
+                                zoneRange: 0.24...0.76,
+                                tint: statusCol,
+                                leftLabel: "Low",
+                                centerLabel: check.baselineMedian.map { "Med \(formatVitalValue($0, metric: check.metric, unit: ""))" } ?? "Normal",
+                                rightLabel: "High",
+                                height: 7
+                            )
+                        }
+                        .ballastCard(cornerRadius: 18, padding: 14)
+                        .overlay(
+                            RoundedRectangle(cornerRadius: 18, style: .continuous)
+                                .strokeBorder(isFocused ? vitalColor(check.metric).opacity(0.55) : Color.clear, lineWidth: 1.5)
                         )
                     }
-                    .ballastCard(cornerRadius: 18, padding: 14)
-                    .overlay(
-                        RoundedRectangle(cornerRadius: 18, style: .continuous)
-                            .strokeBorder(isFocused ? vitalColor(check.metric).opacity(0.55) : Color.clear, lineWidth: 1.5)
-                    )
+                    .buttonStyle(.plain)
                 }
-                .buttonStyle(.plain)
             }
+        } else {
+            ContentUnavailableView(
+                "No Overnight Vitals Yet",
+                systemImage: "waveform.path.ecg",
+                description: Text("Wear your Apple Watch overnight to track HRV, resting heart rate, respiratory rate, blood oxygen, and wrist temperature.")
+            )
+            .ballastCard(cornerRadius: 20, padding: 24)
         }
     }
 
@@ -921,7 +944,11 @@ struct DailyDetailSheet: View {
             withAnimation(.snappy(duration: 0.2)) { activeDetail = .sleep }
         case .workout:
             let dayWorkouts = workoutsForDay(cockpit.day)
-            if let match = dayWorkouts.min(by: { abs($0.start.timeIntervalSince(entry.timestamp)) < abs($1.start.timeIntervalSince(entry.timestamp)) }) {
+            if entry.id.hasPrefix("workout."),
+               let wid = UUID(uuidString: String(entry.id.dropFirst("workout.".count))),
+               let exact = dayWorkouts.first(where: { $0.healthWorkout?.externalUUID == wid }) {
+                selectedWorkoutItem = exact
+            } else if let match = dayWorkouts.min(by: { abs($0.start.timeIntervalSince(entry.timestamp)) < abs($1.start.timeIntervalSince(entry.timestamp)) }) {
                 selectedWorkoutItem = match
             }
         case .weighIn:
@@ -1168,6 +1195,12 @@ struct DailyDetailSheet: View {
         }
     }
 
+    private func formatVitalValue(_ value: Double, metric: String, unit: String) -> String {
+        let digits = metric == "wrist_temperature" ? 2 : 1
+        let num = value.formatted(.number.precision(.fractionLength(0...digits)))
+        return unit.isEmpty ? num : "\(num) \(unit)"
+    }
+
     private func formatHours(_ hours: Double) -> String {
         let mins = Int((hours * 60).rounded())
         let h = mins / 60
@@ -1191,6 +1224,7 @@ struct DailyDetailSheet: View {
         case "spo2": "SpO₂"
         case "wrist_temperature": "Temp"
         case "sleeping_breathing_disturbances": "Breathing"
+        case "hypertension_event": "BP Alert"
         case "sleep_performance": "Sleep"
         default: metric.replacingOccurrences(of: "_", with: " ").capitalized
         }
@@ -1204,6 +1238,7 @@ struct DailyDetailSheet: View {
         case "spo2": "Blood Oxygen"
         case "wrist_temperature": "Wrist Temperature"
         case "sleeping_breathing_disturbances": "Breathing Disturbances"
+        case "hypertension_event": "Hypertension Alert"
         case "sleep_performance": "Sleep Performance"
         default: metric.replacingOccurrences(of: "_", with: " ").capitalized
         }
@@ -1216,6 +1251,7 @@ struct DailyDetailSheet: View {
         case "respiratory_rate", "sleeping_breathing_disturbances": "lungs.fill"
         case "spo2": "drop.fill"
         case "wrist_temperature": "thermometer.medium"
+        case "hypertension_event": "heart.text.clipboard.fill"
         case "sleep_performance": "moon.fill"
         default: "waveform.path.ecg"
         }
