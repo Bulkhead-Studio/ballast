@@ -22,10 +22,8 @@ private func httpResponse(url: URL, status: Int = 200) -> HTTPURLResponse {
 }
 
 @Test func hevyMergedStrengthExerciseGroupsBackoffSetsAndStopsOnSupersets() {
-    let benchTop = StrengthExercise(
-        variantID: "bench.bar",
+    var benchTop = StrengthExercise(
         name: "Barbell Bench Press",
-        warmups: [StrengthWarmup(count: 8, load: 20), StrengthWarmup(count: 5, load: 60)],
         sets: 3,
         minReps: 6,
         maxReps: 8,
@@ -34,8 +32,9 @@ private func httpResponse(url: URL, status: Int = 200) -> HTTPURLResponse {
         rpe: 7.5,
         restSeconds: 210
     )
-    let benchBackoff = StrengthExercise(
-        variantID: "bench.bar",
+    benchTop.variantID = "bench.bar"
+    benchTop.warmups = [WarmupSet(count: 8, load: 20), WarmupSet(count: 5, load: 60)]
+    var benchBackoff = StrengthExercise(
         name: "Barbell Bench Press",
         sets: 1,
         minReps: 10,
@@ -45,8 +44,8 @@ private func httpResponse(url: URL, status: Int = 200) -> HTTPURLResponse {
         rpe: 8.0,
         restSeconds: 180
     )
-    let chin = StrengthExercise(
-        variantID: "chinup.bw",
+    benchBackoff.variantID = "bench.bar"
+    var chin = StrengthExercise(
         name: "Weighted Chin-Up",
         group: "A",
         sets: 3,
@@ -56,8 +55,8 @@ private func httpResponse(url: URL, status: Int = 200) -> HTTPURLResponse {
         unit: "kg",
         restSeconds: 120
     )
-    let dip = StrengthExercise(
-        variantID: "dip.bw",
+    chin.variantID = "pullup"
+    var dip = StrengthExercise(
         name: "Weighted Dip",
         group: "A",
         sets: 3,
@@ -67,6 +66,7 @@ private func httpResponse(url: URL, status: Int = 200) -> HTTPURLResponse {
         unit: "kg",
         restSeconds: 120
     )
+    dip.variantID = "dip.assisted"
 
     let merged = MergedStrengthExercise.group([benchTop, benchBackoff, chin, dip])
     #expect(merged.count == 3)
@@ -123,19 +123,24 @@ private func httpResponse(url: URL, status: Int = 200) -> HTTPURLResponse {
 
     let now = BulkheadHealthCodec.parseISO8601("2026-12-14T10:00:00Z")!
     let slotID = UUID()
+    var benchMain = StrengthExercise(
+        name: "Barbell Bench Press",
+        sets: 3, minReps: 6, maxReps: 8, load: 90, unit: "kg", rpe: 7.5, restSeconds: 210
+    )
+    benchMain.variantID = "bench.bar"
+    benchMain.warmups = [WarmupSet(count: 8, load: 20)]
+    var benchDrop = StrengthExercise(
+        name: "Barbell Bench Press",
+        sets: 1, minReps: 10, maxReps: 10, load: 60, unit: "kg", restSeconds: 180
+    )
+    benchDrop.variantID = "bench.bar"
     var slot = TrainingSlot(
         id: slotID,
         day: "2026-12-14",
         timeZone: "UTC",
         title: "U2 — Bench & Row",
         activity: "strength_training",
-        exercises: [
-            StrengthExercise(variantID: "bench.bar", name: "Barbell Bench Press",
-                             warmups: [StrengthWarmup(count: 8, load: 20)],
-                             sets: 3, minReps: 6, maxReps: 8, load: 90, unit: "kg", rpe: 7.5, restSeconds: 210),
-            StrengthExercise(variantID: "bench.bar", name: "Barbell Bench Press",
-                             sets: 1, minReps: 10, maxReps: 10, load: 60, unit: "kg", restSeconds: 180)
-        ]
+        exercises: [benchMain, benchDrop]
     )
     let entry = TrainingEntry(slot: slot)
     var state = HevySyncState()
@@ -144,7 +149,7 @@ private func httpResponse(url: URL, status: Int = 200) -> HTTPURLResponse {
     let report1 = try await client.syncPlannedRoutines(
         apiKey: "test-key-123",
         entries: [entry],
-        library: .default,
+        library: StrengthLibrary(),
         state: &state,
         now: now
     )
@@ -161,7 +166,7 @@ private func httpResponse(url: URL, status: Int = 200) -> HTTPURLResponse {
     let report2 = try await client.syncPlannedRoutines(
         apiKey: "test-key-123",
         entries: [entry],
-        library: .default,
+        library: StrengthLibrary(),
         state: &state,
         now: now
     )
@@ -175,7 +180,7 @@ private func httpResponse(url: URL, status: Int = 200) -> HTTPURLResponse {
     let report3 = try await client.syncPlannedRoutines(
         apiKey: "test-key-123",
         entries: [updatedEntry],
-        library: .default,
+        library: StrengthLibrary(),
         state: &state,
         now: now
     )
@@ -288,4 +293,9 @@ private func httpResponse(url: URL, status: Int = 200) -> HTTPURLResponse {
     #expect(finish.hevyWorkoutID == "w-100")
     #expect(finish.workingSets == 3)
     #expect(finish.tonnageKg == 1680.0)
+
+    // Reverse variant matching resolves canonical Hevy exercise titles to Ballast anatomy.
+    let matchedVariant = try #require(HevyExerciseMatcher.matchVariant(title: "Bench Press (Barbell)", library: StrengthLibrary()))
+    #expect(matchedVariant.id == "bench.bar")
+    #expect(matchedVariant.primaryMuscles == [.chest])
 }

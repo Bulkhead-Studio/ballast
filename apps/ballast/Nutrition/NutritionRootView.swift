@@ -152,4 +152,23 @@ final class NutritionRuntime {
             WidgetCenter.shared.reloadAllTimelines()
         }
     }
+
+    static func refreshReminders() async {
+        guard NutritionConfig.isEnabled(), let session = shared.session else { return }
+        let context = session.container.mainContext
+        guard let goals = (try? context.fetch(FetchDescriptor<UserGoals>()))?.first else { return }
+        let notifications = NutritionNotifications()
+        await notifications.refreshPermissionStatus()
+        guard notifications.permissionStatus == .authorized else { return }
+        let reminders = ((try? context.fetch(FetchDescriptor<ReminderSchedule>())) ?? []).filter(\.isEnabled)
+        let day = Date().isoDateString
+        let activeLog = (try? context.fetch(FetchDescriptor<DailyLog>(predicate: #Predicate { $0.dateString == day })))?.first
+        let baseTargets = goals.targetsFor(date: .now)
+        let targets = DayTargets(
+            protein: baseTargets.protein,
+            carb: max(0.5, baseTargets.carb + (activeLog?.carbTargetAdjustment ?? 0)),
+            fat: max(0.5, baseTargets.fat + (activeLog?.fatTargetAdjustment ?? 0))
+        )
+        await notifications.scheduleReminders(reminders: reminders, log: activeLog, targets: targets)
+    }
 }

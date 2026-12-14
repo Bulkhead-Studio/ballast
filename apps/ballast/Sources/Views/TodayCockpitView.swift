@@ -200,7 +200,7 @@ struct TodayCockpitView: View {
                             let timeLabel = date.formatted(date: .abbreviated, time: next.slot?.time == nil ? .omitted : .shortened)
                             let targetBadge: String = if next.slot?.isStrength == true {
                                 hevyURL != nil ? " · Hevy Ready" : ""
-                            } else if next.scheduledOnWatch {
+                            } else if next.status == .scheduled {
                                 " · On Watch"
                             } else {
                                 ""

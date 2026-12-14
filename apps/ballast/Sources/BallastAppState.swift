@@ -311,6 +311,9 @@ final class BallastAppState {
         NutritionRuntime.setEnabled(features.nutrition == .points, agentsEnabled: config.aiEnabled)
         ScaleRuntime.setEnabled(features.scale)
         isHevyConnected = keychain.hasValue(forAccount: Self.hevyAPIKeyAccount)
+        await syncEngine.setStrengthEnricher { [weak self] newStrengthWorkouts in
+            await self?.enrichStrengthWorkoutsFromHevy(newStrengthWorkouts) ?? [:]
+        }
         await refreshWatchStatus()
         if !inAppAgentEnabled || !features.training { await setReviewEnabled(false) }
         await webhookDispatcher.selectFeatures(features)
@@ -374,13 +377,6 @@ final class BallastAppState {
 
     private func refreshAfterObserver(_ result: SyncRunOutcome) async {
         recordHealthResult(result)
-        // Zero-server Hevy post-workout sync: Apple Health observer wake triggers delta pull even while backgrounded.
-        if isHevyConnected && features.strength {
-            let newStrength = result.syncedWorkouts.filter { WorkoutActivityCatalog.isStrength($0.activityType) }
-            if !newStrength.isEmpty {
-                await syncHevyNow(syncRoutines: false, syncWorkouts: true, triggeredByHealthWorkouts: newStrength)
-            }
-        }
         guard UIApplication.shared.applicationState == .active else { return }
         await refreshAfterSync()
     }
@@ -463,10 +459,6 @@ final class BallastAppState {
         guard ready, features.usesHealthSummary, UserDefaults.standard.bool(forKey: "ballast.hasSeenWelcome") else { return }
         let outcome = await syncEngine.syncNow(dailyLookbackDays: nil, preferBackgroundWebhook: true)
         recordHealthResult(outcome)
-        if isHevyConnected && features.strength {
-            let newStrength = outcome.syncedWorkouts.filter { WorkoutActivityCatalog.isStrength($0.activityType) }
-            await syncHevyNow(syncRoutines: false, syncWorkouts: true, triggeredByHealthWorkouts: newStrength)
-        }
         if UIApplication.shared.applicationState == .active { await refreshAfterSync() }
     }
 
@@ -538,8 +530,7 @@ final class BallastAppState {
         }
         await refreshAfterSync()
         if isHevyConnected && features.strength {
-            let newStrength = outcome.syncedWorkouts.filter { WorkoutActivityCatalog.isStrength($0.activityType) }
-            await syncHevyNow(syncRoutines: true, syncWorkouts: true, triggeredByHealthWorkouts: newStrength)
+            await syncHevyNow(syncRoutines: true, syncWorkouts: true)
         }
         if features.recovery && !hasDailyData && !outcome.deferredUntilUnlock && outcome.status.lastError == nil {
             statusMessage = "No data available yet. Check Ballast’s access in the Health app."
@@ -780,8 +771,35 @@ final class BallastAppState {
     }
 
     func workoutPlan(for slot: TrainingSlot) -> WorkoutPlan? {
-        guard let planned = slot.watchPlan else { return nil }
-        return try? WorkoutPlanBuilder.buildWorkoutPlan(from: planned)
+        guard !slot.isStrength else { return nil }
+        if let planned = slot.watchPlan {
+            return try? WorkoutPlanBuilder.buildWorkoutPlan(from: planned)
+        }
+        // Allow native WorkoutKit preview even for untimed cardio sessions (clock time is only required for Watch scheduling).
+        let previewDate = slot.date ?? BulkheadHealthCodec.date(fromDayString: slot.day) ?? Date()
+        let fallback = PlannedWatchWorkout(
+            id: slot.id,
+            kind: slot.kind,
+            activityType: slot.activity,
+            isIndoor: slot.indoor,
+            displayName: slot.title,
+            scheduledFor: previewDate,
+            warmup: slot.warmup,
+            blocks: slot.blocks,
+            cooldown: slot.cooldown,
+            singleGoal: slot.goal,
+            pacerDistanceMeters: slot.distanceMeters,
+            pacerDurationSeconds: slot.durationSeconds,
+            notes: slot.notes
+        )
+        return try? WorkoutPlanBuilder.buildWorkoutPlan(from: fallback)
+    }
+
+    func loadHealthWorkoutsForHistory(limit: Int = 120) async -> [WorkoutDeltaRecord] {
+        let store = containerStore
+        return await Task.detached(priority: .userInitiated) {
+            (try? store.loadWorkouts(since: nil, activityType: nil, limit: limit)) ?? []
+        }.value
     }
 
     // MARK: - Hevy Integration (Direct HTTPS api.hevyapp.com/v1 + Zero-Server HealthKit Wake)
@@ -830,9 +848,12 @@ final class BallastAppState {
     }
 
     func disconnectHevy(clearCachedWorkouts: Bool = false) async {
-        try? keychain.deleteValue(forAccount: Self.hevyAPIKeyAccount)
+        try? keychain.delete(account: Self.hevyAPIKeyAccount)
         isHevyConnected = false
         hevyError = nil
+        let pending = hevySyncInFlight
+        pending?.cancel()
+        await pending?.value
         hevyStatusMessage = "Hevy disconnected"
         if clearCachedWorkouts {
             let store = containerStore
@@ -855,10 +876,52 @@ final class BallastAppState {
         hevyWorkouts = loaded.1
     }
 
+    /// Invoked by HealthDeltaSyncEngine BEFORE firing `workout.finished` webhooks so Hevy sets are
+    /// already in iCloud and attached to the single enriched `WorkoutFinish` payload.
+    private func enrichStrengthWorkoutsFromHevy(_ newStrength: [WorkoutDeltaRecord]) async -> [UUID: HevyWorkoutRecord] {
+        guard isHevyConnected, features.strength, !newStrength.isEmpty else { return [:] }
+        await syncHevyNow(
+            syncRoutines: false,
+            syncWorkouts: true,
+            triggeredByHealthWorkouts: newStrength,
+            emitWebhooks: false
+        )
+        var result: [UUID: HevyWorkoutRecord] = [:]
+        for workout in newStrength {
+            if let matched = hevyWorkout(forHealthID: workout.externalUUID) {
+                result[workout.externalUUID] = matched
+            }
+        }
+        return result
+    }
+
     func syncHevyNow(
         syncRoutines: Bool = true,
         syncWorkouts: Bool = true,
-        triggeredByHealthWorkouts: [WorkoutDeltaRecord] = []
+        triggeredByHealthWorkouts: [WorkoutDeltaRecord] = [],
+        emitWebhooks: Bool = true
+    ) async {
+        guard isHevyConnected, features.strength else { return }
+        let prior = hevySyncInFlight
+        let next = Task { @MainActor [weak self] in
+            await prior?.value
+            guard let self, !Task.isCancelled else { return }
+            await self.performHevySync(
+                syncRoutines: syncRoutines,
+                syncWorkouts: syncWorkouts,
+                triggeredByHealthWorkouts: triggeredByHealthWorkouts,
+                emitWebhooks: emitWebhooks
+            )
+        }
+        hevySyncInFlight = next
+        await next.value
+    }
+
+    private func performHevySync(
+        syncRoutines: Bool,
+        syncWorkouts: Bool,
+        triggeredByHealthWorkouts: [WorkoutDeltaRecord],
+        emitWebhooks: Bool
     ) async {
         guard isHevyConnected, features.strength else { return }
         guard let keyData = try? keychain.data(forAccount: Self.hevyAPIKeyAccount),
@@ -868,173 +931,218 @@ final class BallastAppState {
             return
         }
 
-        if let prior = hevySyncInFlight {
-            await prior.value
-        }
+        isHevySyncing = true
+        hevyError = nil
+        defer { isHevySyncing = false }
 
-        let work = Task { @MainActor [weak self] in
-            guard let self else { return }
-            self.isHevySyncing = true
-            self.hevyError = nil
-            defer { self.isHevySyncing = false }
+        let store = containerStore
+        let client = hevyClient
+        let entriesSnapshot = training.entries
+        let librarySnapshot = training.strengthLibrary
 
-            let store = self.containerStore
-            let client = self.hevyClient
-            let entriesSnapshot = self.training.entries
-            let librarySnapshot = self.training.strengthLibrary
-            let priorWorkoutIDs = Set(self.hevyWorkouts.map(\.id))
+        let initialState = await Task.detached(priority: .utility) {
+            (try? store.loadHevyState()) ?? HevySyncState()
+        }.value
+        var state = initialState
 
-            do {
-                var state = await Task.detached(priority: .utility) {
-                    (try? store.loadHevyState()) ?? HevySyncState()
-                }.value
+        do {
+            var routineSummary: String?
+            if syncRoutines {
+                let report = try await client.syncPlannedRoutines(
+                    apiKey: apiKey,
+                    entries: entriesSnapshot,
+                    library: librarySnapshot,
+                    state: &state
+                )
+                let touched = report.createdCount + report.updatedCount
+                if touched > 0 {
+                    routineSummary = "\(touched) routines synced"
+                }
+            }
 
-                var routineSummary: String?
-                if syncRoutines {
-                    let report = try await client.syncPlannedRoutines(
-                        apiKey: apiKey,
-                        entries: entriesSnapshot,
-                        library: librarySnapshot,
-                        state: &state
+            var newlyUpserted: [HevyWorkoutRecord] = []
+            let hadPriorCursor = !(state.lastEventCursor?.isEmpty ?? true)
+            if syncWorkouts {
+                let firstDelta = try await client.syncWorkouts(apiKey: apiKey, state: &state)
+                var upsertedMap = Dictionary(firstDelta.upserted.map { ($0.id, $0) }, uniquingKeysWith: { _, b in b })
+                var deletedSet = Set(firstDelta.deletedIDs)
+
+                // If Apple Health woke us for a brand-new strength workout not yet visible in Hevy Cloud, retry once after 4s.
+                if !triggeredByHealthWorkouts.isEmpty {
+                    let matchedFirst = HevyClient.matchToHealthWorkouts(
+                        hevyWorkouts: Array(upsertedMap.values),
+                        healthWorkouts: triggeredByHealthWorkouts
                     )
-                    let touched = report.createdCount + report.updatedCount
-                    if touched > 0 {
-                        routineSummary = "\(touched) routines synced"
+                    if matchedFirst.isEmpty {
+                        try? await Task.sleep(for: .seconds(4))
+                        guard !Task.isCancelled, isHevyConnected else { return }
+                        if let retryDelta = try? await client.syncWorkouts(apiKey: apiKey, state: &state) {
+                            for w in retryDelta.upserted { upsertedMap[w.id] = w }
+                            for id in retryDelta.deletedIDs { deletedSet.insert(id) }
+                        }
                     }
                 }
 
-                var newlyUpserted: [HevyWorkoutRecord] = []
-                let hadPriorCursor = !(state.lastEventCursor?.isEmpty ?? true)
-                if syncWorkouts {
-                    let firstDelta = try await client.syncWorkouts(apiKey: apiKey, state: &state)
-                    var upsertedMap = Dictionary(firstDelta.upserted.map { ($0.id, $0) }, uniquingKeysWith: { _, b in b })
-                    var deletedSet = Set(firstDelta.deletedIDs)
+                guard !Task.isCancelled, isHevyConnected else { return }
 
-                    // If Apple Health woke us for a brand-new strength workout not yet visible in Hevy Cloud, retry once after 4s.
-                    if !triggeredByHealthWorkouts.isEmpty {
-                        let matchedFirst = HevyClient.matchToHealthWorkouts(
-                            hevyWorkouts: Array(upsertedMap.values),
-                            healthWorkouts: triggeredByHealthWorkouts
-                        )
-                        if matchedFirst.isEmpty {
-                            try? await Task.sleep(for: .seconds(4))
-                            if let retryDelta = try? await client.syncWorkouts(apiKey: apiKey, state: &state) {
-                                for w in retryDelta.upserted { upsertedMap[w.id] = w }
-                                for id in retryDelta.deletedIDs { deletedSet.insert(id) }
-                            }
-                        }
+                let upsertedList = Array(upsertedMap.values)
+                let deletedList = Array(deletedSet)
+
+                // Load existing cached workouts & Health workouts from disk for accurate deduplication and 1:1 matching.
+                let allHealth = await Task.detached(priority: .utility) {
+                    (try? store.loadWorkouts(since: Calendar.current.date(byAdding: .day, value: -180, to: Date()), activityType: nil, limit: nil)) ?? []
+                }.value
+                let existingCached = await Task.detached(priority: .utility) {
+                    (try? store.loadHevyWorkouts(since: nil, limit: nil)) ?? []
+                }.value
+
+                let diskPriorIDs = Set(existingCached.map(\.id))
+                // Never emit webhooks on initial historical backfill when first connecting Hevy.
+                newlyUpserted = upsertedList.filter { workout in
+                    !diskPriorIDs.contains(workout.id) && hadPriorCursor
+                }
+
+                var mergedByID = Dictionary(existingCached.map { ($0.id, $0) }, uniquingKeysWith: { _, b in b })
+                for id in deletedList { mergedByID.removeValue(forKey: id) }
+                for w in upsertedList { mergedByID[w.id] = w }
+
+                let allCandidates = Array(mergedByID.values)
+                let healthMatches = HevyClient.matchToHealthWorkouts(hevyWorkouts: allCandidates, healthWorkouts: allHealth)
+                var healthIDByHevyID: [String: UUID] = [:]
+                for (hid, hw) in healthMatches { healthIDByHevyID[hw.id] = hid }
+
+                // Reverse map Hevy routineId -> Ballast slot UUID for exact routine-based session linking.
+                var slotIDByRoutineID: [String: UUID] = [:]
+                for (slotStr, routineID) in state.routineIDBySlot {
+                    if let slotUUID = UUID(uuidString: slotStr) {
+                        slotIDByRoutineID[routineID] = slotUUID
                     }
+                }
 
-                    let upsertedList = Array(upsertedMap.values)
-                    let deletedList = Array(deletedSet)
-                    // Never backfill historical workouts into post-workout webhooks on initial Hevy connect.
-                    let recentCutoff = Date().addingTimeInterval(-3 * 3600)
-                    newlyUpserted = upsertedList.filter { workout in
-                        !priorWorkoutIDs.contains(workout.id) && (hadPriorCursor || workout.endTime >= recentCutoff)
+                var autoLinkActions: [TrainingAction] = []
+                var usedEntryIDs = Set<UUID>()
+                var enrichedFinishes: [WorkoutFinish] = []
+                let healthByID = Dictionary(allHealth.map { ($0.externalUUID, $0) }, uniquingKeysWith: { a, _ in a })
+                let entriesByID = Dictionary(entriesSnapshot.map { ($0.id, $0) }, uniquingKeysWith: { a, _ in a })
+
+                for id in deletedList {
+                    try? await Task.detached(priority: .utility) { try store.deleteHevyWorkout(id: id) }.value
+                    if let oldHealth = state.healthLinkByHevyID.removeValue(forKey: id) {
+                        state.workoutLinkByHealthID.removeValue(forKey: oldHealth)
                     }
+                }
 
-                    // Persist Hevy deltas and perform 1:1 Apple Health + planned-session matching off-main.
-                    let allHealth = await Task.detached(priority: .utility) {
-                        (try? store.loadWorkouts(since: Calendar.current.date(byAdding: .day, value: -180, to: Date()), activityType: nil, limit: nil)) ?? []
-                    }.value
-                    let existingCached = await Task.detached(priority: .utility) {
-                        (try? store.loadHevyWorkouts(since: nil, limit: 200)) ?? []
-                    }.value
-
-                    var mergedByID = Dictionary(existingCached.map { ($0.id, $0) }, uniquingKeysWith: { _, b in b })
-                    for id in deletedList { mergedByID.removeValue(forKey: id) }
-                    for w in upsertedList { mergedByID[w.id] = w }
-
-                    let allCandidates = Array(mergedByID.values)
-                    let healthMatches = HevyClient.matchToHealthWorkouts(hevyWorkouts: allCandidates, healthWorkouts: allHealth)
-                    var healthIDByHevyID: [String: UUID] = [:]
-                    for (hid, hw) in healthMatches { healthIDByHevyID[hw.id] = hid }
-
-                    var autoLinkActions: [TrainingAction] = []
-                    var usedEntryIDs = Set<UUID>()
-                    var enrichedFinishes: [WorkoutFinish] = []
-                    let healthByID = Dictionary(allHealth.map { ($0.externalUUID, $0) }, uniquingKeysWith: { a, _ in a })
-
-                    for id in deletedList {
-                        try? await Task.detached(priority: .utility) { try store.deleteHevyWorkout(id: id) }.value
-                        if let oldHealth = state.healthLinkByHevyID.removeValue(forKey: id) {
-                            state.workoutLinkByHealthID.removeValue(forKey: oldHealth)
-                        }
+                for var record in allCandidates {
+                    let beforeHealth = record.linkedHealthWorkoutID
+                    let beforeSession = record.linkedSessionID
+                    if let hid = healthIDByHevyID[record.id] {
+                        record.linkedHealthWorkoutID = hid
+                        state.workoutLinkByHealthID[hid.uuidString] = record.id
+                        state.healthLinkByHevyID[record.id] = hid.uuidString
                     }
-
-                    for var record in allCandidates {
-                        let beforeHealth = record.linkedHealthWorkoutID
-                        let beforeSession = record.linkedSessionID
-                        if let hid = healthIDByHevyID[record.id] {
-                            record.linkedHealthWorkoutID = hid
-                            state.workoutLinkByHealthID[hid.uuidString] = record.id
-                            state.healthLinkByHevyID[record.id] = hid.uuidString
-                        }
-                        if record.linkedSessionID == nil {
+                    if record.linkedSessionID == nil {
+                        // 1. Prefer exact routineId -> planned Ballast slot match (works even when lifted on another day).
+                        if let rid = record.routineId,
+                           let targetSlotID = slotIDByRoutineID[rid],
+                           let matchingEntry = entriesByID[targetSlotID],
+                           matchingEntry.status == .planned,
+                           !usedEntryIDs.contains(matchingEntry.id) {
+                            record.linkedSessionID = matchingEntry.id
+                            usedEntryIDs.insert(matchingEntry.id)
+                        } else {
+                            // 2. Fallback to same-day planned strength slot.
                             let workoutDay = BulkheadHealthCodec.dayString(from: record.startTime)
                             if let matchingEntry = entriesSnapshot.first(where: {
                                 $0.slot.isStrength && $0.slot.day == workoutDay && $0.status == .planned && !usedEntryIDs.contains($0.id)
                             }) {
                                 record.linkedSessionID = matchingEntry.id
                                 usedEntryIDs.insert(matchingEntry.id)
-                                if let hid = record.linkedHealthWorkoutID {
-                                    autoLinkActions.append(.link(matchingEntry.id, workoutID: hid))
-                                }
-                            }
-                        }
-                        let shouldSave = upsertedMap[record.id] != nil
-                            || record.linkedHealthWorkoutID != beforeHealth
-                            || record.linkedSessionID != beforeSession
-                        if shouldSave {
-                            let toPersist = record
-                            try? await Task.detached(priority: .utility) { try store.saveHevyWorkout(toPersist) }.value
-                        }
-                        if newlyUpserted.contains(where: { $0.id == record.id }) {
-                            if let hid = record.linkedHealthWorkoutID, let hk = healthByID[hid], let finish = WorkoutFinish(hk, hevy: record) {
-                                enrichedFinishes.append(finish)
-                            } else if let finish = WorkoutFinish.from(hevy: record) {
-                                enrichedFinishes.append(finish)
                             }
                         }
                     }
-
-                    state.totalWorkoutsSynced = allCandidates.count
-                    let stateToSave = state
-                    try? await Task.detached(priority: .utility) { try store.saveHevyState(stateToSave) }.value
-
-                    self.hevyState = state
-                    await self.loadCachedHevyData()
-
-                    if !autoLinkActions.isEmpty {
-                        try? await self.inboxProcessor.save(autoLinkActions, baseRevision: self.training.revision, library: nil, pinNew: false)
-                        await self.readTraining()
+                    // Link planned TrainingEntry whenever both sessionID and Apple Health workoutID exist and entry isn't linked yet.
+                    if let sid = record.linkedSessionID,
+                       let hid = record.linkedHealthWorkoutID,
+                       let entry = entriesByID[sid],
+                       entry.status == .planned,
+                       entry.workoutID == nil {
+                        autoLinkActions.append(.link(sid, workoutID: hid))
                     }
-                    if !enrichedFinishes.isEmpty {
-                        await self.emitWorkoutFinishes(enrichedFinishes)
+
+                    let shouldSave = upsertedMap[record.id] != nil
+                        || record.linkedHealthWorkoutID != beforeHealth
+                        || record.linkedSessionID != beforeSession
+                    if shouldSave {
+                        let toPersist = record
+                        try? await Task.detached(priority: .utility) { try store.saveHevyWorkout(toPersist) }.value
                     }
-                } else {
-                    let stateToSave = state
-                    try? await Task.detached(priority: .utility) { try store.saveHevyState(stateToSave) }.value
-                    self.hevyState = state
+                    // Only emit a webhook here if we have a matched Health workout (HealthDeltaSyncEngine handles live Health wakes).
+                    if emitWebhooks,
+                       newlyUpserted.contains(where: { $0.id == record.id }),
+                       let hid = record.linkedHealthWorkoutID,
+                       let hk = healthByID[hid],
+                       let finish = WorkoutFinish(hk, hevy: record) {
+                        enrichedFinishes.append(finish)
+                    }
                 }
 
-                let workoutNote = newlyUpserted.isEmpty ? nil : "\(newlyUpserted.count) new workouts"
-                let parts = [routineSummary, workoutNote].compactMap { $0 }
-                self.hevyStatusMessage = parts.isEmpty ? "Up to date with Hevy" : "Hevy: " + parts.joined(separator: " · ")
-                self.syncFeedbackTick += 1
-            } catch {
-                self.hevyError = error.localizedDescription
+                state.totalWorkoutsSynced = allCandidates.count
+                let stateToSave = state
+                try? await Task.detached(priority: .utility) { try store.saveHevyState(stateToSave) }.value
+
+                hevyState = state
+                await loadCachedHevyData()
+
+                if !autoLinkActions.isEmpty {
+                    do {
+                        try await inboxProcessor.save(autoLinkActions, baseRevision: training.revision, library: nil, pinNew: false)
+                    } catch {
+                        await readTraining()
+                        try? await inboxProcessor.save(autoLinkActions, baseRevision: training.revision, library: nil, pinNew: false)
+                    }
+                    await readTraining()
+                }
+                if !enrichedFinishes.isEmpty {
+                    await emitWorkoutFinishes(enrichedFinishes)
+                }
+            } else {
+                let stateToSave = state
+                try? await Task.detached(priority: .utility) { try store.saveHevyState(stateToSave) }.value
+                hevyState = state
             }
+
+            let workoutNote = newlyUpserted.isEmpty ? nil : "\(newlyUpserted.count) new workouts"
+            let parts = [routineSummary, workoutNote].compactMap { $0 }
+            hevyStatusMessage = parts.isEmpty ? "Up to date with Hevy" : "Hevy: " + parts.joined(separator: " · ")
+            syncFeedbackTick += 1
+        } catch {
+            // Persist any partial state mutations (e.g., created Ballast folder or earlier routines) so retries never duplicate them.
+            if state != initialState, isHevyConnected {
+                let partialState = state
+                try? await Task.detached(priority: .utility) { try store.saveHevyState(partialState) }.value
+                hevyState = partialState
+            }
+            hevyError = error.localizedDescription
         }
-        hevySyncInFlight = work
-        await work.value
     }
 
     /// Removes a workout from Ballast's local history cache, deletes its Ballast supplement/Hevy cache,
-    /// and unlinks any planned TrainingEntry cleanly. (External Apple Health records can be removed in the Health app.)
+    /// cleans stale Hevy link maps, and unlinks any planned TrainingEntry.
     func deleteWorkoutFromBallast(healthWorkoutID: UUID? = nil, hevyWorkoutID: String? = nil) async {
         let store = containerStore
         let resolvedHevyID = hevyWorkoutID ?? healthWorkoutID.flatMap { hevyWorkout(forHealthID: $0)?.id }
+        var updatedState = hevyState
+        var stateChanged = false
+        if let hid = healthWorkoutID {
+            if updatedState.workoutLinkByHealthID.removeValue(forKey: hid.uuidString) != nil { stateChanged = true }
+        }
+        if let hevyID = resolvedHevyID {
+            if let mappedHealth = updatedState.healthLinkByHevyID.removeValue(forKey: hevyID) {
+                updatedState.workoutLinkByHealthID.removeValue(forKey: mappedHealth)
+                stateChanged = true
+            }
+        }
+        let stateToSave = stateChanged ? updatedState : nil
         await Task.detached(priority: .utility) {
             if let hid = healthWorkoutID {
                 _ = try? store.deleteWorkouts(matchingIDs: [hid])
@@ -1043,7 +1151,11 @@ final class BallastAppState {
             if let hevyID = resolvedHevyID {
                 try? store.deleteHevyWorkout(id: hevyID)
             }
+            if let stateToSave {
+                try? store.saveHevyState(stateToSave)
+            }
         }.value
+        if let stateToSave { hevyState = stateToSave }
         if let hid = healthWorkoutID {
             recentWorkouts.removeAll { $0.externalUUID == hid }
             workoutSupplements.removeValue(forKey: hid)

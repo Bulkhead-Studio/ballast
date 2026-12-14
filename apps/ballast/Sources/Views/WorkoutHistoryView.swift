@@ -18,7 +18,7 @@ struct WorkoutHistoryView: View {
         var id: String { rawValue }
     }
 
-    struct HistoryItem: Identifiable, Hashable {
+    struct HistoryItem: Identifiable {
         let id: String
         let start: Date
         let end: Date
@@ -35,11 +35,12 @@ struct WorkoutHistoryView: View {
     @State private var filter: Filter = .all
     @State private var selectedItem: HistoryItem?
     @State private var pendingDelete: HistoryItem?
+    @State private var loadedHealthWorkouts: [WorkoutDeltaRecord]?
 
     private var items: [HistoryItem] {
         var result: [HistoryItem] = []
         var consumedHevyIDs = Set<String>()
-        let healthWorkouts = state.recentWorkouts.filter(state.features.includes)
+        let healthWorkouts = (loadedHealthWorkouts ?? state.recentWorkouts).filter(state.features.includes)
 
         for workout in healthWorkouts {
             let isStrength = WorkoutActivityCatalog.isStrength(workout.activityType)
@@ -143,8 +144,12 @@ struct WorkoutHistoryView: View {
                     if state.isHevyConnected {
                         await state.syncHevyNow(syncRoutines: false, syncWorkouts: true)
                     }
+                    loadedHealthWorkouts = await state.loadHealthWorkoutsForHistory(limit: 120)
                 }
             }
+        }
+        .task(id: state.reportRevision) {
+            loadedHealthWorkouts = await state.loadHealthWorkoutsForHistory(limit: 120)
         }
         .background(BallastTheme.canvas(for: scheme))
         .navigationTitle("Workout History")
@@ -153,7 +158,10 @@ struct WorkoutHistoryView: View {
             if state.isHevyConnected {
                 ToolbarItem(placement: .topBarTrailing) {
                     Button("Sync Hevy", systemImage: "arrow.clockwise") {
-                        Task { await state.syncHevyNow(syncRoutines: false, syncWorkouts: true) }
+                        Task {
+                            await state.syncHevyNow(syncRoutines: false, syncWorkouts: true)
+                            loadedHealthWorkouts = await state.loadHealthWorkoutsForHistory(limit: 120)
+                        }
                     }
                     .symbolEffect(.rotate, isActive: state.isHevySyncing)
                     .disabled(state.isHevySyncing)
@@ -162,8 +170,7 @@ struct WorkoutHistoryView: View {
         }
         .sheet(item: $selectedItem) { item in
             WorkoutHistoryDetailSheet(state: state, item: item) {
-                selectedItem = nil
-                pendingDelete = item
+                loadedHealthWorkouts?.removeAll { $0.externalUUID == item.healthWorkout?.externalUUID }
             }
         }
         .confirmationDialog(
@@ -178,6 +185,7 @@ struct WorkoutHistoryView: View {
                         healthWorkoutID: item.healthWorkout?.externalUUID,
                         hevyWorkoutID: item.hevyWorkout?.id
                     )
+                    loadedHealthWorkouts?.removeAll { $0.externalUUID == item.healthWorkout?.externalUUID }
                 }
             }
         } message: { item in
@@ -313,10 +321,11 @@ struct WorkoutHistoryView: View {
 struct WorkoutHistoryDetailSheet: View {
     @Bindable var state: BallastAppState
     let item: WorkoutHistoryView.HistoryItem
-    let onRequestDelete: () -> Void
+    let onDidDelete: () -> Void
     @Environment(\.dismiss) private var dismiss
     @Environment(\.colorScheme) private var scheme
     @State private var editingNotes = false
+    @State private var confirmDelete = false
 
     var body: some View {
         NavigationStack {
@@ -339,7 +348,7 @@ struct WorkoutHistoryDetailSheet: View {
                     }
 
                     Button(role: .destructive) {
-                        onRequestDelete()
+                        confirmDelete = true
                     } label: {
                         Label("Remove from Ballast History", systemImage: "trash")
                             .font(.subheadline.weight(.semibold))
@@ -357,6 +366,28 @@ struct WorkoutHistoryDetailSheet: View {
             .toolbar {
                 ToolbarItem(placement: .confirmationAction) {
                     Button("Done") { dismiss() }
+                }
+            }
+            .confirmationDialog(
+                "Remove workout from Ballast?",
+                isPresented: $confirmDelete,
+                titleVisibility: .visible
+            ) {
+                Button("Remove from Ballast", role: .destructive) {
+                    Task {
+                        await state.deleteWorkoutFromBallast(
+                            healthWorkoutID: item.healthWorkout?.externalUUID,
+                            hevyWorkoutID: item.hevyWorkout?.id
+                        )
+                        onDidDelete()
+                        dismiss()
+                    }
+                }
+            } message: {
+                if item.healthWorkout != nil {
+                    Text("Removes this workout from Ballast’s history and unlinks it from your plan. To delete the original record in Apple Health, open the Health app.")
+                } else {
+                    Text("Removes this synced Hevy workout from Ballast’s local history.")
                 }
             }
             .sheet(isPresented: $editingNotes) {
@@ -432,7 +463,7 @@ struct WorkoutHistoryDetailSheet: View {
                         Text(exercise.title)
                             .font(.subheadline.weight(.bold))
                         Spacer()
-                        if let best = exercise.bestEstimated1RMKg {
+                        if let best = exercise.best1RMKg {
                             Text("e1RM \(Int(best.rounded())) kg")
                                 .font(.caption2.weight(.semibold).monospacedDigit())
                                 .foregroundStyle(BallastTheme.seafoam(for: scheme))

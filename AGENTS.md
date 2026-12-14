@@ -1,6 +1,6 @@
 # Ballast
 
-[Ballast](apps/ballast/README.md) owns strength training, running, recovery, nutrition, and smart scales on iPhone, with a Watch companion and nutrition widget. [Ballast MCP](tools/ballast-mcp/README.md) provides one tool implementation for the embedded assistant and Mac clients. Shared logic lives in [packages/](packages/) and deployment scripts in [Drydock](infra/drydock/README.md).
+[Ballast](apps/ballast/README.md) owns strength planning (with Hevy sync), running (via Apple WorkoutKit), recovery, nutrition, and smart scales on iPhone, plus a nutrition widget. [Ballast MCP](tools/ballast-mcp/README.md) provides one tool implementation for the embedded assistant and Mac clients. Shared logic lives in [packages/](packages/) and deployment scripts in [Drydock](infra/drydock/README.md).
 
 ## Commands
 

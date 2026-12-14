@@ -228,3 +228,22 @@ private struct AnimatedExercise: UIViewRepresentable {
     }
     func updateUIView(_ view: UIView, context: Context) {}
 }
+
+extension SetPerformance {
+    func label(_ exercise: StrengthExercise, _ library: StrengthLibrary) -> String {
+        var parts = segments.map { segment in
+            var text = segment.side.map { $0 == .left ? "L " : "R " } ?? ""
+            if let amount = segment.load { text += exercise.weight(amount, library) + " × " }
+            text += "\(segment.count)" + (exercise.seconds == nil ? " reps" : " sec")
+            if segment.partials > 0 { text += " + \(segment.partials) partial" }
+            if segment.misses > 0 { text += " · \(segment.misses) missed" }
+            return text
+        }
+        switch effort {
+        case .rir(let n): parts.append("\(n.formatted()) RIR")
+        case .rpe(let n): parts.append("RPE \(n.formatted())")
+        case nil: break
+        }
+        return parts.joined(separator: " · ")
+    }
+}

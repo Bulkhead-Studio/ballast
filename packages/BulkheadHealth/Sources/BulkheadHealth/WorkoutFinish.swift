@@ -48,7 +48,7 @@ public struct WorkoutFinish: Codable, Equatable, Sendable, Identifiable {
             sport: kind,
             sessionID: hevy?.linkedSessionID ?? workout.trainingPlanID,
             hevyWorkoutID: hevy?.id,
-            title: hevy?.title ?? workout.workoutPlanName,
+            title: hevy?.title ?? workout.brandName,
             workingSets: hevy?.workingSetCount,
             tonnageKg: hevy.map { ($0.totalTonnageKg * 10.0).rounded() / 10.0 }
         )

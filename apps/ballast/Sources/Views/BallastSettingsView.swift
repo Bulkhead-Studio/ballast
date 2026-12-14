@@ -208,6 +208,7 @@ struct BallastSettingsView: View {
             }
             .sheet(isPresented: $showNutritionSettings, onDismiss: {
                 NutritionRuntime.reconcile()
+                Task { await NutritionRuntime.refreshReminders() }
             }) {
                 if let session = NutritionRuntime.shared.session {
                     NutritionSettingsSheet()

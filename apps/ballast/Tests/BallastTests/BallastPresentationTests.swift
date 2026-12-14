@@ -190,7 +190,7 @@ import BulkheadHealth
     var benchTop = try #require(StrengthLibrary().variant("bench.bar")?.prescription())
     benchTop.sets = 3
     benchTop.load = 90
-    benchTop.warmups = [StrengthWarmup(count: 8, load: 20), StrengthWarmup(count: 5, load: 60)]
+    benchTop.warmups = [WarmupSet(count: 8, load: 20), WarmupSet(count: 5, load: 60)]
     var benchBackoff = try #require(StrengthLibrary().variant("bench.bar")?.prescription())
     benchBackoff.sets = 1
     benchBackoff.minReps = 10

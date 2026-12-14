@@ -164,9 +164,16 @@ extension BallastMCPServer {
                 programID: programID
             )
             output["muscle_volume"] = try wire(volume)
+            let programSessionIDs: Set<UUID>? = programID.map { pid in
+                Set(calendar.entries.filter { $0.slot.programID == pid }.map(\.id))
+            }
             let rangeHevy = allHevy.filter { workout in
                 let day = BulkheadHealthCodec.dayString(from: workout.startTime)
-                return day >= fromDay && day <= throughDay
+                guard day >= fromDay && day <= throughDay else { return false }
+                if let programSessionIDs {
+                    guard let sid = workout.linkedSessionID, programSessionIDs.contains(sid) else { return false }
+                }
+                return true
             }
             if !rangeHevy.isEmpty {
                 output["hevy_workouts"] = try wire(Array(rangeHevy.prefix(25)))
@@ -252,11 +259,11 @@ extension BallastMCPServer {
                     if let matchedVariant { item["variant_id"] = .string(matchedVariant.id) }
                     if let sid = workout.linkedSessionID { item["session_id"] = .string(sid.uuidString) }
                     if let hid = workout.linkedHealthWorkoutID { item["execution_id"] = .string(hid.uuidString) }
-                    if let w = set.weightKg { item["weight_kg"] = .number(w) }
+                    if let w = set.weightKg { item["weight_kg"] = .double(w) }
                     if let r = set.reps { item["reps"] = .int(r) }
                     if let d = set.durationSeconds { item["duration_seconds"] = .int(d) }
-                    if let rpe = set.rpe { item["rpe"] = .number(rpe) }
-                    if let e1rm = set.estimated1RMKg { item["estimated_1rm_kg"] = .number((e1rm * 10.0).rounded() / 10.0) }
+                    if let rpe = set.rpe { item["rpe"] = .double(rpe) }
+                    if let e1rm = set.estimated1RMKg { item["estimated_1rm_kg"] = .double((e1rm * 10.0).rounded() / 10.0) }
                     results.append(.object(item))
                 }
             }

@@ -390,7 +390,7 @@ public actor BallastMCPServer {
         }
         let shareStrength = grant.allows(.strengthRead) && config.scopes.strength && (features?.strength ?? true)
         var hevyByWorkoutID: [UUID: HevyWorkoutRecord] = [:]
-        if shareStrength {
+        if shareStrength && matches.contains(where: { WorkoutActivityCatalog.isStrength($0.activityType) }) {
             let allHevy = (try? router.hevyWorkouts(since: nil, limit: nil)) ?? []
             for workout in allHevy {
                 if let hid = workout.linkedHealthWorkoutID {

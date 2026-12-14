@@ -873,14 +873,26 @@ public final class CoordinatedContainerFileStore: HealthContainerStore, @uncheck
         return value.isEmpty ? "workout" : value
     }
 
+    private static func filenameMatchesHevyID(_ file: URL, safeID: String) -> Bool {
+        let stem = file.deletingPathExtension().lastPathComponent
+        guard stem.count > 11, let underscore = stem.firstIndex(of: "_") else { return false }
+        let suffix = stem[stem.index(after: underscore)...]
+        return suffix == safeID
+    }
+
     public func saveHevyWorkout(_ workout: HevyWorkoutRecord) throws {
         let dir = directoryURL(BulkheadContainerLayout.hevyWorkoutsDirectory)
         let targetName = Self.hevyWorkoutFilename(for: workout)
         let targetURL = dir.appendingPathComponent(targetName)
-        let suffix = "_\(Self.sanitizeHevyID(workout.id)).json"
+        let safeID = Self.sanitizeHevyID(workout.id)
+        let decoder = BulkheadHealthCodec.makeDecoder()
         if let existing = try? listJSONFiles(in: dir) {
-            for file in existing where file.lastPathComponent != targetName && file.lastPathComponent.hasSuffix(suffix) {
-                try? deleteFile(at: file)
+            for file in existing where file.lastPathComponent != targetName && Self.filenameMatchesHevyID(file, safeID: safeID) {
+                if let data = try? readData(from: file),
+                   let record = try? decoder.decode(HevyWorkoutRecord.self, from: data),
+                   record.id == workout.id {
+                    try? deleteFile(at: file)
+                }
             }
         }
         try writeJSON(workout, to: targetURL)
@@ -901,10 +913,10 @@ public final class CoordinatedContainerFileStore: HealthContainerStore, @uncheck
 
     public func loadHevyWorkout(id: String) throws -> HevyWorkoutRecord? {
         let dir = directoryURL(BulkheadContainerLayout.hevyWorkoutsDirectory)
-        let suffix = "_\(Self.sanitizeHevyID(id)).json"
+        let safeID = Self.sanitizeHevyID(id)
         let files = try listJSONFiles(in: dir)
         let decoder = BulkheadHealthCodec.makeDecoder()
-        for file in files where file.lastPathComponent.hasSuffix(suffix) {
+        for file in files where Self.filenameMatchesHevyID(file, safeID: safeID) {
             if let data = try readData(from: file),
                let record = try? decoder.decode(HevyWorkoutRecord.self, from: data),
                record.id == id {
@@ -920,16 +932,16 @@ public final class CoordinatedContainerFileStore: HealthContainerStore, @uncheck
 
     public func deleteHevyWorkout(id: String) throws {
         let dir = directoryURL(BulkheadContainerLayout.hevyWorkoutsDirectory)
-        let suffix = "_\(Self.sanitizeHevyID(id)).json"
+        let safeID = Self.sanitizeHevyID(id)
         let decoder = BulkheadHealthCodec.makeDecoder()
         for file in try listJSONFiles(in: dir) {
-            if file.lastPathComponent.hasSuffix(suffix) {
-                try deleteFile(at: file)
-                continue
-            }
+            let candidate = Self.filenameMatchesHevyID(file, safeID: safeID)
             if let data = try readData(from: file),
-               let record = try? decoder.decode(HevyWorkoutRecord.self, from: data),
-               record.id == id {
+               let record = try? decoder.decode(HevyWorkoutRecord.self, from: data) {
+                if record.id == id {
+                    try deleteFile(at: file)
+                }
+            } else if candidate {
                 try deleteFile(at: file)
             }
         }

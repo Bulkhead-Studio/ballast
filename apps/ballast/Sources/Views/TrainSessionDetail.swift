@@ -18,8 +18,6 @@ struct TrainSessionDetail: View {
     @State private var copying: TrainingSlot?
     @State private var target: TrainTarget?
     @State private var removalRevision: Int?
-    @State private var previewPlan: WorkoutPlan?
-    @State private var showingWorkoutPreview = false
     @State private var busy = false
     @State private var failure: String?
 
@@ -75,7 +73,6 @@ struct TrainSessionDetail: View {
             }
         }
         .disabled(busy)
-        .optionalWorkoutPreview(previewPlan, isPresented: $showingWorkoutPreview)
         .sheet(isPresented: $moving) {
             if let entry { TrainReschedule(state: state, entry: entry, onSave: onSave) }
         }
@@ -274,10 +271,7 @@ struct TrainSessionDetail: View {
 
         if let plan {
             Section {
-                Button {
-                    previewPlan = plan
-                    showingWorkoutPreview = true
-                } label: {
+                WorkoutPreviewButton(plan: plan) {
                     Label("Preview & Send to Apple Watch", systemImage: "applewatch.radiowaves.left.and.right")
                         .font(.headline)
                         .foregroundStyle(BallastTheme.seafoam(for: scheme))
@@ -443,21 +437,18 @@ extension TrainingEntry {
     }
 }
 
-struct OptionalWorkoutPreviewModifier: ViewModifier {
-    let plan: WorkoutPlan?
-    @Binding var isPresented: Bool
+// WHY: WorkoutKit observes the false -> true transition on an already-mounted `.workoutPreview(plan, isPresented:)`.
+struct WorkoutPreviewButton<Label: View>: View {
+    let plan: WorkoutPlan
+    @ViewBuilder let label: () -> Label
+    @State private var isPresented = false
 
-    func body(content: Content) -> some View {
-        if let plan {
-            content.workoutPreview(plan, isPresented: $isPresented)
-        } else {
-            content
+    var body: some View {
+        Button {
+            isPresented = true
+        } label: {
+            label()
         }
-    }
-}
-
-extension View {
-    func optionalWorkoutPreview(_ plan: WorkoutPlan?, isPresented: Binding<Bool>) -> some View {
-        modifier(OptionalWorkoutPreviewModifier(plan: plan, isPresented: isPresented))
+        .workoutPreview(plan, isPresented: $isPresented)
     }
 }

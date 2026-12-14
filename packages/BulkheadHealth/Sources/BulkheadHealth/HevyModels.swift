@@ -242,6 +242,8 @@ public struct HevyWorkoutRecord: Codable, Equatable, Identifiable, Sendable {
     public let createdAt: Date?
     public let routineId: String?
     public let exercises: [HevyLoggedExercise]
+    public var linkedHealthWorkoutID: UUID?
+    public var linkedSessionID: UUID?
 
     enum CodingKeys: String, CodingKey {
         case id, title, description, exercises
@@ -250,6 +252,8 @@ public struct HevyWorkoutRecord: Codable, Equatable, Identifiable, Sendable {
         case updatedAt = "updated_at"
         case createdAt = "created_at"
         case routineId = "routine_id"
+        case linkedHealthWorkoutID = "linked_health_workout_id"
+        case linkedSessionID = "linked_session_id"
     }
 
     public init(
@@ -261,7 +265,9 @@ public struct HevyWorkoutRecord: Codable, Equatable, Identifiable, Sendable {
         updatedAt: Date? = nil,
         createdAt: Date? = nil,
         routineId: String? = nil,
-        exercises: [HevyLoggedExercise]
+        exercises: [HevyLoggedExercise],
+        linkedHealthWorkoutID: UUID? = nil,
+        linkedSessionID: UUID? = nil
     ) {
         self.id = id
         self.title = title
@@ -272,6 +278,8 @@ public struct HevyWorkoutRecord: Codable, Equatable, Identifiable, Sendable {
         self.createdAt = createdAt
         self.routineId = routineId
         self.exercises = exercises
+        self.linkedHealthWorkoutID = linkedHealthWorkoutID
+        self.linkedSessionID = linkedSessionID
     }
 
     public init(from decoder: Decoder) throws {
@@ -285,6 +293,8 @@ public struct HevyWorkoutRecord: Codable, Equatable, Identifiable, Sendable {
         createdAt = try? Self.decodeDate(c, key: .createdAt)
         routineId = try c.decodeIfPresent(String.self, forKey: .routineId)
         exercises = try c.decodeIfPresent([HevyLoggedExercise].self, forKey: .exercises) ?? []
+        linkedHealthWorkoutID = try c.decodeIfPresent(UUID.self, forKey: .linkedHealthWorkoutID)
+        linkedSessionID = try c.decodeIfPresent(UUID.self, forKey: .linkedSessionID)
     }
 
     private static func decodeDate(_ c: KeyedDecodingContainer<CodingKeys>, key: CodingKeys) throws -> Date {
@@ -427,6 +437,8 @@ public struct MergedStrengthExercise: Equatable, Identifiable, Sendable {
     public let warmups: [WarmupSet]
     public let blocks: [MergedStrengthBlock]
 
+    public var name: String { primary.name }
+
     public var totalWorkingSets: Int {
         blocks.reduce(0) { $0 + $1.sets }
     }
@@ -529,27 +541,35 @@ public struct MergedStrengthExercise: Equatable, Identifiable, Sendable {
 
 public enum HevyExerciseMatcher: Sendable {
     private static let canonicalTitlesByVariant: [String: [String]] = [
+        "pushup": ["Push Up", "Push-Up"],
         "bench.bar": ["Bench Press (Barbell)", "Barbell Bench Press"],
         "bench.db": ["Bench Press (Dumbbell)", "Dumbbell Bench Press"],
         "bench.incline.db": ["Incline Bench Press (Dumbbell)", "Incline Dumbbell Bench Press"],
         "press.bar": ["Overhead Press (Barbell)", "Standing Military Press (Barbell)"],
         "press.db": ["Shoulder Press (Dumbbell)", "Seated Overhead Press (Dumbbell)"],
+        "press.stack": ["Chest Press (Machine)"],
         "squat.back": ["Squat (Barbell)", "Back Squat (Barbell)"],
         "squat.front": ["Front Squat", "Front Squat (Barbell)"],
-        "squat.split.db": ["Bulgarian Split Squat", "Split Squat (Dumbbell)"],
+        "squat.split": ["Bulgarian Split Squat", "Split Squat (Dumbbell)"],
+        "lunge": ["Reverse Lunge (Bodyweight)", "Lunge (Bodyweight)"],
+        "leg.press": ["Leg Press (Machine)"],
+        "leg.curl": ["Seated Leg Curl (Machine)", "Lying Leg Curl (Machine)"],
         "hinge.deadlift": ["Deadlift (Barbell)", "Conventional Deadlift (Barbell)"],
-        "hinge.rdl": ["Romanian Deadlift (Barbell)", "Romanian Deadlift (Dumbbell)"],
+        "hinge.rdl": ["Romanian Deadlift (Barbell)"],
+        "hinge.db": ["Romanian Deadlift (Dumbbell)"],
+        "bridge": ["Glute Bridge"],
+        "pullup": ["Pull Up", "Pull-Up", "Pull Up (Weighted)", "Chin Up", "Chin-Up"],
+        "pullup.assisted": ["Pull Up (Assisted)"],
+        "dip.assisted": ["Chest Dip (Assisted)", "Triceps Dip (Assisted)", "Chest Dip", "Triceps Dip"],
         "row.bar": ["Bent Over Row (Barbell)", "Barbell Row"],
-        "row.cable": ["Seated Cable Row - V Grip (Cable)", "Seated Row (Cable)"],
-        "row.db": ["Bent Over Row (Dumbbell)", "Dumbbell Row"],
-        "pull.pullup": ["Pull Up", "Pull-Up"],
-        "pull.chin": ["Chin Up", "Weighted Chin Up", "Chin-Up"],
-        "push.dip": ["Chest Dip", "Weighted Dip", "Triceps Dip"],
-        "push.pushup": ["Push Up", "Push-Up"],
-        "raise.lat.cable": ["Lateral Raise (Cable)"],
-        "raise.lat.db": ["Lateral Raise (Dumbbell)"],
-        "curl.db": ["Bicep Curl (Dumbbell)", "Hammer Curl (Dumbbell)"],
-        "core.lsit": ["L-Sit", "Hanging Knee Raise", "Plank"]
+        "row.db": ["Bent Over Row (Dumbbell)", "Dumbbell Row", "Single Arm Dumbbell Row"],
+        "row.stack": ["Seated Cable Row - V Grip (Cable)", "Seated Row (Cable)", "Seated Row (Machine)"],
+        "pulldown": ["Lat Pulldown (Cable)"],
+        "raise.db": ["Lateral Raise (Dumbbell)"],
+        "curl.db": ["Hammer Curl (Dumbbell)", "Bicep Curl (Dumbbell)"],
+        "extension.stack": ["Triceps Pushdown", "Triceps Rope Pushdown"],
+        "plank": ["Plank"],
+        "carry.db": ["Farmers Walk"]
     ]
 
     public static func match(
@@ -604,6 +624,53 @@ public enum HevyExerciseMatcher: Sendable {
             }
         }
         return best?.template
+    }
+
+    /// Reverse-matches a Hevy exercise title back to a Ballast LiftVariant for accurate primary/secondary anatomy.
+    public static func matchVariant(title: String, library: StrengthLibrary) -> LiftVariant? {
+        let normalizedTitle = MergedStrengthExercise.normalizeName(title)
+        guard !normalizedTitle.isEmpty else { return nil }
+        let allVariants = StrengthLibrary.standard + library.custom
+
+        for (variantID, aliases) in canonicalTitlesByVariant {
+            if aliases.contains(where: { MergedStrengthExercise.normalizeName($0) == normalizedTitle }),
+               let variant = library.variant(variantID) {
+                return variant
+            }
+        }
+
+        for variant in allVariants {
+            if MergedStrengthExercise.normalizeName(variant.name) == normalizedTitle
+                || variant.aliases.contains(where: { MergedStrengthExercise.normalizeName($0) == normalizedTitle }) {
+                return variant
+            }
+        }
+
+        let titleTokens = Set(normalizedTitle.split(separator: " ").map(String.init))
+        guard !titleTokens.isEmpty else { return nil }
+        var best: (variant: LiftVariant, score: Double)?
+        for variant in allVariants {
+            let equipToken: String = switch variant.kind {
+            case .barbell: "barbell"
+            case .dumbbell: "dumbbell"
+            case .stack: "cable"
+            case .bodyweight, .assistance: ""
+            }
+            let varNorm = MergedStrengthExercise.normalizeName(variant.name + (equipToken.isEmpty ? "" : " " + equipToken))
+            let varTokens = Set(varNorm.split(separator: " ").map(String.init))
+            let inter = titleTokens.intersection(varTokens).count
+            guard inter > 0 else { continue }
+            let union = titleTokens.union(varTokens).count
+            let score = Double(inter) / Double(union)
+            if score >= 0.55, score > (best?.score ?? 0) {
+                best = (variant, score)
+            }
+        }
+        return best?.variant
+    }
+
+    public static func muscleGroups(fromHevySlug raw: String) -> [MuscleGroup] {
+        mapHevyMuscle(raw)
     }
 
     /// Maps a Hevy muscle group slug (`upper_back`, `quadriceps`, `shoulders`, etc.) to Ballast's anatomical MuscleGroup.

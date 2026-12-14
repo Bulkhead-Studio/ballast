@@ -247,7 +247,12 @@ public actor HealthDeltaSyncEngine {
     private var isSyncing = false
     private var pendingObservers: [CheckedContinuation<Void, Never>] = []
     private var observerDidSync: (@Sendable (SyncRunOutcome) async -> Void)?
+    private var strengthEnricher: (@Sendable ([WorkoutDeltaRecord]) async -> [UUID: HevyWorkoutRecord])?
     private var waitingConnections: [CheckedContinuation<Void, Never>] = []
+
+    public func setStrengthEnricher(_ enricher: (@Sendable ([WorkoutDeltaRecord]) async -> [UUID: HevyWorkoutRecord])?) {
+        self.strengthEnricher = enricher
+    }
 
     public init(
         dataSource: any HealthKitDataSource,
@@ -353,10 +358,12 @@ public actor HealthDeltaSyncEngine {
             pendingObservers.removeAll()
             let outcome = await performSync(dailyLookbackDays: Self.defaultIncrementalBackgroundDays,
                                             preferBackgroundWebhook: true, now: Date())
-            for observer in batch { observer.resume() }
-            if pendingObservers.isEmpty, let observerDidSync {
-                Task { await observerDidSync(outcome) }
+            // Deliver observer notification BEFORE resuming HKObserverQuery completion handlers so iOS
+            // keeps the background wake alive until post-sync enrichment/UI work completes, even if coalesced.
+            if let observerDidSync {
+                await observerDidSync(outcome)
             }
+            for observer in batch { observer.resume() }
             finishSync()
         }
     }
@@ -478,9 +485,23 @@ public actor HealthDeltaSyncEngine {
         for workout in workouts {
             try checkSelection(features)
             try containerStore.saveWorkout(workout)
+        }
+        // Enrich new strength workouts from Hevy BEFORE firing workout.finished webhooks so receivers get
+        // full Hevy set counts/tonnage and iCloud already has the set log when the AI coach wakes up.
+        let newStrength = workouts.filter { WorkoutActivityCatalog.isStrength($0.activityType) }
+        let enrichedByHealthID: [UUID: HevyWorkoutRecord]
+        if features.strength, !newStrength.isEmpty, let strengthEnricher {
+            enrichedByHealthID = await strengthEnricher(newStrength)
+        } else {
+            enrichedByHealthID = [:]
+        }
+        for workout in workouts {
+            try checkSelection(features)
             // The dispatcher applies the opt-in date and deduplicates replays by execution UUID.
             // A later failure reading daily data must never strand a finish behind the anchor.
-            if let webhookDispatcher, let finish = WorkoutFinish(workout), features.allows(finish) {
+            if let webhookDispatcher,
+               let finish = WorkoutFinish(workout, hevy: enrichedByHealthID[workout.externalUUID]),
+               features.allows(finish) {
                 guard await webhookDispatcher.receive(finish, now: now) else {
                     throw WebhookError.transportFailure("Could not save workout automations. Retry sync after checking storage.")
                 }

@@ -173,7 +173,7 @@ public enum MuscleVolumeEngine: Sendable {
     public static func workoutVolume(
         hevy: HevyWorkoutRecord,
         templates: [String: HevyExerciseTemplate] = [:],
-        library: StrengthLibrary = .default
+        library: StrengthLibrary = StrengthLibrary()
     ) -> [MuscleVolumeEntry] {
         var accumulator = Accumulator()
         addHevyWorkout(hevy, templates: templates, library: library, to: &accumulator)
@@ -230,6 +230,7 @@ public enum MuscleVolumeEngine: Sendable {
                 }
                 if addedAny {
                     countedSessionIDs.insert(entry.id)
+                    countedHealthIDs.insert(lift.id)
                     if let wid = entry.workoutID { countedHealthIDs.insert(wid) }
                 }
             }

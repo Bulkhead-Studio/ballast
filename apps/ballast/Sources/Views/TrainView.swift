@@ -28,8 +28,6 @@ struct TrainView: View {
     @State private var newSlot: TrainingSlot?
     @State private var editingProgram: TrainingProgram?
     @State private var copying = false
-    @State private var previewPlan: WorkoutPlan?
-    @State private var showingWorkoutPreview = false
 
     private var hasOptions: Bool {
         !state.ownsCalendar || state.config.aiEnabled || program != nil || (!copyable.isEmpty && maxCopies > 0)
@@ -163,7 +161,6 @@ struct TrainView: View {
                     Button("Settings", systemImage: "gearshape") { state.openSettings() }
                 }
             }
-            .optionalWorkoutPreview(previewPlan, isPresented: $showingWorkoutPreview)
             .confirmationDialog("Undo the last calendar edit?", isPresented: Binding(
                 get: { undoRevision != nil }, set: { if !$0 { undoRevision = nil } }
             ), titleVisibility: .visible, presenting: undoRevision) { revision in
@@ -448,6 +445,15 @@ struct TrainView: View {
         let hevyURL = slot.isStrength ? state.hevyRoutineURL(for: slot.id) : nil
         let watchPlan = !slot.isStrength ? state.workoutPlan(for: slot) : nil
         let isOnWatch = !slot.isStrength && state.scheduledWatchPlans.contains { $0.id == entry.id }
+        let withinHevyHorizon = slot.day >= today && slot.day <= TrainWeek.shift(today, by: 7)
+        let meta = sessionMeta(
+            slot: slot,
+            mergedCount: mergedExercises.count,
+            totalSets: totalSets,
+            linkedHevy: linkedHevy,
+            hasHevyURL: hevyURL != nil,
+            isOnWatch: isOnWatch
+        )
 
         return VStack(alignment: .leading, spacing: 12) {
             Button {
@@ -473,16 +479,6 @@ struct TrainView: View {
                             }
                         }
 
-                        let meta: String = if let linkedHevy {
-                            "\(linkedHevy.workingSetCount) sets · \(Int(linkedHevy.totalTonnageKg.rounded())) kg · Logged in Hevy"
-                        } else if slot.isStrength {
-                            let exLabel = mergedExercises.count == 1 ? "1 exercise" : "\(mergedExercises.count) exercises"
-                            let statusSuffix = hevyURL != nil ? " · Hevy Ready" : ""
-                            "\(exLabel) · \(totalSets) sets\(statusSuffix)"
-                        } else {
-                            let watchSuffix = isOnWatch ? " · On Watch" : ""
-                            "\(slot.trainSummary)\(watchSuffix)"
-                        }
                         Text(meta)
                             .font(.caption)
                             .foregroundStyle(.secondary)
@@ -536,7 +532,7 @@ struct TrainView: View {
                                     .frame(maxWidth: .infinity, minHeight: 40)
                                     .background(seafoam, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
                             }
-                        } else if state.isHevyConnected {
+                        } else if state.isHevyConnected && withinHevyHorizon {
                             Button {
                                 Task { await state.syncHevyNow(syncRoutines: true, syncWorkouts: false) }
                             } label: {
@@ -561,10 +557,7 @@ struct TrainView: View {
                             .buttonStyle(.plain)
                         }
                     } else if let watchPlan {
-                        Button {
-                            previewPlan = watchPlan
-                            showingWorkoutPreview = true
-                        } label: {
+                        WorkoutPreviewButton(plan: watchPlan) {
                             Label(isOnWatch ? "Preview Watch Workout" : "Send to Apple Watch", systemImage: "applewatch")
                                 .font(.subheadline.weight(.bold))
                                 .foregroundStyle(.white)
@@ -577,6 +570,26 @@ struct TrainView: View {
             }
         }
         .ballastCard(cornerRadius: 20, padding: 15)
+    }
+
+    private func sessionMeta(
+        slot: TrainingSlot,
+        mergedCount: Int,
+        totalSets: Int,
+        linkedHevy: HevyWorkoutRecord?,
+        hasHevyURL: Bool,
+        isOnWatch: Bool
+    ) -> String {
+        if let linkedHevy {
+            return "\(linkedHevy.workingSetCount) sets · \(Int(linkedHevy.totalTonnageKg.rounded())) kg · Logged in Hevy"
+        }
+        if slot.isStrength {
+            let exLabel = mergedCount == 1 ? "1 exercise" : "\(mergedCount) exercises"
+            let statusSuffix = hasHevyURL ? " · Hevy Ready" : ""
+            return "\(exLabel) · \(totalSets) sets\(statusSuffix)"
+        }
+        let watchSuffix = isOnWatch ? " · On Watch" : ""
+        return "\(slot.trainSummary)\(watchSuffix)"
     }
 
     private func restDayCard(after dayKey: String) -> some View {

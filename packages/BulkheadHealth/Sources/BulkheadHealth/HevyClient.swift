@@ -73,11 +73,25 @@ public struct HevyClient: Sendable {
         self.transport = transport
     }
 
+    private final class NoRedirectDelegate: NSObject, URLSessionTaskDelegate, Sendable {
+        func urlSession(
+            _ session: URLSession,
+            task: URLSessionTask,
+            willPerformHTTPRedirection response: HTTPURLResponse,
+            newRequest request: URLRequest,
+            completionHandler: @escaping @Sendable (URLRequest?) -> Void
+        ) {
+            // Never forward the Hevy `api-key` header across HTTP redirects.
+            completionHandler(nil)
+        }
+    }
+
     public static let defaultTransport: HevyHTTPTransport = { request in
         let config = URLSessionConfiguration.ephemeral
         config.timeoutIntervalForRequest = 20
         config.timeoutIntervalForResource = 45
-        let session = URLSession(configuration: config)
+        let delegate = NoRedirectDelegate()
+        let session = URLSession(configuration: config, delegate: delegate, delegateQueue: nil)
         defer { session.finishTasksAndInvalidate() }
         let (data, response) = try await session.data(for: request)
         guard let http = response as? HTTPURLResponse else {
@@ -274,11 +288,13 @@ public struct HevyClient: Sendable {
                 continue
             }
 
-            if let existingRoutineID = state.routineIDBySlot[key] {
+            if let existingRoutineID = state.routineIDBySlot[key],
+               let encodedRoutineID = existingRoutineID.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed),
+               !encodedRoutineID.isEmpty, !encodedRoutineID.contains("/") {
                 // PUT /v1/routines/{routineId} omits folder_id per Hevy API v1 spec.
                 let putPayload = try buildPutRoutinePayload(from: payload)
                 do {
-                    _ = try await send(method: "PUT", path: "/routines/\(existingRoutineID)", apiKey: apiKey, body: putPayload)
+                    _ = try await send(method: "PUT", path: "/routines/\(encodedRoutineID)", apiKey: apiKey, body: putPayload)
                     state.routineDigestBySlot[key] = digest
                     updated += 1
                     syncedIDs[slot.id] = existingRoutineID
@@ -324,8 +340,11 @@ public struct HevyClient: Sendable {
         // 30s overlap cursor guarantees clock skew or eventual consistency never drops an event; upserts/deletes are idempotent.
         let nextCursor = BulkheadHealthCodec.iso8601String(from: now.addingTimeInterval(-30))
         if let since = state.lastEventCursor, !since.isEmpty {
-            let delta = try await fetchWorkoutEvents(apiKey: apiKey, since: since, maxPages: maxPages, nextCursor: nextCursor)
-            state.lastEventCursor = nextCursor
+            let (delta, reachedEnd) = try await fetchWorkoutEvents(apiKey: apiKey, since: since, maxPages: maxPages, nextCursor: nextCursor)
+            // Only advance cursor if pagination reached the last page (never silently skip older pages).
+            if reachedEnd {
+                state.lastEventCursor = nextCursor
+            }
             state.lastSyncedAt = now
             return delta
         } else {
@@ -369,7 +388,7 @@ public struct HevyClient: Sendable {
         since: String,
         maxPages: Int,
         nextCursor: String
-    ) async throws -> HevyWorkoutSyncDelta {
+    ) async throws -> (delta: HevyWorkoutSyncDelta, reachedEnd: Bool) {
         struct RawEvent: Decodable {
             let type: String
             let id: String?
@@ -383,6 +402,7 @@ public struct HevyClient: Sendable {
         var upsertedByID: [String: HevyWorkoutRecord] = [:]
         var deletedSet = Set<String>()
         var page = 1
+        var reachedEnd = true
         while page <= max(1, maxPages) {
             let data = try await send(
                 method: "GET",
@@ -415,14 +435,23 @@ public struct HevyClient: Sendable {
                     break
                 }
             }
-            if page >= (decoded.page_count ?? page) || decoded.events.isEmpty { break }
+            let totalPages = decoded.page_count ?? page
+            if page >= totalPages || decoded.events.isEmpty {
+                reachedEnd = true
+                break
+            }
+            if page == max(1, maxPages) {
+                reachedEnd = false
+                break
+            }
             page += 1
         }
-        return HevyWorkoutSyncDelta(
+        let delta = HevyWorkoutSyncDelta(
             upserted: Array(upsertedByID.values).sorted { $0.startTime > $1.startTime },
             deletedIDs: Array(deletedSet),
             nextCursor: nextCursor
         )
+        return (delta, reachedEnd)
     }
 
     // MARK: - 1:1 Apple Health Workout Matching
@@ -436,7 +465,7 @@ public struct HevyClient: Sendable {
         var pairs: [(healthID: UUID, hevy: HevyWorkoutRecord, delta: TimeInterval)] = []
 
         for hw in strengthHealth {
-            let isHevySource = hw.sourceName.lowercased().contains("hevy")
+            let isHevySource = (hw.sourceName ?? "").lowercased().contains("hevy")
             let maxDelta: TimeInterval = isHevySource ? 600 : 180
             for hevy in hevyWorkouts {
                 let delta = abs(hw.start.timeIntervalSince(hevy.startTime))
@@ -575,7 +604,7 @@ public struct HevyClient: Sendable {
                     sets.append(RoutineSetPayload(
                         type: "normal",
                         weight_kg: toKg(block.load),
-                        reps: block.seconds == nil ? block.minReps : nil,
+                        reps: (block.seconds == nil && repRange == nil) ? block.minReps : nil,
                         rep_range: repRange,
                         duration_seconds: block.seconds
                     ))
