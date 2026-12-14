@@ -27,9 +27,11 @@ final class WatchCompanionLift: NSObject, HKWorkoutSessionDelegate, HKLiveWorkou
     private var finishing = false
     private var sessionGeneration = 0
     private var lifecycleTask: Task<Void, Never>?
+    private var commandSendTask: Task<Void, Never>?
     private var debounceTask: Task<Void, Never>?
     private var restOverrideTask: Task<Void, Never>?
     private var pendingRestCommands = 0
+    private(set) var restOverrideExecution: UUID?
     private(set) var restOverrideTarget: LiftSetID?
     private(set) var restOverrideDeadline: Date?
     private(set) var hasRestOverride = false
@@ -44,7 +46,7 @@ final class WatchCompanionLift: NSObject, HKWorkoutSessionDelegate, HKLiveWorkou
 
     var effectiveRestUntil: Date? {
         guard let lift = liveLift else { return nil }
-        if hasRestOverride && restOverrideTarget == lift.targetID {
+        if hasRestOverride && restOverrideExecution == lift.execution && restOverrideTarget == lift.targetID {
             return restOverrideDeadline
         }
         return lift.restUntil
@@ -241,7 +243,9 @@ final class WatchCompanionLift: NSObject, HKWorkoutSessionDelegate, HKLiveWorkou
         debounceTask?.cancel()
         debounceTask = nil
         if hasRestOverride {
-            if lift.targetID != restOverrideTarget || lift.restUntil == restOverrideDeadline {
+            if lift.execution != restOverrideExecution || lift.targetID != restOverrideTarget {
+                clearRestOverride()
+            } else if lift.restUntil == restOverrideDeadline && (pendingRestCommands <= 1 || lift.restUntil != previousRestUntil) {
                 clearRestOverride()
             } else if lift.restUntil != previousRestUntil, pendingRestCommands > 0 {
                 pendingRestCommands -= 1
@@ -405,7 +409,7 @@ final class WatchCompanionLift: NSObject, HKWorkoutSessionDelegate, HKLiveWorkou
     func endRest() {
         guard let lift = liveLift else { return }
         WKInterfaceDevice.current().play(.click)
-        applyOptimisticRest(targetID: lift.targetID, deadline: nil)
+        applyOptimisticRest(execution: lift.execution, targetID: lift.targetID, deadline: nil)
         sendCommand(.skipRest(execution: lift.execution, targetID: lift.targetID, commandID: UUID()))
     }
 
@@ -414,11 +418,12 @@ final class WatchCompanionLift: NSObject, HKWorkoutSessionDelegate, HKLiveWorkou
         let now = Date()
         let next = current.addingTimeInterval(Double(deltaSeconds))
         let resolved: Date? = next <= now ? nil : min(next, now.addingTimeInterval(3600))
-        applyOptimisticRest(targetID: lift.targetID, deadline: resolved)
+        applyOptimisticRest(execution: lift.execution, targetID: lift.targetID, deadline: resolved)
         sendCommand(.adjustRest(execution: lift.execution, targetID: lift.targetID, deltaSeconds: deltaSeconds, commandID: UUID()))
     }
 
-    private func applyOptimisticRest(targetID: LiftSetID?, deadline: Date?) {
+    private func applyOptimisticRest(execution: UUID, targetID: LiftSetID?, deadline: Date?) {
+        restOverrideExecution = execution
         restOverrideTarget = targetID
         restOverrideDeadline = deadline
         hasRestOverride = true
@@ -434,6 +439,7 @@ final class WatchCompanionLift: NSObject, HKWorkoutSessionDelegate, HKLiveWorkou
         restOverrideTask?.cancel()
         restOverrideTask = nil
         pendingRestCommands = 0
+        restOverrideExecution = nil
         restOverrideTarget = nil
         restOverrideDeadline = nil
         hasRestOverride = false
@@ -449,16 +455,19 @@ final class WatchCompanionLift: NSObject, HKWorkoutSessionDelegate, HKLiveWorkou
     }
 
     private func sendCommand(_ packet: LiftMirrorPacket) {
-        if let session, let data = try? JSONEncoder().encode(packet), data.count < 16_384 {
-            Task { @MainActor [weak self] in
+        let previous = commandSendTask
+        commandSendTask = Task { @MainActor [weak self] in
+            await previous?.value
+            guard let self else { return }
+            if let session = self.session, let data = try? JSONEncoder().encode(packet), data.count < 16_384 {
                 do {
                     try await session.sendToRemoteWorkoutSession(data: data)
                 } catch {
-                    self?.sendViaLink?(packet)
+                    self.sendViaLink?(packet)
                 }
+            } else {
+                self.sendViaLink?(packet)
             }
-        } else {
-            sendViaLink?(packet)
         }
     }
 

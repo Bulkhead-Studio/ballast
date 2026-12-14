@@ -115,6 +115,7 @@ final class BallastAppState {
 
     // Watch plans
     private let liftLink = LiftLink()
+    private var watchPacketTask: Task<Void, Never>?
     private(set) var wrist: WatchReport?
     private(set) var isWatchAppAvailable = false
     var training = TrainingCalendar()
@@ -322,7 +323,7 @@ final class BallastAppState {
         ScaleRuntime.setEnabled(features.scale)
         liftLink.activate(
             { [weak self] data in Task { await self?.receiveWatch(data) } },
-            livePacket: { [weak self] packet in Task { await self?.handleWatchCompanionPacket(packet) } },
+            livePacket: { [weak self] packet in self?.enqueueWatchCompanionPacket(packet) },
             watchStateChange: { [weak self] in
                 guard let self else { return }
                 let available = self.liftLink.isWatchAppAvailable
@@ -337,7 +338,7 @@ final class BallastAppState {
         )
         isWatchAppAvailable = liftLink.isWatchAppAvailable
         LiftHealthRecorder.shared.onWatchCommand = { [weak self] packet in
-            Task { await self?.handleWatchCompanionPacket(packet) }
+            self?.enqueueWatchCompanionPacket(packet)
         }
         LiftHealthRecorder.shared.onNeedCompanionEnd = { [weak self] exec, finishedAt, discarded in
             self?.notifyCompanionLiftEnded(execution: exec, finishedAt: finishedAt, discarded: discarded)
@@ -857,6 +858,17 @@ final class BallastAppState {
             liftLink.sendPacket(packet)
         }
         try? publishWatch()
+    }
+
+    @discardableResult
+    func enqueueWatchCompanionPacket(_ packet: LiftMirrorPacket) -> Task<Void, Never> {
+        let previous = watchPacketTask
+        let next = Task { @MainActor [weak self] in
+            await previous?.value
+            await self?.handleWatchCompanionPacket(packet)
+        }
+        watchPacketTask = next
+        return next
     }
 
     private func handleWatchCompanionPacket(_ packet: LiftMirrorPacket) async {

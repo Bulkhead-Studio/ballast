@@ -230,6 +230,7 @@ import BulkheadHealth
     var deadlift = try #require(StrengthLibrary().variant("hinge.deadlift")?.prescription())
     deadlift.sets = 2
     deadlift.load = 120
+    deadlift.restSeconds = 90
     let slot = TrainingSlot(day: "2026-12-13", title: "L1 — Deadlift", activity: "strength_training", exercises: [deadlift])
     try await state.saveTraining([.put(slot)], baseRevision: state.training.revision)
     try await state.performLift(.init(sessionID: slot.id, revision: state.training.revision, action: .startWithHealth))
@@ -302,4 +303,38 @@ import BulkheadHealth
     let legacyJSON = #"{"execution":"00000000-0000-4000-8000-000000000001","discarded":true}"#
     let legacyOutcome = try JSONDecoder().decode(CompanionOutcome.self, from: Data(legacyJSON.utf8))
     #expect(legacyOutcome.discarded && legacyOutcome.endedAt == .distantPast)
+
+    // Back-to-back Watch commands enqueued synchronously serialize cleanly without stale revision conflicts.
+    let secondTarget = try #require(state.training.entries.first(where: { $0.id == slot.id })?.lift?.remaining.dropFirst().first)
+    let log1Task = state.enqueueWatchCompanionPacket(.logEditedSet(
+        execution: live.execution, targetID: nextTarget.id, load: 122.5, count: 5, commandID: UUID()
+    ))
+    await log1Task.value
+    let initialRest = try #require(state.training.entries.first(where: { $0.id == slot.id })?.lift?.restUntil)
+
+    state.enqueueWatchCompanionPacket(.adjustRest(
+        execution: live.execution, targetID: secondTarget.id, deltaSeconds: 15, commandID: UUID()
+    ))
+    let secondNudge = state.enqueueWatchCompanionPacket(.adjustRest(
+        execution: live.execution, targetID: secondTarget.id, deltaSeconds: 15, commandID: UUID()
+    ))
+    await secondNudge.value
+    let nudgedRest = try #require(state.training.entries.first(where: { $0.id == slot.id })?.lift?.restUntil)
+    #expect(abs(nudgedRest.timeIntervalSince(initialRest) - 30.0) < 0.01)
+
+    state.enqueueWatchCompanionPacket(.skipRest(
+        execution: live.execution, targetID: secondTarget.id, commandID: UUID()
+    ))
+    let lastTask = state.enqueueWatchCompanionPacket(.logEditedSet(
+        execution: live.execution, targetID: secondTarget.id, load: 125, count: 6, commandID: UUID()
+    ))
+    await lastTask.value
+
+    let finalLog = try #require(state.training.entries.first(where: { $0.id == slot.id })?.lift)
+    #expect(finalLog.rows.count == 2)
+    #expect(finalLog.rows[0].performance?.segments.first?.load == 122.5)
+    #expect(finalLog.rows[0].performance?.segments.first?.count == 5)
+    #expect(finalLog.rows[1].performance?.segments.first?.load == 125)
+    #expect(finalLog.rows[1].performance?.segments.first?.count == 6)
+    #expect(finalLog.restUntil == nil)
 }
