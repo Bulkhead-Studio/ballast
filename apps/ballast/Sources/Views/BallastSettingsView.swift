@@ -121,6 +121,7 @@ struct BallastSettingsView: View {
                                     .foregroundStyle(state.config.scopes.privateWebhooks && state.webhookEnabled ? BallastTheme.seafoam(for: scheme) : .secondary)
                             }
                         }
+                        .accessibilityIdentifier("settings.postWorkoutWake")
                     }
                 } header: {
                     Text("External AI (MCP & Wake)")

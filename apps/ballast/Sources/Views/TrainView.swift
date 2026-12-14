@@ -156,6 +156,7 @@ struct TrainView: View {
                                 }
                             }
                         }
+                        .accessibilityIdentifier("train.addMenu")
                     }
 
                     Button("Settings", systemImage: "gearshape") { state.openSettings() }

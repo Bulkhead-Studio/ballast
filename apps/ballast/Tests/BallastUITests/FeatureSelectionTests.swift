@@ -30,7 +30,7 @@ final class FeatureSelectionTests: XCTestCase {
         let mcp = app.switches["mcp.master"].firstMatch
         XCTAssertTrue(mcp.waitForExistence(timeout: 4))
         if mcp.value as? String == "1" { try toggle("mcp.master", on: app) }
-        let link = app.buttons["Post-Workout AI Wake"]
+        let link = app.buttons["settings.postWorkoutWake"]
         XCTAssertTrue(link.waitForExistence(timeout: 4))
         link.tap()
         try toggle("Post-Workout AI Wake", on: app)

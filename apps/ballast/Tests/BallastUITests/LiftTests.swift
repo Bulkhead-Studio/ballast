@@ -32,7 +32,7 @@ final class LiftTests: XCTestCase {
         app.launchArguments = ["-ballast.hasSeenWelcome", "YES"]
         app.launch()
         try tap(app.tabBars.buttons["Train"])
-        try tap(app.buttons["Add"])
+        try tap(app.buttons["train.addMenu"])
         try tap(app.buttons["New Strength Session"])
         let field = app.textFields["Session Name"]
         try tap(field)
@@ -115,7 +115,7 @@ final class LiftTests: XCTestCase {
         app.launch()
 
         try tap(app.tabBars.buttons["Train"])
-        try tap(app.buttons["Add"])
+        try tap(app.buttons["train.addMenu"])
         try tap(app.buttons["New Run"])
         let suffix = "Run " + String(UUID().uuidString.prefix(5))
         let field = app.textFields["Session Name"]
