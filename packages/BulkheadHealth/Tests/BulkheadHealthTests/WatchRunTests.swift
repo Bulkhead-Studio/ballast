@@ -304,6 +304,8 @@ import HealthKit
     var tracker = HeartRateZoneTracker()
     tracker.record(elapsedSeconds: 0, bpm: 140, zone: 2, paused: false)
     tracker.record(elapsedSeconds: 10, bpm: 144, zone: 2, paused: false)
+    // Out-of-order callback must not regress anchor or double-count zone time.
+    tracker.record(elapsedSeconds: 4, bpm: 130, zone: 1, paused: false)
     // Paused intervals do not add zone time or average HR.
     tracker.record(elapsedSeconds: 20, bpm: 110, zone: 1, paused: true)
     // Resuming after a 40s gap resets anchor without adding a 40s jump.
@@ -313,8 +315,9 @@ import HealthKit
     #expect(abs(tracker.seconds(inZone: 2) - 10.0) < 0.01)
     #expect(abs(tracker.seconds(inZone: 3) - 5.0) < 0.01)
     #expect(tracker.seconds(inZone: 1) == 0)
+    // Time-weighted average: 10s @ 144 bpm + 5s @ 166 bpm = 2270 / 15 = 151.333...
     let avg = try #require(tracker.averageBPM)
-    #expect(abs(avg - ((140 + 144 + 162 + 166) / 4.0)) < 0.01)
+    #expect(abs(avg - ((144.0 * 10.0 + 166.0 * 5.0) / 15.0)) < 0.01)
 
     // Recovery sync aligns anchor cleanly.
     var recovered = HeartRateZoneTracker()
@@ -333,8 +336,11 @@ import HealthKit
 
 @Test func barbellPlateCalculatorBreaksDownMetricAndImperialLoads() throws {
     #expect(BarbellPlateCalculator.calculate(totalLoad: 20, unit: "kg") == nil)
+    #expect(BarbellPlateCalculator.calculate(totalLoad: 20.01, unit: "kg") == nil)
+    #expect(BarbellPlateCalculator.calculate(totalLoad: 1e20, unit: "kg") == nil)
     #expect(BarbellPlateCalculator.calculate(totalLoad: 45, unit: "lb") == nil)
     #expect(BarbellPlateCalculator.calculate(totalLoad: .nan, unit: "kg") == nil)
+    #expect(BarbellPlateLoad.formatWeight(1e20) == "–")
 
     let metric100 = try #require(BarbellPlateCalculator.calculate(totalLoad: 100, unit: "kg"))
     #expect(metric100.perSideLoad == 40)
@@ -365,10 +371,13 @@ import HealthKit
 
 @Test func adjustRestActionNudgesAndEndsRestOnPhoneAndWatch() throws {
     let today = BulkheadHealthCodec.dayString(from: Date())
-    let ex = StrengthExercise(
-        variantID: "bench.bar", name: "Barbell bench press", sets: 3,
-        minReps: 8, maxReps: 8, load: 100, unit: "kg", restSeconds: 90
-    )
+    var ex = try #require(StrengthLibrary().variant("bench.bar")?.prescription())
+    ex.sets = 3
+    ex.minReps = 8
+    ex.maxReps = 8
+    ex.load = 100
+    ex.unit = "kg"
+    ex.restSeconds = 90
     let slot = TrainingSlot(day: today, title: "Upper", activity: "strength_training", exercises: [ex])
     var calendar = TrainingCalendar()
     calendar.entries = [TrainingEntry(slot: slot)]
@@ -389,9 +398,19 @@ import HealthKit
     try watch.record(.adjustRest(seconds: -15), at: t0.addingTimeInterval(20))
     #expect(watch.log?.restUntil == t0.addingTimeInterval(90))
 
+    // Out-of-range delta throws cleanly instead of silently mutating journal/revision.
+    #expect(throws: Error.self) {
+        try watch.record(.adjustRest(seconds: 900), at: t0.addingTimeInterval(25))
+    }
+
     // Nudging past remaining time cleanly ends rest.
     try watch.record(.adjustRest(seconds: -120), at: t0.addingTimeInterval(30))
     #expect(watch.log?.restUntil == nil)
+
+    // Adjusting when no rest is active throws cleanly.
+    #expect(throws: Error.self) {
+        try watch.record(.adjustRest(seconds: 15), at: t0.addingTimeInterval(35))
+    }
 
     // Replays cleanly onto phone calendar.
     let batch = try #require(watch.pending)

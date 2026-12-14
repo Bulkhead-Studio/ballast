@@ -129,7 +129,7 @@ struct PhoneLiveLift: Codable, Equatable, Sendable {
             unit: next?.exercise.unit,
             count: next.map { $0.exercise.seconds ?? $0.exercise.minReps },
             isTimed: next.map { $0.exercise.seconds != nil },
-            isLoaded: variant.map { $0.kind != .bodyweight } ?? (next?.exercise.load != nil),
+            isLoaded: variant.map { $0.kind != .bodyweight } ?? true,
             isBarbell: variant?.kind == .barbell,
             exerciseSetIndex: display.map { $0.kind == .warmup ? $0.warmupNumber : $0.workingNumber },
             exerciseSetTotal: display.map { $0.kind == .warmup ? $0.warmupTotal : $0.workingTotal },
@@ -196,7 +196,8 @@ enum LiftMirrorPacket: Codable, Equatable, Sendable {
     case logEditedSet(execution: UUID, targetID: LiftSetID, load: Double?, count: Int, commandID: UUID)
     case skipCurrentSet(execution: UUID, targetID: LiftSetID, commandID: UUID)
     case endRest(execution: UUID, commandID: UUID, restUntil: Date?)
-    case adjustRest(execution: UUID, deltaSeconds: Int, commandID: UUID, restUntil: Date?)
+    case skipRest(execution: UUID, targetID: LiftSetID?, commandID: UUID)
+    case adjustRest(execution: UUID, targetID: LiftSetID?, deltaSeconds: Int, commandID: UUID)
     case healthUnavailable(execution: UUID?)
     case watchEndedLocally(execution: UUID?)
     // iPhone -> Watch

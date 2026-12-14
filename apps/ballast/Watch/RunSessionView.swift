@@ -584,7 +584,7 @@ struct RunSessionView: View {
                         .foregroundStyle(.secondary)
                         .textCase(.uppercase)
 
-                    if items.isEmpty && powerSeries.count < 3 && elevSeries.count < 3 {
+                    if items.isEmpty && (isLuminanceReduced || (powerSeries.count < 3 && elevSeries.count < 3)) {
                         Text("Live splits, cadence, calories, and elevation appear as you move.")
                             .font(.caption)
                             .foregroundStyle(.secondary)

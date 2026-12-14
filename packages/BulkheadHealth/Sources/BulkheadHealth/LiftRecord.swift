@@ -591,7 +591,7 @@ public struct LiftRecord: Codable, Equatable, Identifiable, Sendable {
             restUntil = nil
             restEnded = true
         case .adjustRest(let delta):
-            guard active, (-600...600).contains(delta), let current = restUntil else { return }
+            guard active, (-600...600).contains(delta), let current = restUntil else { throw invalid }
             let adjusted = current.addingTimeInterval(Double(delta))
             if adjusted <= now {
                 restUntil = nil

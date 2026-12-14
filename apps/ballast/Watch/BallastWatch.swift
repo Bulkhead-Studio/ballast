@@ -141,7 +141,7 @@ private struct WatchLiftView: View {
             let display = log.display(for: target)
             let setIndex = display.kind == .warmup ? display.warmupNumber : display.workingNumber
             let setTotal = display.kind == .warmup ? display.warmupTotal : display.workingTotal
-            let targetKey = "\(offer.execution.uuidString)|\(target.id.storageKey)|\(target.exercise.load ?? -1)|\(target.exercise.seconds ?? target.exercise.minReps)"
+            let targetKey = "\(offer.execution.uuidString)|\(target.id.storageKey)|\(target.exercise.name)|\(target.exercise.unit)|\(draft.loaded)|\(target.exercise.seconds != nil)|\(target.exercise.load ?? -1)|\(target.exercise.seconds ?? target.exercise.minReps)"
             WatchActiveLiftEditor(
                 targetKey: targetKey,
                 startedAt: log.startedAt,
@@ -153,7 +153,7 @@ private struct WatchLiftView: View {
                 exerciseSetTotal: setTotal,
                 initialLoad: target.exercise.load,
                 unit: target.exercise.unit,
-                initialCount: target.exercise.seconds ?? target.exercise.minReps,
+                initialCount: max(1, target.exercise.seconds ?? target.exercise.minReps),
                 isTimed: target.exercise.seconds != nil,
                 isLoaded: draft.loaded,
                 isBarbell: draft.isBarbell,
@@ -162,7 +162,7 @@ private struct WatchLiftView: View {
                     var updated = draft
                     for i in updated.performance.segments.indices {
                         updated.performance.segments[i].load = updated.loaded ? editedLoad : nil
-                        updated.performance.segments[i].count = editedCount
+                        updated.performance.segments[i].count = max(1, editedCount)
                     }
                     WKInterfaceDevice.current().play(.click)
                     state.commit(.recordSet(target.id, updated.performance))

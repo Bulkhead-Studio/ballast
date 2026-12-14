@@ -877,7 +877,7 @@ final class BallastAppState {
             let library = training.strengthLibrary
             let variant = library.variant(target.exercise.variantID)
             let isTimed = target.exercise.seconds != nil
-            let clampedCount = max(0, min(isTimed ? 86_400 : 1_000, editedCount))
+            let clampedCount = max(1, min(isTimed ? 86_400 : 1_000, editedCount))
             let resolvedLoad: Double?
             if variant?.kind == .bodyweight {
                 resolvedLoad = nil
@@ -900,10 +900,17 @@ final class BallastAppState {
                   let log = entry.lift,
                   expectedRestUntil == nil || log.restUntil == expectedRestUntil else { return }
             try? await performLift(.init(id: commandID, sessionID: entry.id, revision: training.revision, action: .endRest))
-        case .adjustRest(let execution, let deltaSeconds, let commandID, let expectedRestUntil):
+        case .skipRest(let execution, let targetID, let commandID):
             guard let entry = training.entries.first(where: { $0.lift?.id == execution && $0.lift?.owner == .phone && $0.lift?.active == true }),
                   let log = entry.lift,
-                  expectedRestUntil == nil || log.restUntil == expectedRestUntil else { return }
+                  log.restUntil != nil,
+                  targetID == nil || log.remaining.first?.id == targetID else { return }
+            try? await performLift(.init(id: commandID, sessionID: entry.id, revision: training.revision, action: .endRest))
+        case .adjustRest(let execution, let targetID, let deltaSeconds, let commandID):
+            guard let entry = training.entries.first(where: { $0.lift?.id == execution && $0.lift?.owner == .phone && $0.lift?.active == true }),
+                  let log = entry.lift,
+                  log.restUntil != nil,
+                  targetID == nil || log.remaining.first?.id == targetID else { return }
             try? await performLift(.init(id: commandID, sessionID: entry.id, revision: training.revision, action: .adjustRest(seconds: deltaSeconds)))
         case .healthUnavailable(let execution):
             await LiftHealthRecorder.shared.handleWatchHealthUnavailable(execution: execution)

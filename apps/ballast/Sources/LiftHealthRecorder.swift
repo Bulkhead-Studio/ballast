@@ -490,7 +490,7 @@ final class LiftHealthRecorder: NSObject, HKWorkoutSessionDelegate {
                     await self.handleWatchHealthUnavailable(execution: id)
                 case .watchEndedLocally(let id):
                     self.handleWatchEndedLocally(execution: id)
-                case .logCurrentSet, .logEditedSet, .skipCurrentSet, .endRest, .adjustRest:
+                case .logCurrentSet, .logEditedSet, .skipCurrentSet, .endRest, .skipRest, .adjustRest:
                     self.onWatchCommand?(packet)
                 case .snapshot, .finish, .discard, .cardioLaunch:
                     break

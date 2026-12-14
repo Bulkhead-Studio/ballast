@@ -41,6 +41,7 @@ public struct BarbellPlateLoad: Codable, Equatable, Sendable {
     }
 
     public static func formatWeight(_ value: Double) -> String {
+        guard value.isFinite, abs(value) < 1_000_000 else { return "–" }
         if abs(value.rounded() - value) < 0.001 {
             return "\(Int(value.rounded()))"
         }
@@ -103,7 +104,7 @@ public enum BarbellPlateCalculator {
         let isPounds = lower == "lb" || lower == "lbs"
         let normalizedUnit = isPounds ? "lb" : "kg"
         let bar = barWeight ?? (isPounds ? 45.0 : 20.0)
-        guard bar.isFinite, bar >= 0, totalLoad > bar + 0.001 else { return nil }
+        guard bar.isFinite, bar >= 0, bar <= 1_000, totalLoad <= 10_000, totalLoad > bar + 0.02 else { return nil }
 
         let perSide = (totalLoad - bar) / 2.0
         var remaining = perSide
@@ -119,6 +120,7 @@ public enum BarbellPlateCalculator {
         }
 
         let cleanRemainder = remaining < 0.01 ? 0 : remaining
+        guard !plates.isEmpty || cleanRemainder > 0 else { return nil }
         return BarbellPlateLoad(
             totalLoad: totalLoad,
             barWeight: bar,

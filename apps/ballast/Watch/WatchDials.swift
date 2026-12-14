@@ -118,7 +118,7 @@ struct HeartRateZoneDial: View {
     var body: some View {
         GeometryReader { geo in
             let side = min(geo.size.width, geo.size.height)
-            let radius = (side - 14) / 2
+            let radius = max(1, (side - 14) / 2)
             let center = CGPoint(x: geo.size.width / 2, y: geo.size.height / 2)
             let segSweep = (totalSweep - gapDeg * 4) / 5
 
@@ -186,7 +186,7 @@ struct TargetPaceDial: View {
     var body: some View {
         GeometryReader { geo in
             let side = min(geo.size.width, geo.size.height)
-            let radius = (side - 14) / 2
+            let radius = max(1, (side - 14) / 2)
             let center = CGPoint(x: geo.size.width / 2, y: geo.size.height / 2)
             let usable = totalSweep - gapDeg * 2
             let slowSweep = usable * 0.25
@@ -312,7 +312,7 @@ struct RestCountdownDial: View {
                 TimelineView(.periodic(from: .now, by: isLuminanceReduced ? 10 : 1)) { context in
                     let remaining = max(0, deadline.timeIntervalSince(context.date))
                     let progress = max(0, min(1, remaining / max(safeDuration, remaining)))
-                    segmentedRing(progress: progress)
+                    segmentedRing(progress: progress, now: context.date)
                         .frame(width: 96, height: 96)
                 }
 
@@ -359,7 +359,7 @@ struct RestCountdownDial: View {
         }
     }
 
-    private func segmentedRing(progress: Double) -> some View {
+    private func segmentedRing(progress: Double, now: Date) -> some View {
         ZStack {
             // Subtle tick track for elapsed portion
             ForEach(0..<36, id: \.self) { i in
@@ -381,7 +381,7 @@ struct RestCountdownDial: View {
                 .padding(4)
 
             VStack(spacing: 0) {
-                Text(timerInterval: min(Date.now, deadline)...deadline, countsDown: true)
+                Text(timerInterval: min(now, deadline)...deadline, countsDown: true)
                     .font(.system(size: 24, weight: .bold, design: .rounded))
                     .foregroundStyle(.white)
                     .monospacedDigit()
@@ -657,8 +657,13 @@ struct WatchActiveLiftEditor: View {
         self.onLog = onLog
         self.onMore = onMore
         _crownLoad = State(initialValue: initialLoad ?? 0)
-        _crownCount = State(initialValue: Double(max(0, initialCount)))
+        _crownCount = State(initialValue: Double(max(1, initialCount)))
         _hasExplicitLoad = State(initialValue: initialLoad != nil)
+    }
+
+    private var maxCrownLoad: Double {
+        let base: Double = unit.lowercased().hasPrefix("lb") ? 1500.0 : 700.0
+        return max(base, initialLoad ?? 0)
     }
 
     private var kindAccent: Color {
@@ -753,7 +758,7 @@ struct WatchActiveLiftEditor: View {
                         .digitalCrownRotation(
                             $crownLoad,
                             from: 0.0,
-                            through: 500.0,
+                            through: maxCrownLoad,
                             by: 2.5,
                             sensitivity: .medium,
                             isContinuous: false,
@@ -767,7 +772,7 @@ struct WatchActiveLiftEditor: View {
 
                     CrownNumberBox(
                         caption: isTimed ? "SEC" : "REPS",
-                        formattedValue: "\(Int(crownCount.rounded()))",
+                        formattedValue: "\(max(1, Int(crownCount.rounded())))",
                         isFocused: focusedField == .count,
                         accent: .mint
                     )
@@ -775,7 +780,7 @@ struct WatchActiveLiftEditor: View {
                     .focused($focusedField, equals: .count)
                     .digitalCrownRotation(
                         $crownCount,
-                        from: 0.0,
+                        from: 1.0,
                         through: isTimed ? 3600.0 : 200.0,
                         by: isTimed ? 5.0 : 1.0,
                         sensitivity: .medium,
@@ -816,7 +821,7 @@ struct WatchActiveLiftEditor: View {
 
                     Button {
                         let resolvedLoad: Double? = isLoaded && hasExplicitLoad ? crownLoad : nil
-                        let resolvedCount = max(0, Int(crownCount.rounded()))
+                        let resolvedCount = max(1, Int(crownCount.rounded()))
                         onLog(resolvedLoad, resolvedCount, didEdit)
                     } label: {
                         HStack(spacing: 5) {
@@ -841,9 +846,14 @@ struct WatchActiveLiftEditor: View {
         }
         .onChange(of: targetKey) { _, _ in
             crownLoad = initialLoad ?? 0
-            crownCount = Double(max(0, initialCount))
+            crownCount = Double(max(1, initialCount))
             hasExplicitLoad = initialLoad != nil
             didEdit = false
+            focusedField = nil
+            showPlates = false
+        }
+        .onChange(of: currentPlateLoad == nil) { _, unavailable in
+            if unavailable { showPlates = false }
         }
         .onChange(of: crownLoad) { _, newValue in
             let baseline = initialLoad ?? 0
@@ -853,7 +863,7 @@ struct WatchActiveLiftEditor: View {
             }
         }
         .onChange(of: crownCount) { _, newValue in
-            if Int(newValue.rounded()) != initialCount {
+            if max(1, Int(newValue.rounded())) != max(1, initialCount) {
                 didEdit = true
             }
         }

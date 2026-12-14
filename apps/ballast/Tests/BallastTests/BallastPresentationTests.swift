@@ -261,9 +261,13 @@ import BulkheadHealth
     )
     #expect(try JSONDecoder().decode(LiftMirrorPacket.self, from: JSONEncoder().encode(editedPacket)) == editedPacket)
     let nudgePacket = LiftMirrorPacket.adjustRest(
-        execution: live.execution, deltaSeconds: 15, commandID: UUID(), restUntil: nil
+        execution: live.execution, targetID: nextTarget.id, deltaSeconds: 15, commandID: UUID()
     )
     #expect(try JSONDecoder().decode(LiftMirrorPacket.self, from: JSONEncoder().encode(nudgePacket)) == nudgePacket)
+    let skipRestPacket = LiftMirrorPacket.skipRest(
+        execution: live.execution, targetID: nextTarget.id, commandID: UUID()
+    )
+    #expect(try JSONDecoder().decode(LiftMirrorPacket.self, from: JSONEncoder().encode(skipRestPacket)) == skipRestPacket)
 
     let ended = (0..<12).map { i in
         CompanionOutcome(execution: UUID(), finishedAt: Date(timeIntervalSince1970: Double(1_800_000_000 + i)), discarded: i.isMultiple(of: 2))

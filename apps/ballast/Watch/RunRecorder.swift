@@ -454,7 +454,10 @@ final class RunRecorder: NSObject, HKWorkoutSessionDelegate, HKLiveWorkoutBuilde
             needsSplitRecoverySync = false
         }
         zoneTracker.record(elapsedSeconds: metrics.seconds, bpm: metrics.bpm, zone: metrics.hrZone, paused: paused)
-        metrics.avgBPM = zoneTracker.averageBPM
+        let hkAverageBPM = builder.statistics(for: HKQuantityType(.heartRate))?.averageQuantity()?.doubleValue(
+            for: .count().unitDivided(by: .minute())
+        )
+        metrics.avgBPM = hkAverageBPM ?? zoneTracker.averageBPM
         metrics.currentZoneSeconds = metrics.hrZone.map { zoneTracker.seconds(inZone: $0) }
         if !paused, let watts = metrics.powerWatts, watts > 0 {
             powerSparkline.record(elapsedSeconds: metrics.seconds, value: watts.rounded())

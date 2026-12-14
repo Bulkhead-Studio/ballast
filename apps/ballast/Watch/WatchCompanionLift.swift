@@ -28,6 +28,11 @@ final class WatchCompanionLift: NSObject, HKWorkoutSessionDelegate, HKLiveWorkou
     private var sessionGeneration = 0
     private var lifecycleTask: Task<Void, Never>?
     private var debounceTask: Task<Void, Never>?
+    private var restOverrideTask: Task<Void, Never>?
+    private var pendingRestCommands = 0
+    private(set) var restOverrideTarget: LiftSetID?
+    private(set) var restOverrideDeadline: Date?
+    private(set) var hasRestOverride = false
 
     private(set) var active = false
     private(set) var recordingHealth = false
@@ -36,6 +41,14 @@ final class WatchCompanionLift: NSObject, HKWorkoutSessionDelegate, HKLiveWorkou
     private(set) var activeKcal: Double?
     private(set) var commandInFlight = false
     var message: String?
+
+    var effectiveRestUntil: Date? {
+        guard let lift = liveLift else { return nil }
+        if hasRestOverride && restOverrideTarget == lift.targetID {
+            return restOverrideDeadline
+        }
+        return lift.restUntil
+    }
 
     var sendViaLink: ((LiftMirrorPacket) -> Void)?
     var onHealthUnavailable: ((UUID?) -> Void)?
@@ -221,11 +234,22 @@ final class WatchCompanionLift: NSObject, HKWorkoutSessionDelegate, HKLiveWorkou
            session != nil {
             await finishSessionLocked(execution: openExec, at: Date(), allowUnbound: false)
         }
+        let previousRestUntil = liveLift?.restUntil
         liveLift = lift
         active = true
         commandInFlight = false
         debounceTask?.cancel()
         debounceTask = nil
+        if hasRestOverride {
+            if lift.targetID != restOverrideTarget || lift.restUntil == restOverrideDeadline {
+                clearRestOverride()
+            } else if lift.restUntil != previousRestUntil, pendingRestCommands > 0 {
+                pendingRestCommands -= 1
+                if pendingRestCommands == 0 {
+                    clearRestOverride()
+                }
+            }
+        }
         if let workout = session {
             await attachMetadataIfNeeded(execution: lift.execution, builder: workout.associatedWorkoutBuilder())
             sendMetrics()
@@ -381,12 +405,38 @@ final class WatchCompanionLift: NSObject, HKWorkoutSessionDelegate, HKLiveWorkou
     func endRest() {
         guard let lift = liveLift else { return }
         WKInterfaceDevice.current().play(.click)
-        sendCommand(.endRest(execution: lift.execution, commandID: UUID(), restUntil: lift.restUntil))
+        applyOptimisticRest(targetID: lift.targetID, deadline: nil)
+        sendCommand(.skipRest(execution: lift.execution, targetID: lift.targetID, commandID: UUID()))
     }
 
     func adjustRest(deltaSeconds: Int) {
-        guard let lift = liveLift else { return }
-        sendCommand(.adjustRest(execution: lift.execution, deltaSeconds: deltaSeconds, commandID: UUID(), restUntil: lift.restUntil))
+        guard let lift = liveLift, let current = effectiveRestUntil else { return }
+        let now = Date()
+        let next = current.addingTimeInterval(Double(deltaSeconds))
+        let resolved: Date? = next <= now ? nil : min(next, now.addingTimeInterval(3600))
+        applyOptimisticRest(targetID: lift.targetID, deadline: resolved)
+        sendCommand(.adjustRest(execution: lift.execution, targetID: lift.targetID, deltaSeconds: deltaSeconds, commandID: UUID()))
+    }
+
+    private func applyOptimisticRest(targetID: LiftSetID?, deadline: Date?) {
+        restOverrideTarget = targetID
+        restOverrideDeadline = deadline
+        hasRestOverride = true
+        pendingRestCommands += 1
+        restOverrideTask?.cancel()
+        restOverrideTask = Task { @MainActor [weak self] in
+            try? await Task.sleep(for: .seconds(3.0))
+            if !Task.isCancelled { self?.clearRestOverride() }
+        }
+    }
+
+    private func clearRestOverride() {
+        restOverrideTask?.cancel()
+        restOverrideTask = nil
+        pendingRestCommands = 0
+        restOverrideTarget = nil
+        restOverrideDeadline = nil
+        hasRestOverride = false
     }
 
     private func beginCommandDebounce() {
@@ -484,6 +534,7 @@ final class WatchCompanionLift: NSObject, HKWorkoutSessionDelegate, HKLiveWorkou
     private func clearActiveState() {
         debounceTask?.cancel()
         debounceTask = nil
+        clearRestOverride()
         commandInFlight = false
         session = nil
         attachedMetadataExecution = nil
@@ -622,7 +673,7 @@ struct WatchCompanionLiftView: View {
     var body: some View {
         Group {
             if let lift = companion.liveLift {
-                if let deadline = lift.restUntil, deadline != restEndedAt, deadline > .now {
+                if let deadline = companion.effectiveRestUntil, deadline != restEndedAt, deadline > .now {
                     RestCountdownDial(
                         deadline: deadline,
                         totalDuration: lift.restDurationSeconds ?? max(60, deadline.timeIntervalSinceNow),
@@ -640,7 +691,7 @@ struct WatchCompanionLiftView: View {
                         }
                     }
                 } else if let exercise = lift.exerciseName, let targetID = lift.targetID {
-                    let targetKey = "\(lift.execution.uuidString)|\(targetID.storageKey)|\(lift.load ?? -1)|\(lift.count ?? -1)"
+                    let targetKey = "\(lift.execution.uuidString)|\(targetID.storageKey)|\(exercise)|\(lift.unit ?? "kg")|\(lift.isLoaded ?? true)|\(lift.isTimed ?? false)|\(lift.load ?? -1)|\(lift.count ?? -1)"
                     WatchActiveLiftEditor(
                         targetKey: targetKey,
                         startedAt: lift.startedAt,
@@ -652,9 +703,9 @@ struct WatchCompanionLiftView: View {
                         exerciseSetTotal: lift.exerciseSetTotal ?? max(1, lift.totalSets),
                         initialLoad: lift.load,
                         unit: lift.unit ?? "kg",
-                        initialCount: lift.count ?? 8,
+                        initialCount: max(1, lift.count ?? 8),
                         isTimed: lift.isTimed == true,
-                        isLoaded: lift.isLoaded ?? (lift.load != nil),
+                        isLoaded: lift.isLoaded ?? true,
                         isBarbell: lift.isBarbell == true,
                         disabled: companion.commandInFlight,
                         onLog: { load, count, edited in
@@ -678,8 +729,20 @@ struct WatchCompanionLiftView: View {
                             .font(.footnote)
                             .foregroundStyle(.secondary)
                             .multilineTextAlignment(.center)
+                        if companion.recordingHealth {
+                            Button("End on Watch", role: .destructive) {
+                                confirmEndFromPlaceholder = true
+                            }
+                            .font(.caption2)
+                            .padding(.top, 6)
+                        }
                     }
                     .padding()
+                }
+                .confirmationDialog("Finish Watch recording?", isPresented: $confirmEndFromPlaceholder) {
+                    Button("Finish Workout", role: .destructive) {
+                        Task { await companion.endLocallyOnWatch() }
+                    }
                 }
             }
         }

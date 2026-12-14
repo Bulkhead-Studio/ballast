@@ -517,13 +517,17 @@ public struct ElevationGainTracker: Sendable {
 public struct HeartRateZoneTracker: Sendable {
     public private(set) var secondsByZone: [Int: Double] = [:]
     private var lastElapsedSeconds: Double?
-    private var hrSum = 0.0
-    private var hrCount = 0
+    private var weightedHRSum = 0.0
+    private var weightedHRSeconds = 0.0
+    private var initialBPM: Double?
 
     public init() {}
 
     public var averageBPM: Double? {
-        hrCount > 0 ? hrSum / Double(hrCount) : nil
+        if weightedHRSeconds > 0 {
+            return weightedHRSum / weightedHRSeconds
+        }
+        return initialBPM
     }
 
     public func seconds(inZone zone: Int) -> Double {
@@ -533,21 +537,29 @@ public struct HeartRateZoneTracker: Sendable {
     /// Resets the elapsed anchor after recovering an in-progress workout so resume gaps never inflate zone time.
     public mutating func synchronizeRecovered(elapsedSeconds: Double) {
         guard elapsedSeconds.isFinite, elapsedSeconds >= 0 else { return }
+        if let previous = lastElapsedSeconds, elapsedSeconds < previous { return }
         lastElapsedSeconds = elapsedSeconds
     }
 
     public mutating func record(elapsedSeconds: Double, bpm: Double?, zone: Int?, paused: Bool) {
         guard elapsedSeconds.isFinite, elapsedSeconds >= 0 else { return }
-        defer { lastElapsedSeconds = elapsedSeconds }
+        // Ignore out-of-order callbacks so the monotonic anchor can never regress and double-count zone time.
+        if let previous = lastElapsedSeconds, elapsedSeconds < previous { return }
+        let dt: Double = lastElapsedSeconds.map { elapsedSeconds - $0 } ?? 0
+        lastElapsedSeconds = elapsedSeconds
         guard !paused else { return }
-        if let bpm, bpm.isFinite, bpm > 20, bpm < 260 {
-            hrSum += bpm
-            hrCount += 1
+
+        let validBPM: Double? = if let bpm, bpm.isFinite, bpm > 20, bpm < 260 { bpm } else { nil }
+        if let validBPM, initialBPM == nil {
+            initialBPM = validBPM
         }
-        guard let zone, (1...5).contains(zone), let previous = lastElapsedSeconds else { return }
-        let dt = elapsedSeconds - previous
-        // Clamp per-callback elapsed jumps to 15s so background wake gaps do not fabricate zone time.
-        if dt > 0 && dt <= 15.0 {
+        // Clamp per-callback elapsed jumps to 15s so background wake gaps do not fabricate zone time or skew avg HR.
+        guard dt > 0 && dt <= 15.0 else { return }
+        if let validBPM {
+            weightedHRSum += validBPM * dt
+            weightedHRSeconds += dt
+        }
+        if let zone, (1...5).contains(zone) {
             secondsByZone[zone, default: 0] += dt
         }
     }
