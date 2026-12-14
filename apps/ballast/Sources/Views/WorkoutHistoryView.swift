@@ -325,6 +325,7 @@ struct WorkoutHistoryDetailSheet: View {
     let onDidDelete: () -> Void
     @Environment(\.dismiss) private var dismiss
     @Environment(\.colorScheme) private var scheme
+    @Environment(\.dynamicTypeSize) private var textSize
     struct InspectedHevyExercise: Identifiable {
         let id: String
         let title: String
@@ -632,9 +633,9 @@ struct WorkoutHistoryDetailSheet: View {
                         .font(.headline.weight(.bold))
                         .padding(.horizontal, 2)
 
-                    // Compact telemetry metrics grid (3-column strip when 3 items to avoid orphan slot)
+                    // Compact telemetry metrics grid (3-column strip when 3 items at standard Dynamic Type)
                     if !kpis.isEmpty {
-                        if kpis.count == 3 {
+                        if kpis.count == 3 && textSize < .xxLarge {
                             HStack(spacing: 8) {
                                 ForEach(kpis, id: \.label) { kpi in
                                     VStack(alignment: .leading, spacing: 5) {
@@ -937,6 +938,7 @@ struct HevyExerciseProgressionSheet: View {
     let workouts: [HevyWorkoutRecord]
     @Environment(\.dismiss) private var dismiss
     @Environment(\.colorScheme) private var scheme
+    @Environment(\.dynamicTypeSize) private var textSize
 
     private struct SessionPoint: Identifiable {
         let id: String

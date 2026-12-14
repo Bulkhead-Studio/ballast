@@ -616,7 +616,7 @@ struct TrendsView: View {
                 ForEach(dated, id: \.point.id) { item in
                     if let rec = item.point.recoveryScore {
                         AreaMark(
-                            x: .value("Date", item.date, unit: .day),
+                            x: .value("Date", item.date),
                             y: .value("Recovery", rec)
                         )
                         .foregroundStyle(
@@ -629,7 +629,7 @@ struct TrendsView: View {
                         .interpolationMethod(.monotone)
 
                         LineMark(
-                            x: .value("Date", item.date, unit: .day),
+                            x: .value("Date", item.date),
                             y: .value("Recovery", rec),
                             series: .value("Metric", "Recovery")
                         )
@@ -639,7 +639,7 @@ struct TrendsView: View {
                     }
 
                     LineMark(
-                        x: .value("Date", item.date, unit: .day),
+                        x: .value("Date", item.date),
                         y: .value("Strain", item.point.strainScore),
                         series: .value("Metric", "Strain")
                     )
@@ -649,7 +649,7 @@ struct TrendsView: View {
                 }
 
                 if let scrubbed {
-                    RuleMark(x: .value("Selected", scrubbed.date, unit: .day))
+                    RuleMark(x: .value("Selected", scrubbed.date))
                         .foregroundStyle(Color.primary.opacity(0.35))
                         .lineStyle(StrokeStyle(lineWidth: 1.2, dash: [3, 3]))
                 }
@@ -662,8 +662,8 @@ struct TrendsView: View {
                 AxisMarks(values: xTicks) { value in
                     AxisGridLine()
                     if let date = value.as(Date.self) {
-                        let isFirst = value.index == 0
-                        let isLast = value.index == value.count - 1
+                        let isFirst = value.count > 1 && value.index == 0
+                        let isLast = value.count > 1 && value.index == value.count - 1
                         AxisValueLabel(anchor: isFirst ? .topLeading : (isLast ? .topTrailing : .top)) {
                             Text(date, format: .dateTime.month(.abbreviated).day())
                                 .font(.caption2)
@@ -717,7 +717,7 @@ struct TrendsView: View {
                     ForEach(hrvPoints, id: \.point.id) { item in
                         let marked = markedDays.contains((item.point.hrvSeries ?? "") + item.point.day)
                         LineMark(
-                            x: .value("Date", item.date, unit: .day),
+                            x: .value("Date", item.date),
                             y: .value("HRV (ms)", item.hrv),
                             series: .value("Source", item.point.hrvSeries ?? "HRV")
                         )
@@ -726,14 +726,14 @@ struct TrendsView: View {
                         .interpolationMethod(.monotone)
 
                         PointMark(
-                            x: .value("Date", item.date, unit: .day),
+                            x: .value("Date", item.date),
                             y: .value("HRV (ms)", item.hrv)
                         )
                         .foregroundStyle(marked ? Color.orange : Color.cyan)
                         .symbolSize(marked ? 48 : 16)
                     }
                     if let scrubbed {
-                        RuleMark(x: .value("Selected", scrubbed.date, unit: .day))
+                        RuleMark(x: .value("Selected", scrubbed.date))
                             .foregroundStyle(Color.cyan.opacity(0.45))
                             .lineStyle(StrokeStyle(lineWidth: 1.2, dash: [3, 3]))
                     }
@@ -745,8 +745,8 @@ struct TrendsView: View {
                     AxisMarks(values: hrvXTicks) { value in
                         AxisGridLine()
                         if let date = value.as(Date.self) {
-                            let isFirst = value.index == 0
-                            let isLast = value.index == value.count - 1
+                            let isFirst = value.count > 1 && value.index == 0
+                            let isLast = value.count > 1 && value.index == value.count - 1
                             AxisValueLabel(anchor: isFirst ? .topLeading : (isLast ? .topTrailing : .top)) {
                                 Text(date, format: .dateTime.month(.abbreviated).day())
                                     .font(.caption2)
@@ -809,7 +809,8 @@ struct BiologyMetricDetailView: View {
     @Environment(\.colorScheme) private var scheme
 
     var body: some View {
-        let options = points.count > 30 ? [7, 30, 60] : [7, 14, 30]
+        let validPoints = points.filter { $0.value.isFinite }
+        let options = validPoints.count > 30 ? [7, 30, 60] : [7, 14, 30]
         let resolvedDefault = options.contains(defaultWindowDays) ? defaultWindowDays : (options.last ?? 30)
         ScrollView {
             VStack(spacing: 16) {
@@ -817,7 +818,7 @@ struct BiologyMetricDetailView: View {
                     title: title,
                     icon: icon,
                     unit: unit,
-                    points: points,
+                    points: validPoints,
                     tint: tint,
                     normalBand: normalBand,
                     yDomainOverride: yDomain,
@@ -828,9 +829,9 @@ struct BiologyMetricDetailView: View {
                     chartHeight: 210
                 )
 
-                if points.count >= 10 {
-                    let recent7 = Array(points.suffix(7))
-                    let prior7 = Array(points.dropLast(7).suffix(7))
+                if validPoints.count >= 10 {
+                    let recent7 = Array(validPoints.suffix(7))
+                    let prior7 = Array(validPoints.dropLast(7).suffix(7))
                     if recent7.count >= 3 && prior7.count >= 3 {
                         let recentAvg = recent7.map(\.value).reduce(0, +) / Double(recent7.count)
                         let priorAvg = prior7.map(\.value).reduce(0, +) / Double(prior7.count)
@@ -838,12 +839,15 @@ struct BiologyMetricDetailView: View {
                         let pct = priorAvg > 0.001 ? (delta / priorAvg) * 100.0 : nil
                         let shiftGood: Bool? = higherIsBetter.map { $0 ? delta >= 0 : delta <= 0 }
                         let shiftTint: Color = switch shiftGood {
-                        case true: BallastTheme.seafoam(for: scheme)
-                        case false: BallastTheme.brass(for: scheme)
+                        case true?: BallastTheme.seafoam(for: scheme)
+                        case false?: BallastTheme.brass(for: scheme)
                         case nil: tint
                         }
                         let fmt: (Double) -> String = { v in
-                            let num = precision == 0 ? "\(Int(v.rounded()))" : String(format: "%.\(precision)f", v)
+                            guard v.isFinite else { return "—" }
+                            let num = precision == 0
+                                ? (Int(exactly: v.rounded()).map(String.init) ?? String(format: "%.0f", v))
+                                : String(format: "%.\(precision)f", v)
                             return formatMetricUnit(num, unit: unit)
                         }
                         VStack(alignment: .leading, spacing: 12) {
@@ -853,13 +857,18 @@ struct BiologyMetricDetailView: View {
                                 Spacer()
                                 let sign = delta >= 0 ? "+" : "−"
                                 let deltaCore = formatMetricUnit(
-                                    precision == 0 ? "\(Int(abs(delta).rounded()))" : String(format: "%.\(precision)f", abs(delta)),
+                                    precision == 0 ? (Int(exactly: abs(delta).rounded()).map(String.init) ?? String(format: "%.0f", abs(delta))) : String(format: "%.\(precision)f", abs(delta)),
                                     unit: unit
                                 )
-                                let pctPart = pct.map { String(format: " (%+.1f%%)", $0) } ?? ""
+                                let pctPart = pct.map { p in
+                                    let ps = p >= 0 ? "+" : "−"
+                                    return " (\(ps)\(String(format: "%.1f%%", abs(p))))"
+                                } ?? ""
                                 Text("\(sign)\(deltaCore)\(pctPart)")
                                     .font(.caption2.weight(.bold).monospacedDigit())
                                     .foregroundStyle(shiftTint)
+                                    .lineLimit(1)
+                                    .minimumScaleFactor(0.75)
                                     .padding(.horizontal, 8)
                                     .padding(.vertical, 3)
                                     .background(shiftTint.opacity(0.14), in: Capsule())
@@ -879,13 +888,20 @@ struct BiologyMetricDetailView: View {
                     }
                 }
 
-                if let latest = points.last?.value, let band = normalBand, band.upperBound > band.lowerBound {
-                    let vals = points.map(\.value).filter(\.isFinite)
+                if let latest = validPoints.last?.value,
+                   let band = normalBand,
+                   band.lowerBound.isFinite,
+                   band.upperBound.isFinite,
+                   band.upperBound > band.lowerBound {
+                    let vals = validPoints.map(\.value)
                     let minV = min(vals.min() ?? band.lowerBound, band.lowerBound)
                     let maxV = max(vals.max() ?? band.upperBound, band.upperBound)
                     let span = max(0.01, maxV - minV)
                     let fmt: (Double) -> String = { v in
-                        let num = precision == 0 ? "\(Int(v.rounded()))" : String(format: "%.\(precision)f", v)
+                        guard v.isFinite else { return "—" }
+                        let num = precision == 0
+                            ? (Int(exactly: v.rounded()).map(String.init) ?? String(format: "%.0f", v))
+                            : String(format: "%.\(precision)f", v)
                         return formatMetricUnit(num, unit: unit)
                     }
                     let inBand = band.contains(latest)

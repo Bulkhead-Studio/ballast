@@ -15,6 +15,7 @@ struct DailyDetailSheet: View {
 
     @Environment(\.dismiss) private var dismiss
     @Environment(\.colorScheme) private var scheme
+    @Environment(\.dynamicTypeSize) private var textSize
     @State private var activeDetail: DailyDetail
     @State private var selectedVitalMetric: String
     @State private var selectedWorkoutItem: WorkoutHistoryView.HistoryItem?
@@ -409,8 +410,8 @@ struct DailyDetailSheet: View {
                 .chartXAxis {
                     AxisMarks(values: xTicks) { value in
                         if let date = value.as(Date.self) {
-                            let isFirst = value.index == 0
-                            let isLast = value.index == value.count - 1
+                            let isFirst = value.count > 1 && value.index == 0
+                            let isLast = value.count > 1 && value.index == value.count - 1
                             AxisValueLabel(anchor: isFirst ? .topLeading : (isLast ? .topTrailing : .top)) {
                                 Text(date, format: .dateTime.month(.abbreviated).day())
                                     .font(.caption2)
@@ -713,9 +714,12 @@ struct DailyDetailSheet: View {
         }
         .ballastCard(cornerRadius: 18, padding: 14)
 
-        // Metric Selector Pill Strip (fits up to 5 vitals cleanly edge-to-edge without mid-word clipping)
+        // Metric Selector Pill Strip (fits up to 5 compact vitals edge-to-edge; scrolls at larger Dynamic Type or >5 vitals)
         if !monitor.checks.isEmpty {
-            if monitor.checks.count <= 5 {
+            let compactFit = monitor.checks.count <= 5
+                && textSize < .xxLarge
+                && !monitor.checks.contains { Self.shortMetricName($0.metric).count > 5 }
+            if compactFit {
                 HStack(spacing: 6) {
                     ForEach(monitor.checks) { check in
                         vitalSelectorChip(check: check, isSelected: check.metric == activeCheck?.metric, fillWidth: true)

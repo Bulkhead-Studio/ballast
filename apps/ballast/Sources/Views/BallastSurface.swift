@@ -168,7 +168,7 @@ struct SegmentedEnergyBar: View {
 
     private var fillColor: Color {
         if level >= 65 { return BallastTheme.seafoam(for: scheme) }
-        if level >= 25 { return BallastTheme.brass(for: scheme) }
+        if level >= 35 { return BallastTheme.brass(for: scheme) }
         return BallastTheme.coral(for: scheme)
     }
 

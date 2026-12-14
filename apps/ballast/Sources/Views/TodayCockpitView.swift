@@ -376,7 +376,7 @@ struct TodayCockpitView: View {
     private func healthMonitorGrid(_ cockpit: BallastCockpitSnapshot) -> some View {
         let checks = cockpit.healthMonitor.checks
         let useTwoColumns = textSize < .xxLarge
-        let hasTrailingOdd = useTwoColumns && checks.count > 1 && !checks.count.isMultiple(of: 2)
+        let hasTrailingOdd = useTwoColumns && !checks.count.isMultiple(of: 2)
         let gridChecks = hasTrailingOdd ? Array(checks.dropLast()) : checks
         let cols = Array(repeating: GridItem(.flexible(), spacing: 10), count: useTwoColumns ? 2 : 1)
         return VStack(alignment: .leading, spacing: 10) {

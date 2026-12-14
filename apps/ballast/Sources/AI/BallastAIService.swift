@@ -93,12 +93,16 @@ enum BallastAIService {
             guard !unit.isEmpty else { return num }
             return (unit == "%" || unit == "h" || unit == "°C" || unit == "°F") ? "\(num)\(unit)" : "\(num) \(unit)"
         }
-        if let base = driver.baseline {
+        if let base = driver.baseline, driver.value.isFinite, base.isFinite {
             let delta = driver.value - base
+            if abs(delta) < 0.05 {
+                return "\(label) on baseline"
+            }
             let dir = delta >= 0 ? "above" : "below"
             let num = abs(delta).formatted(.number.precision(.fractionLength(0...1)))
             return "\(label) \(joinUnit(num)) \(dir) baseline"
         }
+        guard driver.value.isFinite else { return label }
         let num = driver.value.formatted(.number.precision(.fractionLength(0...1)))
         return "\(label) \(joinUnit(num))"
     }

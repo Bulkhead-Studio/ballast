@@ -24,17 +24,25 @@ func balancedDateAxisTicks(dates: [Date], maxCount: Int = 4) -> [Date] {
     guard sorted.count > 1, last > first else { return [first] }
     let count = max(2, min(maxCount, sorted.count))
     let span = last.timeIntervalSince(first)
-    return (0..<count).map { idx in
-        first.addingTimeInterval(span * Double(idx) / Double(count - 1))
+    var ticks: [Date] = []
+    var seenLabels = Set<String>()
+    for idx in 0..<count {
+        let date = first.addingTimeInterval(span * Double(idx) / Double(count - 1))
+        let label = date.formatted(.dateTime.month(.abbreviated).day())
+        if seenLabels.insert(label).inserted {
+            ticks.append(date)
+        }
     }
+    return ticks.isEmpty ? [first] : ticks
 }
 
 func paddedDateDomain(for dates: [Date], fraction: Double = 0.05) -> ClosedRange<Date> {
     let sorted = dates.sorted()
     let first = sorted.first ?? Date()
     let last = sorted.last ?? first
+    let safeFrac = fraction.isFinite ? max(0, fraction) : 0
     let span = max(86_400, last.timeIntervalSince(first))
-    let pad = span * fraction
+    let pad = span * safeFrac
     return first.addingTimeInterval(-pad)...last.addingTimeInterval(pad)
 }
 
@@ -233,6 +241,8 @@ struct BaselineRangeChart: View {
                             Text(badge.text)
                                 .font(.caption2.weight(.bold).monospacedDigit())
                                 .foregroundStyle(badge.color)
+                                .lineLimit(1)
+                                .minimumScaleFactor(0.75)
                                 .padding(.horizontal, 7)
                                 .padding(.vertical, 3)
                                 .background(badge.color.opacity(0.14), in: Capsule())
@@ -348,111 +358,57 @@ struct BaselineRangeChart: View {
             }
 
             ForEach(displayed) { pt in
-                if useExactTimestamps {
-                    AreaMark(
-                        x: .value("Date", pt.date),
-                        yStart: .value("Floor", domain.lowerBound),
-                        yEnd: .value("Value", pt.value)
+                AreaMark(
+                    x: .value("Date", pt.date),
+                    yStart: .value("Floor", domain.lowerBound),
+                    yEnd: .value("Value", pt.value)
+                )
+                .foregroundStyle(
+                    LinearGradient(
+                        colors: [tint.opacity(dark ? 0.28 : 0.18), tint.opacity(0.01)],
+                        startPoint: .top,
+                        endPoint: .bottom
                     )
-                    .foregroundStyle(
-                        LinearGradient(
-                            colors: [tint.opacity(dark ? 0.28 : 0.18), tint.opacity(0.01)],
-                            startPoint: .top,
-                            endPoint: .bottom
-                        )
-                    )
-                    .interpolationMethod(.monotone)
+                )
+                .interpolationMethod(.monotone)
 
-                    LineMark(
+                LineMark(
+                    x: .value("Date", pt.date),
+                    y: .value("Value", pt.value)
+                )
+                .foregroundStyle(tint)
+                .lineStyle(StrokeStyle(lineWidth: 2.3, lineCap: .round, lineJoin: .round))
+                .interpolationMethod(.monotone)
+
+                if pt.isFlagged {
+                    PointMark(
                         x: .value("Date", pt.date),
                         y: .value("Value", pt.value)
                     )
-                    .foregroundStyle(tint)
-                    .lineStyle(StrokeStyle(lineWidth: 2.3, lineCap: .round, lineJoin: .round))
-                    .interpolationMethod(.monotone)
-
-                    if pt.isFlagged {
-                        PointMark(
-                            x: .value("Date", pt.date),
-                            y: .value("Value", pt.value)
-                        )
-                        .foregroundStyle(coral)
-                        .symbolSize(42)
-                    }
-                } else {
-                    AreaMark(
-                        x: .value("Date", pt.date, unit: .day),
-                        yStart: .value("Floor", domain.lowerBound),
-                        yEnd: .value("Value", pt.value)
-                    )
-                    .foregroundStyle(
-                        LinearGradient(
-                            colors: [tint.opacity(dark ? 0.28 : 0.18), tint.opacity(0.01)],
-                            startPoint: .top,
-                            endPoint: .bottom
-                        )
-                    )
-                    .interpolationMethod(.monotone)
-
-                    LineMark(
-                        x: .value("Date", pt.date, unit: .day),
-                        y: .value("Value", pt.value)
-                    )
-                    .foregroundStyle(tint)
-                    .lineStyle(StrokeStyle(lineWidth: 2.3, lineCap: .round, lineJoin: .round))
-                    .interpolationMethod(.monotone)
-
-                    if pt.isFlagged {
-                        PointMark(
-                            x: .value("Date", pt.date, unit: .day),
-                            y: .value("Value", pt.value)
-                        )
-                        .foregroundStyle(coral)
-                        .symbolSize(42)
-                    }
+                    .foregroundStyle(coral)
+                    .symbolSize(42)
                 }
             }
 
             if let last = displayed.last, scrubbedPoint == nil {
-                if useExactTimestamps {
-                    PointMark(x: .value("Date", last.date), y: .value("Value", last.value))
-                        .foregroundStyle(dotTint.opacity(0.30))
-                        .symbolSize(140)
-                    PointMark(x: .value("Date", last.date), y: .value("Value", last.value))
-                        .foregroundStyle(dotTint)
-                        .symbolSize(46)
-                } else {
-                    PointMark(x: .value("Date", last.date, unit: .day), y: .value("Value", last.value))
-                        .foregroundStyle(dotTint.opacity(0.30))
-                        .symbolSize(140)
-                    PointMark(x: .value("Date", last.date, unit: .day), y: .value("Value", last.value))
-                        .foregroundStyle(dotTint)
-                        .symbolSize(46)
-                }
+                PointMark(x: .value("Date", last.date), y: .value("Value", last.value))
+                    .foregroundStyle(dotTint.opacity(0.30))
+                    .symbolSize(140)
+                PointMark(x: .value("Date", last.date), y: .value("Value", last.value))
+                    .foregroundStyle(dotTint)
+                    .symbolSize(46)
             }
 
             if let scrubbed = scrubbedPoint {
-                if useExactTimestamps {
-                    RuleMark(x: .value("Selected", scrubbed.date))
-                        .foregroundStyle(tint.opacity(0.5))
-                        .lineStyle(StrokeStyle(lineWidth: 1.4, dash: [3, 3]))
-                    PointMark(x: .value("Selected", scrubbed.date), y: .value("Value", scrubbed.value))
-                        .foregroundStyle(tint.opacity(0.32))
-                        .symbolSize(180)
-                    PointMark(x: .value("Selected", scrubbed.date), y: .value("Value", scrubbed.value))
-                        .foregroundStyle(tint)
-                        .symbolSize(58)
-                } else {
-                    RuleMark(x: .value("Selected", scrubbed.date, unit: .day))
-                        .foregroundStyle(tint.opacity(0.5))
-                        .lineStyle(StrokeStyle(lineWidth: 1.4, dash: [3, 3]))
-                    PointMark(x: .value("Selected", scrubbed.date, unit: .day), y: .value("Value", scrubbed.value))
-                        .foregroundStyle(tint.opacity(0.32))
-                        .symbolSize(180)
-                    PointMark(x: .value("Selected", scrubbed.date, unit: .day), y: .value("Value", scrubbed.value))
-                        .foregroundStyle(tint)
-                        .symbolSize(58)
-                }
+                RuleMark(x: .value("Selected", scrubbed.date))
+                    .foregroundStyle(tint.opacity(0.5))
+                    .lineStyle(StrokeStyle(lineWidth: 1.4, dash: [3, 3]))
+                PointMark(x: .value("Selected", scrubbed.date), y: .value("Value", scrubbed.value))
+                    .foregroundStyle(tint.opacity(0.32))
+                    .symbolSize(180)
+                PointMark(x: .value("Selected", scrubbed.date), y: .value("Value", scrubbed.value))
+                    .foregroundStyle(tint)
+                    .symbolSize(58)
             }
         }
         .chartPlotStyle { $0.clipped() }
@@ -471,8 +427,8 @@ struct BaselineRangeChart: View {
         .chartXAxis {
             AxisMarks(values: xTicks) { value in
                 if let date = value.as(Date.self) {
-                    let isFirst = value.index == 0
-                    let isLast = value.index == value.count - 1
+                    let isFirst = value.count > 1 && value.index == 0
+                    let isLast = value.count > 1 && value.index == value.count - 1
                     AxisValueLabel(anchor: isFirst ? .topLeading : (isLast ? .topTrailing : .top)) {
                         Text(date, format: .dateTime.month(.abbreviated).day())
                             .font(.caption2)
@@ -494,10 +450,11 @@ struct BaselineRangeChart: View {
                 let diff = last - first
                 let pct = (diff / first) * 100.0
                 let sign = diff >= 0 ? "+" : "−"
+                let pctSign = pct >= 0 ? "+" : "−"
                 let core = formatMetricUnit(formatNumber(abs(diff)), unit: unit)
                 let good = (higherIsBetter ?? true) ? diff >= 0 : diff <= 0
                 let col = good ? BallastTheme.seafoam(for: scheme) : BallastTheme.brass(for: scheme)
-                return ("\(sign)\(core) (\(String(format: "%+.1f%%", pct)))", col)
+                return ("\(sign)\(core) (\(pctSign)\(String(format: "%.1f%%", abs(pct))))", col)
             }
             if let statusText, let statusColor { return (statusText, statusColor) }
         }
@@ -1024,8 +981,8 @@ struct SleepScheduleChart: View {
                 .chartXAxis {
                     AxisMarks(values: xTicks) { value in
                         if let date = value.as(Date.self) {
-                            let isFirst = value.index == 0
-                            let isLast = value.index == value.count - 1
+                            let isFirst = value.count > 1 && value.index == 0
+                            let isLast = value.count > 1 && value.index == value.count - 1
                             AxisValueLabel(anchor: isFirst ? .topLeading : (isLast ? .topTrailing : .top)) {
                                 Text(date, format: .dateTime.month(.abbreviated).day())
                                     .font(.caption2)
