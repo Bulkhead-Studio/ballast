@@ -271,23 +271,54 @@ import BulkheadHealth
 @MainActor @Test func hevyReconcilePreservesLinkedSessionAcrossOverlapResyncAndPrioritizesRoutineMatch() async throws {
     let directory = FileManager.default.temporaryDirectory.appending(path: UUID().uuidString)
     defer { try? FileManager.default.removeItem(at: directory) }
-    let state = BallastAppState(resolved: (directory, false))
+    let store = CoordinatedContainerFileStore(rootURL: directory)
 
     let completedSlotID = UUID()
+    let backstopSlotID = UUID()
     let plannedSlotA = UUID()
     let plannedSlotB = UUID()
     let oldHKID = UUID()
+    let backstopHKID = UUID()
     let startOld = BulkheadHealthCodec.parseISO8601("2026-01-10T10:00:00Z")!
+    let startBackstop = BulkheadHealthCodec.parseISO8601("2026-02-12T10:00:00Z")!
     let startDay = BulkheadHealthCodec.parseISO8601("2026-12-14T10:00:00Z")!
+    let oldDay = BulkheadHealthCodec.dayString(from: startOld)
+    let backstopDay = BulkheadHealthCodec.dayString(from: startBackstop)
+    let targetDay = BulkheadHealthCodec.dayString(from: startDay)
 
-    let oldSlot = TrainingSlot(id: completedSlotID, day: "2026-01-10", title: "Old Bench", activity: "strength_training")
-    let slotA = TrainingSlot(id: plannedSlotA, day: "2026-12-14", order: 0, title: "Session A", activity: "strength_training")
-    let slotB = TrainingSlot(id: plannedSlotB, day: "2026-12-14", order: 1, title: "Session B", activity: "strength_training")
+    try store.saveWorkout(WorkoutDeltaRecord(
+        externalUUID: oldHKID,
+        activityType: "strength_training",
+        start: startOld,
+        end: startOld.addingTimeInterval(2400),
+        durationSeconds: 2400,
+        sourceName: "Hevy"
+    ))
+    try store.saveWorkout(WorkoutDeltaRecord(
+        externalUUID: backstopHKID,
+        activityType: "strength_training",
+        start: startBackstop,
+        end: startBackstop.addingTimeInterval(2400),
+        durationSeconds: 2400,
+        sourceName: "Hevy"
+    ))
+
+    let state = BallastAppState(resolved: (directory, false))
+    let bench = StrengthExercise(name: "Bench Press")
+    let oldSlot = TrainingSlot(id: completedSlotID, day: oldDay, title: "Old Bench", activity: "strength_training", exercises: [bench])
+    let backstopSlot = TrainingSlot(id: backstopSlotID, day: backstopDay, title: "Backstop Bench", activity: "strength_training", exercises: [bench])
+    let slotA = TrainingSlot(id: plannedSlotA, day: targetDay, order: 0, title: "Session A", activity: "strength_training", exercises: [bench])
+    let slotB = TrainingSlot(id: plannedSlotB, day: targetDay, order: 1, title: "Session B", activity: "strength_training", exercises: [bench])
+
     try await state.saveTraining([
         .put(oldSlot),
-        .link(completedSlotID, workoutID: oldHKID),
+        .put(backstopSlot),
         .put(slotA),
         .put(slotB)
+    ], baseRevision: state.training.revision)
+    try await state.saveTraining([
+        .link(completedSlotID, workoutID: oldHKID),
+        .link(backstopSlotID, workoutID: backstopHKID)
     ], baseRevision: state.training.revision)
     let entries = state.training.entries
 
@@ -308,6 +339,16 @@ import BulkheadHealth
         endTime: startOld.addingTimeInterval(2400),
         exercises: []
     )
+    // Cached workout with linkedHealthWorkoutID but nil linkedSessionID exercises entryByWorkoutID backstop.
+    let cachedBackstop = HevyWorkoutRecord(
+        id: "hevy-backstop",
+        title: "Backstop Bench",
+        startTime: startBackstop,
+        endTime: startBackstop.addingTimeInterval(2400),
+        exercises: [],
+        linkedHealthWorkoutID: backstopHKID,
+        linkedSessionID: nil
+    )
     // Two same-day workouts: earlier one has NO routineId, later one matches plannedSlotB via routineId.
     let noRoutine = HevyWorkoutRecord(
         id: "hevy-a",
@@ -326,7 +367,7 @@ import BulkheadHealth
     )
 
     let merged = BallastAppState.reconcileHevyWorkouts(
-        existing: [cachedOld],
+        existing: [cachedOld, cachedBackstop],
         upserted: [incomingOverlap, noRoutine, exactRoutine],
         deletedIDs: [],
         healthWorkouts: [],
@@ -337,6 +378,8 @@ import BulkheadHealth
     #expect(byID["hevy-old"]?.linkedSessionID == completedSlotID)
     #expect(byID["hevy-old"]?.linkedHealthWorkoutID == oldHKID)
     #expect(byID["hevy-old"]?.title == "Old Bench (Edited)")
+    #expect(byID["hevy-backstop"]?.linkedSessionID == backstopSlotID)
+    #expect(merged.dirtyIDs.contains("hevy-backstop"))
     #expect(byID["hevy-b"]?.linkedSessionID == plannedSlotB)
     #expect(byID["hevy-a"]?.linkedSessionID == plannedSlotA)
 }
