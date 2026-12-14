@@ -18,6 +18,7 @@ struct TrainSessionDetail: View {
     @State private var copying: TrainingSlot?
     @State private var target: TrainTarget?
     @State private var removalRevision: Int?
+    @State private var inspectedHistory: WorkoutHistoryView.HistoryItem?
     @State private var busy = false
     @State private var failure: String?
 
@@ -85,6 +86,9 @@ struct TrainSessionDetail: View {
                 onSave(slot)
             }
         }
+        .sheet(item: $inspectedHistory) { item in
+            WorkoutHistoryDetailSheet(state: state, item: item) {}
+        }
         .sheet(item: $copying) { slot in
             TrainSessionEditor(state: state, slot: slot, isNew: true, onSave: onSave)
         }
@@ -108,6 +112,38 @@ struct TrainSessionDetail: View {
             let editable = state.ownsCalendar && entry?.status == .planned
             let library = state.training.strengthLibrary
             let revision = state.training.revision
+            let muscles = MuscleVolumeEngine.plannedVolume(slot: slot, library: library)
+
+            if !muscles.isEmpty {
+                let top = Array(muscles.prefix(5))
+                let peak = max(1.0, top.map(\.effectiveSets).max() ?? 1.0)
+                let seafoam = BallastTheme.seafoam(for: scheme)
+                Section("Target Muscles") {
+                    VStack(spacing: 8) {
+                        ForEach(top) { item in
+                            HStack(spacing: 10) {
+                                Text(item.muscle.displayName)
+                                    .font(.caption.weight(.semibold))
+                                    .frame(width: 90, alignment: .leading)
+                                GeometryReader { geo in
+                                    ZStack(alignment: .leading) {
+                                        Capsule().fill(Color.primary.opacity(scheme == .dark ? 0.10 : 0.08))
+                                        Capsule()
+                                            .fill(seafoam)
+                                            .frame(width: max(8, geo.size.width * min(1, item.effectiveSets / peak)))
+                                    }
+                                }
+                                .frame(height: 7)
+                                Text(item.effectiveSets.formatted(.number.precision(.fractionLength(0...1))))
+                                    .font(.caption.weight(.bold).monospacedDigit())
+                                    .foregroundStyle(seafoam)
+                                    .frame(width: 32, alignment: .trailing)
+                            }
+                        }
+                    }
+                    .padding(.vertical, 4)
+                }
+            }
 
             Section("Exercises") {
                 ForEach(merged) { group in
@@ -210,14 +246,39 @@ struct TrainSessionDetail: View {
 
         Section {
             if let linkedHevy {
-                VStack(alignment: .leading, spacing: 6) {
-                    Label("Logged in Hevy", systemImage: "checkmark.circle.fill")
-                        .font(.subheadline.weight(.semibold))
-                        .foregroundStyle(BallastTheme.seafoam(for: scheme))
-                    Text("\(linkedHevy.workingSetCount) working sets · \(Int(linkedHevy.totalTonnageKg.rounded())) kg tonnage · \(Int((linkedHevy.durationSeconds / 60).rounded())) min")
-                        .font(.caption.monospacedDigit())
-                        .foregroundStyle(.secondary)
+                Button {
+                    let hk = entry.workoutID.flatMap { wid in state.recentWorkouts.first { $0.externalUUID == wid } }
+                    inspectedHistory = WorkoutHistoryView.HistoryItem(
+                        id: "hevy-\(linkedHevy.id)",
+                        start: linkedHevy.startTime,
+                        end: linkedHevy.endTime,
+                        durationSeconds: linkedHevy.durationSeconds,
+                        title: linkedHevy.title,
+                        activityType: "strength_training",
+                        isStrength: true,
+                        healthWorkout: hk,
+                        hevyWorkout: linkedHevy,
+                        legacyLift: entry.lift,
+                        supplement: hk.flatMap { state.workoutSupplements[$0.externalUUID] }
+                    )
+                } label: {
+                    HStack {
+                        VStack(alignment: .leading, spacing: 6) {
+                            Label("Logged in Hevy", systemImage: "checkmark.circle.fill")
+                                .font(.subheadline.weight(.semibold))
+                                .foregroundStyle(BallastTheme.seafoam(for: scheme))
+                            Text("\(linkedHevy.workingSetCount) working sets · \(Int(linkedHevy.totalTonnageKg.rounded())) kg tonnage · \(Int((linkedHevy.durationSeconds / 60).rounded())) min")
+                                .font(.caption.monospacedDigit())
+                                .foregroundStyle(.secondary)
+                        }
+                        Spacer()
+                        Image(systemName: "chevron.right")
+                            .font(.caption.bold())
+                            .foregroundStyle(.tertiary)
+                    }
+                    .contentShape(Rectangle())
                 }
+                .buttonStyle(.plain)
             }
 
             if state.isHevyConnected {

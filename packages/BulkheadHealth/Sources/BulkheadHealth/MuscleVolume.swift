@@ -180,6 +180,22 @@ public enum MuscleVolumeEngine: Sendable {
         return accumulator.sortedEntries()
     }
 
+    public static func plannedVolume(
+        slot: TrainingSlot,
+        library: StrengthLibrary = StrengthLibrary()
+    ) -> [MuscleVolumeEntry] {
+        guard slot.isStrength else { return [] }
+        var accumulator = Accumulator()
+        for exercise in slot.exercises {
+            guard let variant = library.variant(exercise.variantID)
+                ?? HevyExerciseMatcher.matchVariant(title: exercise.name, library: library) else { continue }
+            let hard = isHardPrescription(exercise)
+            accumulator.add(primary: variant.primaryMuscles, secondary: variant.secondaryMuscles,
+                            sets: exercise.sets, hard: hard, tonnageKg: 0)
+        }
+        return accumulator.sortedEntries()
+    }
+
     /// Computes planned and performed muscle-group set volume across civil days `[fromDay, throughDay]`.
     /// Merges native legacy lifts and synced Hevy workouts without double-counting linked sessions.
     public static func weeklyVolume(

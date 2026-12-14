@@ -245,6 +245,13 @@ public struct SleepAssessment: Codable, Equatable, Sendable {
     public let breathingDisturbancesValue: Double?
     public let breathingDisturbancesElevated: Bool?
     public let sourceCount: Int?
+    public let deepHours: Double?
+    public let remHours: Double?
+    public let coreHours: Double?
+    public let awakeHours: Double?
+    public let inBedHours: Double?
+    public let bedtime: Date?
+    public let wakeTime: Date?
     public let formulaVersion: String
 
     public init(
@@ -260,6 +267,13 @@ public struct SleepAssessment: Codable, Equatable, Sendable {
         breathingDisturbancesValue: Double? = nil,
         breathingDisturbancesElevated: Bool? = nil,
         sourceCount: Int? = nil,
+        deepHours: Double? = nil,
+        remHours: Double? = nil,
+        coreHours: Double? = nil,
+        awakeHours: Double? = nil,
+        inBedHours: Double? = nil,
+        bedtime: Date? = nil,
+        wakeTime: Date? = nil,
         formulaVersion: String = "ballast.sleep.v2"
     ) {
         self.score = score
@@ -274,6 +288,13 @@ public struct SleepAssessment: Codable, Equatable, Sendable {
         self.breathingDisturbancesValue = breathingDisturbancesValue
         self.breathingDisturbancesElevated = breathingDisturbancesElevated
         self.sourceCount = sourceCount
+        self.deepHours = deepHours
+        self.remHours = remHours
+        self.coreHours = coreHours
+        self.awakeHours = awakeHours
+        self.inBedHours = inBedHours
+        self.bedtime = bedtime
+        self.wakeTime = wakeTime
         self.formulaVersion = formulaVersion
     }
 }
@@ -546,6 +567,7 @@ public struct BallastCockpitSnapshot: Codable, Equatable, Sendable {
     public let personalRecords: [CardioPersonalRecord]
     public let limitedAccessWarning: String?
     public let vitalsBaselines: [VitalsBaseline]?
+    public let activity: DailyActivitySummary?
     public var bodyTrends: BodyTrendSnapshot? = nil
 
     public init(
@@ -564,7 +586,8 @@ public struct BallastCockpitSnapshot: Codable, Equatable, Sendable {
         timeline: [TimelineEntry],
         personalRecords: [CardioPersonalRecord],
         limitedAccessWarning: String? = nil,
-        vitalsBaselines: [VitalsBaseline]? = nil
+        vitalsBaselines: [VitalsBaseline]? = nil,
+        activity: DailyActivitySummary? = nil
     ) {
         self.day = day
         self.generatedAt = generatedAt
@@ -582,6 +605,7 @@ public struct BallastCockpitSnapshot: Codable, Equatable, Sendable {
         self.personalRecords = personalRecords
         self.limitedAccessWarning = limitedAccessWarning
         self.vitalsBaselines = vitalsBaselines
+        self.activity = activity
     }
 }
 
@@ -628,6 +652,21 @@ public struct DailyTrendPoint: Codable, Equatable, Identifiable, Sendable {
     public let weightKg: Double?
     public let energyKcal: Double?
     public let hrvSeries: String?
+    public let whoopStrain: Double?
+    public let stressScore: Int?
+    public let energyLevel: Int?
+    public let respiratoryRateBPM: Double?
+    public let oxygenSaturationPercent: Double?
+    public let wristTemperatureCelsius: Double?
+    public let vo2Max: Double?
+    public let deepHours: Double?
+    public let remHours: Double?
+    public let coreHours: Double?
+    public let awakeHours: Double?
+    public let bedtimeMinutesFromMidnight: Double?
+    public let wakeMinutesFromMidnight: Double?
+    public let steps: Int?
+    public let exerciseMinutes: Double?
 
     public init(
         day: String,
@@ -639,7 +678,22 @@ public struct DailyTrendPoint: Codable, Equatable, Identifiable, Sendable {
         restingHeartRateBPM: Double?,
         weightKg: Double?,
         energyKcal: Double?,
-        hrvSeries: String? = nil
+        hrvSeries: String? = nil,
+        whoopStrain: Double? = nil,
+        stressScore: Int? = nil,
+        energyLevel: Int? = nil,
+        respiratoryRateBPM: Double? = nil,
+        oxygenSaturationPercent: Double? = nil,
+        wristTemperatureCelsius: Double? = nil,
+        vo2Max: Double? = nil,
+        deepHours: Double? = nil,
+        remHours: Double? = nil,
+        coreHours: Double? = nil,
+        awakeHours: Double? = nil,
+        bedtimeMinutesFromMidnight: Double? = nil,
+        wakeMinutesFromMidnight: Double? = nil,
+        steps: Int? = nil,
+        exerciseMinutes: Double? = nil
     ) {
         self.day = day
         self.recoveryScore = recoveryScore
@@ -651,6 +705,21 @@ public struct DailyTrendPoint: Codable, Equatable, Identifiable, Sendable {
         self.weightKg = weightKg
         self.energyKcal = energyKcal
         self.hrvSeries = hrvSeries
+        self.whoopStrain = whoopStrain
+        self.stressScore = stressScore
+        self.energyLevel = energyLevel
+        self.respiratoryRateBPM = respiratoryRateBPM
+        self.oxygenSaturationPercent = oxygenSaturationPercent
+        self.wristTemperatureCelsius = wristTemperatureCelsius
+        self.vo2Max = vo2Max
+        self.deepHours = deepHours
+        self.remHours = remHours
+        self.coreHours = coreHours
+        self.awakeHours = awakeHours
+        self.bedtimeMinutesFromMidnight = bedtimeMinutesFromMidnight
+        self.wakeMinutesFromMidnight = wakeMinutesFromMidnight
+        self.steps = steps
+        self.exerciseMinutes = exerciseMinutes
     }
 }
 
@@ -776,7 +845,8 @@ public struct BallastPhysiologyEngine: Sendable {
             timeline: timeline,
             personalRecords: prs,
             limitedAccessWarning: limitedAccessWarning,
-            vitalsBaselines: scores.baselines
+            vitalsBaselines: scores.baselines,
+            activity: targetSummary?.activity
         )
     }
 
@@ -917,19 +987,50 @@ public struct BallastPhysiologyEngine: Sendable {
         let targetDays = Array(sortedAscending.suffix(windowCount))
         let workoutsByDay = Dictionary(grouping: workouts) { BulkheadHealthCodec.dayString(from: $0.start, timeZone: timeZone) }
         let points: [DailyTrendPoint] = targetDays.map { summary in
-            let cockpit = dailyScores(targetDay: summary.day,
-                through: Array(sortedAscending.prefix { $0.day <= summary.day }), workoutsByDay: workoutsByDay)
+            let prefix = Array(sortedAscending.prefix { $0.day <= summary.day })
+            let cockpit = dailyScores(targetDay: summary.day, through: prefix, workoutsByDay: workoutsByDay)
+            let dayStress = evaluateDaytimeStress(
+                recovery: summary.recovery,
+                restingHRBaseline: cockpit.restingHR,
+                hrvBaseline: RobustBaseline.compute(
+                    metric: "hrv_sdnn",
+                    values: cockpit.previous.compactMap { $0.recovery?.hrvSDNNMs },
+                    minSigmaFloor: 8.0
+                )
+            )
+            let dayEnergy = evaluateEnergyBank(
+                recoveryScore: cockpit.recovery?.score,
+                sleepScore: cockpit.sleep?.score,
+                strainScore: cockpit.strain.score,
+                stressScore: dayStress?.score
+            )
+            let sleep = summary.sleep
             return DailyTrendPoint(
                 day: summary.day,
                 recoveryScore: cockpit.recovery?.score,
                 sleepScore: cockpit.sleep?.score,
-                sleepHours: summary.sleep?.totalHours,
+                sleepHours: sleep?.totalHours,
                 strainScore: cockpit.strain.score,
                 hrvMs: summary.recovery?.hrvRMSSDMs ?? summary.recovery?.hrvSDNNMs,
                 restingHeartRateBPM: summary.recovery?.restingHeartRateBPM,
                 weightKg: summary.bodyComposition?.weightKg,
                 energyKcal: summary.nutrition?.energyKcal,
-                hrvSeries: NightlyVital.hrvSource(summary.recovery)?.rawValue
+                hrvSeries: NightlyVital.hrvSource(summary.recovery)?.rawValue,
+                whoopStrain: cockpit.strain.whoopScale,
+                stressScore: dayStress?.score,
+                energyLevel: dayEnergy.currentLevel,
+                respiratoryRateBPM: summary.recovery?.respiratoryRateBPM,
+                oxygenSaturationPercent: summary.recovery?.oxygenSaturationPercent,
+                wristTemperatureCelsius: summary.recovery?.wristTemperatureCelsius,
+                vo2Max: summary.recovery?.vo2Max,
+                deepHours: sleep.map { $0.deepHours > 0 ? $0.deepHours : nil } ?? nil,
+                remHours: sleep.map { $0.remHours > 0 ? $0.remHours : nil } ?? nil,
+                coreHours: sleep.map { $0.coreHours > 0 ? $0.coreHours : nil } ?? nil,
+                awakeHours: sleep.map { $0.awakeHours > 0 ? $0.awakeHours : nil } ?? nil,
+                bedtimeMinutesFromMidnight: sleep?.bedtime.map { Self.signedMinutesFromMidnight($0, timeZone: timeZone) },
+                wakeMinutesFromMidnight: sleep?.wakeTime.map { Self.signedMinutesFromMidnight($0, timeZone: timeZone) },
+                steps: summary.activity?.steps.map { Int($0.rounded()) },
+                exerciseMinutes: summary.activity?.exerciseMinutes
             )
         }
         let healthspan = includeHealthspan ? evaluateHealthspan(allAscendingSummaries: sortedAscending) : nil
@@ -1315,7 +1416,7 @@ public struct BallastPhysiologyEngine: Sendable {
         let headline: String
         if flagged.count >= 2 {
             status = .alert
-            let names = flagged.map(\.metric).joined(separator: ", ")
+            let names = flagged.map { Self.humanMetricName($0.metric) }.joined(separator: ", ")
             headline = "\(flagged.count) vitals outside personal range (\(names)) — prioritize rest"
         } else if flagged.count == 1 {
             status = .watch
@@ -1430,8 +1531,28 @@ public struct BallastPhysiologyEngine: Sendable {
             napHours: sleep.napHours,
             breathingDisturbancesValue: sleep.breathingDisturbancesValue,
             breathingDisturbancesElevated: sleep.breathingDisturbancesElevated,
-            sourceCount: sleep.sourceCount
+            sourceCount: sleep.sourceCount,
+            deepHours: sleep.deepHours > 0 ? sleep.deepHours : nil,
+            remHours: sleep.remHours > 0 ? sleep.remHours : nil,
+            coreHours: sleep.coreHours > 0 ? sleep.coreHours : nil,
+            awakeHours: sleep.awakeHours > 0 ? sleep.awakeHours : nil,
+            inBedHours: sleep.inBedHours > 0 ? sleep.inBedHours : nil,
+            bedtime: sleep.bedtime,
+            wakeTime: sleep.wakeTime
         )
+    }
+
+    private static func humanMetricName(_ raw: String) -> String {
+        switch raw {
+        case "hrv_native_rmssd", "hrv_rmssd", "hrv_sdnn": return "HRV"
+        case "resting_heart_rate": return "Resting HR"
+        case "respiratory_rate": return "Respiratory Rate"
+        case "spo2": return "Blood Oxygen"
+        case "wrist_temperature": return "Wrist Temp"
+        case "sleeping_breathing_disturbances": return "Breathing Disturbances"
+        case "hypertension_event": return "Blood Pressure Alert"
+        default: return raw.replacingOccurrences(of: "_", with: " ").capitalized
+        }
     }
 
     public static func signedMinutesFromMidnight(_ date: Date, timeZone: TimeZone = .current) -> Double {

@@ -10,6 +10,8 @@ import BulkheadHealth
 struct TrendsView: View {
     @Bindable var state: BallastAppState
     @State private var selectedWindowDays: Int = 30
+    @State private var scrubbedRecoveryDate: Date?
+    @State private var scrubbedHRVDate: Date?
     @Environment(\.dynamicTypeSize) private var textSize
     @Environment(\.colorScheme) private var scheme
 
@@ -42,9 +44,7 @@ struct TrendsView: View {
 
                             if let sri = report.sleepRegularityIndex {
                                 NavigationLink {
-                                    List { SleepRegularityDetails(score: sri) }
-                                        .navigationTitle("Sleep Regularity")
-                                        .navigationBarTitleDisplayMode(.inline)
+                                    SleepRegularityDetailView(score: sri, points: report.points)
                                 } label: {
                                     HStack {
                                         Image(systemName: "bed.double.fill")
@@ -261,11 +261,25 @@ struct TrendsView: View {
         }
 
         return DisclosureGroup {
-            Text(pillar.summary)
-                .font(.subheadline)
-                .foregroundStyle(.secondary)
-                .frame(maxWidth: .infinity, alignment: .leading)
-                .padding(.top, 6)
+            VStack(alignment: .leading, spacing: 10) {
+                if let prior = pillar.prior60d, prior > 0 || pillar.current30d > 0 {
+                    DualComparisonBar(
+                        primaryLabel: "Last 30 days",
+                        primaryValue: pillar.current30d,
+                        primaryText: String(format: "%.1f %@", pillar.current30d, pillar.unit),
+                        primaryColor: color,
+                        secondaryLabel: "Prior 60 days",
+                        secondaryValue: prior,
+                        secondaryText: String(format: "%.1f %@", prior, pillar.unit),
+                        secondaryColor: .secondary.opacity(0.65)
+                    )
+                }
+                Text(pillar.summary)
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+            }
+            .padding(.top, 8)
         } label: {
             HStack(spacing: 12) {
                 ZStack {
@@ -363,62 +377,135 @@ struct TrendsView: View {
             if let last = recValues.last {
                 let avg = recValues.reduce(0, +) / Double(recValues.count)
                 let (status, icon, col) = levelBadge(value: last, baseline: avg, higherIsBetter: true, tolerance: 8)
-                BiomarkerSparklineRow(
-                    title: "Recovery Score",
-                    valueText: "\(Int(last.rounded()))%",
-                    statusText: status,
-                    statusIcon: icon,
-                    statusColor: col,
-                    values: recValues,
-                    lineColor: BulkheadPalette.gaugeEmerald,
-                    normalBandFraction: 0.35...0.75
-                )
+                let series = report.points.compactMap { pt -> MetricSeriesPoint? in
+                    guard let d = BulkheadHealthCodec.date(fromDayString: pt.day), let v = pt.recoveryScore else { return nil }
+                    return MetricSeriesPoint(day: pt.day, date: d, value: Double(v), isFlagged: v < 34)
+                }
+                NavigationLink {
+                    BiologyMetricDetailView(
+                        title: "Recovery Score",
+                        icon: "gauge.with.dots.needle.67percent",
+                        unit: "%",
+                        points: series,
+                        tint: BallastTheme.seafoam(for: scheme),
+                        normalBand: 50...85,
+                        yDomain: 0...100,
+                        precision: 0,
+                        higherIsBetter: true
+                    )
+                } label: {
+                    BiomarkerSparklineRow(
+                        title: "Recovery Score",
+                        valueText: "\(Int(last.rounded()))%",
+                        statusText: status,
+                        statusIcon: icon,
+                        statusColor: col,
+                        values: recValues,
+                        lineColor: BulkheadPalette.gaugeEmerald,
+                        normalBandFraction: 0.35...0.75
+                    )
+                }
+                .buttonStyle(.plain)
             }
 
             if let last = hrvValues.last {
                 let avg = hrvValues.reduce(0, +) / Double(hrvValues.count)
                 let (status, icon, col) = levelBadge(value: last, baseline: avg, higherIsBetter: true, tolerance: max(3, avg * 0.08))
-                BiomarkerSparklineRow(
-                    title: "Resting HRV",
-                    valueText: String(format: "%.1f ms", last),
-                    statusText: status,
-                    statusIcon: icon,
-                    statusColor: col,
-                    values: hrvValues,
-                    lineColor: .teal,
-                    normalBandFraction: 0.30...0.72
-                )
+                let series = report.points.compactMap { pt -> MetricSeriesPoint? in
+                    guard let d = BulkheadHealthCodec.date(fromDayString: pt.day), let v = pt.hrvMs else { return nil }
+                    return MetricSeriesPoint(day: pt.day, date: d, value: v)
+                }
+                NavigationLink {
+                    BiologyMetricDetailView(
+                        title: "Resting HRV",
+                        icon: "waveform.path.ecg",
+                        unit: "ms",
+                        points: series,
+                        tint: BallastTheme.seafoam(for: scheme),
+                        normalBand: (avg * 0.85)...(avg * 1.15),
+                        precision: 1,
+                        higherIsBetter: true
+                    )
+                } label: {
+                    BiomarkerSparklineRow(
+                        title: "Resting HRV",
+                        valueText: String(format: "%.1f ms", last),
+                        statusText: status,
+                        statusIcon: icon,
+                        statusColor: col,
+                        values: hrvValues,
+                        lineColor: .teal,
+                        normalBandFraction: 0.30...0.72
+                    )
+                }
+                .buttonStyle(.plain)
             }
 
             if let last = rhrValues.last {
                 let avg = rhrValues.reduce(0, +) / Double(rhrValues.count)
                 let (status, icon, col) = levelBadge(value: last, baseline: avg, higherIsBetter: false, tolerance: 2.0)
-                BiomarkerSparklineRow(
-                    title: "Resting HR",
-                    valueText: String(format: "%.1f bpm", last),
-                    statusText: status,
-                    statusIcon: icon,
-                    statusColor: col,
-                    values: rhrValues,
-                    lineColor: .pink,
-                    normalBandFraction: 0.28...0.68
-                )
+                let series = report.points.compactMap { pt -> MetricSeriesPoint? in
+                    guard let d = BulkheadHealthCodec.date(fromDayString: pt.day), let v = pt.restingHeartRateBPM else { return nil }
+                    return MetricSeriesPoint(day: pt.day, date: d, value: v)
+                }
+                NavigationLink {
+                    BiologyMetricDetailView(
+                        title: "Resting HR",
+                        icon: "heart.fill",
+                        unit: "bpm",
+                        points: series,
+                        tint: BallastTheme.coral(for: scheme),
+                        normalBand: (avg - 2.5)...(avg + 2.5),
+                        precision: 1,
+                        higherIsBetter: false
+                    )
+                } label: {
+                    BiomarkerSparklineRow(
+                        title: "Resting HR",
+                        valueText: String(format: "%.1f bpm", last),
+                        statusText: status,
+                        statusIcon: icon,
+                        statusColor: col,
+                        values: rhrValues,
+                        lineColor: .pink,
+                        normalBandFraction: 0.28...0.68
+                    )
+                }
+                .buttonStyle(.plain)
             }
 
             if let last = sleepValues.last {
                 let goal = state.config.sleepGoalHours
                 let (status, icon, col) = levelBadge(value: last, baseline: goal, higherIsBetter: true, tolerance: 0.5)
                 let mins = Int((last * 60).rounded())
-                BiomarkerSparklineRow(
-                    title: "Sleep Duration",
-                    valueText: "\(mins / 60)h \(mins % 60)m",
-                    statusText: status,
-                    statusIcon: icon,
-                    statusColor: col,
-                    values: sleepValues,
-                    lineColor: .indigo,
-                    normalBandFraction: 0.40...0.80
-                )
+                let series = report.points.compactMap { pt -> MetricSeriesPoint? in
+                    guard let d = BulkheadHealthCodec.date(fromDayString: pt.day), let v = pt.sleepHours else { return nil }
+                    return MetricSeriesPoint(day: pt.day, date: d, value: v)
+                }
+                NavigationLink {
+                    BiologyMetricDetailView(
+                        title: "Sleep Duration",
+                        icon: "moon.fill",
+                        unit: "h",
+                        points: series,
+                        tint: BallastTheme.steelBlue(for: scheme),
+                        normalBand: (goal - 0.5)...(goal + 0.75),
+                        precision: 1,
+                        higherIsBetter: true
+                    )
+                } label: {
+                    BiomarkerSparklineRow(
+                        title: "Sleep Duration",
+                        valueText: "\(mins / 60)h \(mins % 60)m",
+                        statusText: status,
+                        statusIcon: icon,
+                        statusColor: col,
+                        values: sleepValues,
+                        lineColor: .indigo,
+                        normalBandFraction: 0.40...0.80
+                    )
+                }
+                .buttonStyle(.plain)
             }
         }
     }
@@ -466,56 +553,77 @@ struct TrendsView: View {
     }
 
     private func recoveryAndStrainChart(_ points: [DailyTrendPoint]) -> some View {
-        VStack(alignment: .leading, spacing: 10) {
-            let legend = textSize.isAccessibilitySize
-                ? AnyLayout(VStackLayout(alignment: .leading, spacing: 8))
-                : AnyLayout(HStackLayout(spacing: 18))
-            legend {
-                chartKey("Recovery", color: BulkheadPalette.gaugeEmerald, dashed: false)
-                chartKey("Strain", color: BulkheadPalette.marineBrass, dashed: true)
+        let dated: [(point: DailyTrendPoint, date: Date)] = points.compactMap { pt in
+            guard let d = BulkheadHealthCodec.date(fromDayString: pt.day) else { return nil }
+            return (pt, d)
+        }
+        let scrubbed = scrubbedRecoveryDate.flatMap { sel in
+            dated.min { abs($0.date.timeIntervalSince(sel)) < abs($1.date.timeIntervalSince(sel)) }
+        }
+        return VStack(alignment: .leading, spacing: 10) {
+            HStack {
+                let legend = textSize.isAccessibilitySize
+                    ? AnyLayout(VStackLayout(alignment: .leading, spacing: 8))
+                    : AnyLayout(HStackLayout(spacing: 18))
+                legend {
+                    chartKey("Recovery", color: BulkheadPalette.gaugeEmerald, dashed: false)
+                    chartKey("Strain", color: BulkheadPalette.marineBrass, dashed: true)
+                }
+                .accessibilityElement(children: .combine)
+                .accessibilityAddTraits(.isHeader)
+                Spacer(minLength: 4)
+                if let scrubbed {
+                    let recTxt = scrubbed.point.recoveryScore.map { "\($0)%" } ?? "—"
+                    Text("\(scrubbed.date.formatted(.dateTime.month(.abbreviated).day())) · \(recTxt) / \(scrubbed.point.strainScore)")
+                        .font(.caption2.weight(.bold).monospacedDigit())
+                        .foregroundStyle(BallastTheme.seafoam(for: scheme))
+                }
             }
-            .accessibilityElement(children: .combine)
-            .accessibilityAddTraits(.isHeader)
 
             Chart {
-                ForEach(points) { pt in
-                    if let dayDate = BulkheadHealthCodec.date(fromDayString: pt.day) {
-                        if let rec = pt.recoveryScore {
-                            AreaMark(
-                                x: .value("Date", dayDate, unit: .day),
-                                y: .value("Recovery", rec)
+                ForEach(dated, id: \.point.id) { item in
+                    if let rec = item.point.recoveryScore {
+                        AreaMark(
+                            x: .value("Date", item.date, unit: .day),
+                            y: .value("Recovery", rec)
+                        )
+                        .foregroundStyle(
+                            LinearGradient(
+                                colors: [BulkheadPalette.gaugeEmerald.opacity(0.28), BulkheadPalette.gaugeEmerald.opacity(0.02)],
+                                startPoint: .top,
+                                endPoint: .bottom
                             )
-                            .foregroundStyle(
-                                LinearGradient(
-                                    colors: [BulkheadPalette.gaugeEmerald.opacity(0.28), BulkheadPalette.gaugeEmerald.opacity(0.02)],
-                                    startPoint: .top,
-                                    endPoint: .bottom
-                                )
-                            )
-                            .interpolationMethod(.catmullRom)
-
-                            LineMark(
-                                x: .value("Date", dayDate, unit: .day),
-                                y: .value("Recovery", rec),
-                                series: .value("Metric", "Recovery")
-                            )
-                            .foregroundStyle(BulkheadPalette.gaugeEmerald)
-                            .lineStyle(StrokeStyle(lineWidth: 2.2))
-                            .interpolationMethod(.catmullRom)
-                        }
+                        )
+                        .interpolationMethod(.catmullRom)
 
                         LineMark(
-                            x: .value("Date", dayDate, unit: .day),
-                            y: .value("Strain", pt.strainScore),
-                            series: .value("Metric", "Strain")
+                            x: .value("Date", item.date, unit: .day),
+                            y: .value("Recovery", rec),
+                            series: .value("Metric", "Recovery")
                         )
-                        .foregroundStyle(BulkheadPalette.marineBrass)
-                        .lineStyle(StrokeStyle(lineWidth: 1.8, dash: [4, 3]))
+                        .foregroundStyle(BulkheadPalette.gaugeEmerald)
+                        .lineStyle(StrokeStyle(lineWidth: 2.2))
                         .interpolationMethod(.catmullRom)
                     }
+
+                    LineMark(
+                        x: .value("Date", item.date, unit: .day),
+                        y: .value("Strain", item.point.strainScore),
+                        series: .value("Metric", "Strain")
+                    )
+                    .foregroundStyle(BulkheadPalette.marineBrass)
+                    .lineStyle(StrokeStyle(lineWidth: 1.8, dash: [4, 3]))
+                    .interpolationMethod(.catmullRom)
+                }
+
+                if let scrubbed {
+                    RuleMark(x: .value("Selected", scrubbed.date, unit: .day))
+                        .foregroundStyle(Color.primary.opacity(0.35))
+                        .lineStyle(StrokeStyle(lineWidth: 1.2, dash: [3, 3]))
                 }
             }
             .chartYScale(domain: 0...100)
+            .chartXSelection(value: $scrubbedRecoveryDate)
             .chartXAxis {
                 AxisMarks(values: .automatic(desiredCount: 5)) { _ in
                     AxisGridLine()
@@ -528,7 +636,13 @@ struct TrendsView: View {
     }
 
     private func hrvChart(_ report: BallastTrendsReport) -> some View {
-        let hrvPoints = report.points.filter { $0.hrvMs != nil }
+        let hrvPoints: [(point: DailyTrendPoint, date: Date, hrv: Double)] = report.points.compactMap { pt in
+            guard let d = BulkheadHealthCodec.date(fromDayString: pt.day), let v = pt.hrvMs else { return nil }
+            return (pt, d, v)
+        }
+        let scrubbed = scrubbedHRVDate.flatMap { sel in
+            hrvPoints.min { abs($0.date.timeIntervalSince(sel)) < abs($1.date.timeIntervalSince(sel)) }
+        }
         let series = state.config.vitalsOutlierDiscovery ? report.vitals?.series ?? [] : []
         let markedDays = Set(series.filter { $0.metric.hasPrefix("hrv_") }.flatMap { signal in
             signal.markers.map { signal.metric + $0.day }
@@ -538,7 +652,11 @@ struct TrendsView: View {
                 Label("Nocturnal HRV", systemImage: "waveform.path.ecg")
                     .font(.subheadline.weight(.semibold))
                 Spacer()
-                if let latestHRV = hrvPoints.last?.hrvMs {
+                if let scrubbed {
+                    Text("\(scrubbed.date.formatted(.dateTime.month(.abbreviated).day())) · \(Int(scrubbed.hrv.rounded())) ms")
+                        .font(.caption.weight(.bold).monospacedDigit())
+                        .foregroundStyle(.cyan)
+                } else if let latestHRV = hrvPoints.last?.hrv {
                     Text("\(Int(latestHRV.rounded())) ms")
                         .font(.caption.weight(.bold).monospacedDigit())
                         .foregroundStyle(BallastInk.emerald(for: scheme))
@@ -550,26 +668,32 @@ struct TrendsView: View {
                     .font(.caption)
                     .foregroundStyle(.secondary)
             } else {
-                Chart(hrvPoints) { pt in
-                    if let dayDate = BulkheadHealthCodec.date(fromDayString: pt.day), let hrv = pt.hrvMs {
-                        let marked = markedDays.contains((pt.hrvSeries ?? "") + pt.day)
+                Chart {
+                    ForEach(hrvPoints, id: \.point.id) { item in
+                        let marked = markedDays.contains((item.point.hrvSeries ?? "") + item.point.day)
                         LineMark(
-                            x: .value("Date", dayDate, unit: .day),
-                            y: .value("HRV (ms)", hrv),
-                            series: .value("Source", pt.hrvSeries ?? "HRV")
+                            x: .value("Date", item.date, unit: .day),
+                            y: .value("HRV (ms)", item.hrv),
+                            series: .value("Source", item.point.hrvSeries ?? "HRV")
                         )
                         .foregroundStyle(Color.cyan)
                         .lineStyle(StrokeStyle(lineWidth: 2.2))
                         .interpolationMethod(.catmullRom)
 
                         PointMark(
-                            x: .value("Date", dayDate, unit: .day),
-                            y: .value("HRV (ms)", hrv)
+                            x: .value("Date", item.date, unit: .day),
+                            y: .value("HRV (ms)", item.hrv)
                         )
                         .foregroundStyle(marked ? Color.orange : Color.cyan)
                         .symbolSize(marked ? 48 : 16)
                     }
+                    if let scrubbed {
+                        RuleMark(x: .value("Selected", scrubbed.date, unit: .day))
+                            .foregroundStyle(Color.cyan.opacity(0.45))
+                            .lineStyle(StrokeStyle(lineWidth: 1.2, dash: [3, 3]))
+                    }
                 }
+                .chartXSelection(value: $scrubbedHRVDate)
                 .chartXAxis {
                     AxisMarks(values: .automatic(desiredCount: 5)) { _ in
                         AxisGridLine()
@@ -612,5 +736,69 @@ struct TrendsView: View {
         case "body_fat": return "scalemass.fill"
         default: return "sparkles"
         }
+    }
+}
+
+private struct BiologyMetricDetailView: View {
+    let title: String
+    let icon: String
+    let unit: String
+    let points: [MetricSeriesPoint]
+    let tint: Color
+    var normalBand: ClosedRange<Double>? = nil
+    var yDomain: ClosedRange<Double>? = nil
+    var precision: Int = 1
+    var higherIsBetter: Bool? = nil
+    @Environment(\.colorScheme) private var scheme
+
+    var body: some View {
+        ScrollView {
+            VStack(spacing: 16) {
+                BaselineRangeChart(
+                    title: title,
+                    icon: icon,
+                    unit: unit,
+                    points: points,
+                    tint: tint,
+                    normalBand: normalBand,
+                    yDomainOverride: yDomain,
+                    precision: precision,
+                    higherIsBetter: higherIsBetter,
+                    chartHeight: 210
+                )
+
+                if points.count >= 2 {
+                    let recent7 = Array(points.suffix(7))
+                    let prior7 = Array(points.dropLast(min(7, points.count)).suffix(7))
+                    if !recent7.isEmpty && !prior7.isEmpty {
+                        let recentAvg = recent7.map(\.value).reduce(0, +) / Double(recent7.count)
+                        let priorAvg = prior7.map(\.value).reduce(0, +) / Double(prior7.count)
+                        let fmt: (Double) -> String = { v in
+                            let num = precision == 0 ? "\(Int(v.rounded()))" : String(format: "%.\(precision)f", v)
+                            return unit.isEmpty ? num : "\(num) \(unit)"
+                        }
+                        VStack(alignment: .leading, spacing: 12) {
+                            Text("7-Day Shift")
+                                .font(.headline.weight(.bold))
+                            DualComparisonBar(
+                                primaryLabel: "Last 7 days",
+                                primaryValue: recentAvg,
+                                primaryText: fmt(recentAvg),
+                                primaryColor: tint,
+                                secondaryLabel: "Prior 7 days",
+                                secondaryValue: priorAvg,
+                                secondaryText: fmt(priorAvg),
+                                secondaryColor: .secondary.opacity(0.65)
+                            )
+                        }
+                        .ballastCard(cornerRadius: 20, padding: 16)
+                    }
+                }
+            }
+            .padding(16)
+        }
+        .background(BallastTheme.canvas(for: scheme))
+        .navigationTitle(title)
+        .navigationBarTitleDisplayMode(.inline)
     }
 }

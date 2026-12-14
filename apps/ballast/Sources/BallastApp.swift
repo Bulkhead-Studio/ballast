@@ -15,12 +15,26 @@ enum BallastTab: CaseIterable, Hashable, Sendable {
     case today, train, weight, biology, nutrition
 }
 
-enum DailyDetail: String {
-    case recovery = "Recovery"
-    case strain = "Strain"
-    case sleep = "Sleep"
-    case vitals = "Vitals"
-    case dayLog = "Day Log"
+enum DailyDetail: Hashable {
+    case recovery
+    case strain
+    case sleep
+    case energy
+    case stress
+    case vitals(metric: String? = nil)
+    case dayLog
+
+    var title: String {
+        switch self {
+        case .recovery: "Recovery"
+        case .strain: "Strain"
+        case .sleep: "Sleep"
+        case .energy: "Energy Bank"
+        case .stress: "Daytime Stress"
+        case .vitals: "Health Monitor"
+        case .dayLog: "Timeline"
+        }
+    }
 }
 
 enum BallastSheet: Hashable, Identifiable {
@@ -222,7 +236,12 @@ struct BallastRootView: View {
             case .trainingReview: TrainingReviewSheet(state: state)
             case .daily(let detail):
                 if let cockpit = state.cockpit {
-                    DailyDetailSheet(detail: detail, cockpit: cockpit, explanation: state.recoveryExplanation)
+                    DailyDetailSheet(
+                        detail: detail,
+                        cockpit: cockpit,
+                        explanation: state.recoveryExplanation,
+                        state: state
+                    )
                 } else {
                     ContentUnavailableView("No daily data", systemImage: "calendar")
                 }

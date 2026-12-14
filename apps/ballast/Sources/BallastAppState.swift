@@ -70,8 +70,8 @@ final class BallastAppState {
     var recentWorkouts: [WorkoutDeltaRecord] = []
     var workoutSupplements: [UUID: WorkoutSupplement] = [:]
     var healthNutrition: NutritionSummary?
-    private(set) var hrvHistory: [Double?] = []
-    private(set) var restingHistory: [Double?] = []
+    var hrvHistory: [Double?] = []
+    var restingHistory: [Double?] = []
     private(set) var reportRevision = 0
     private(set) var trendsUnavailable = false
     private var trendsRevision: Int?

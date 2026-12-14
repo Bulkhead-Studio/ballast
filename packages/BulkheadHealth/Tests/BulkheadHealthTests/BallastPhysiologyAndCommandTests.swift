@@ -640,4 +640,76 @@ private func buildBaselineHistory(
     #expect(cockpit.healthMonitor.status == .alert)
     #expect(cockpit.healthMonitor.checks.contains { $0.metric == "sleeping_breathing_disturbances" && $0.status == .elevated })
     #expect(cockpit.healthMonitor.checks.contains { $0.metric == "hypertension_event" && $0.status == .elevated })
+    #expect(!cockpit.healthMonitor.headline.contains("sleeping_breathing_disturbances"))
+}
+
+@Test func sleepStagesActivityAndEnrichedTrendPointsPopulateAndDecodeLegacyJSON() throws {
+    let utc = TimeZone(secondsFromGMT: 0)!
+    let bed = BulkheadHealthCodec.parseISO8601("2026-12-09T23:15:00Z")!
+    let wake = BulkheadHealthCodec.parseISO8601("2026-12-10T07:05:00Z")!
+    let summary = DailyHealthSummary(
+        day: "2026-12-10",
+        updatedAt: wake,
+        sleep: SleepSummary(
+            totalHours: 7.5,
+            deepHours: 1.5,
+            remHours: 1.8,
+            coreHours: 4.2,
+            awakeHours: 0.3,
+            inBedHours: 7.8,
+            bedtime: bed,
+            wakeTime: wake,
+            efficiencyPercent: 96.0
+        ),
+        recovery: RecoverySummary(
+            hrvSDNNMs: 65,
+            hrvRMSSDMs: 62,
+            restingHeartRateBPM: 51,
+            vo2Max: 49.5,
+            respiratoryRateBPM: 14.2,
+            oxygenSaturationPercent: 98.4,
+            wristTemperatureCelsius: 36.4,
+            daytimeAverageHeartRateBPM: 68
+        ),
+        activity: DailyActivitySummary(steps: 9840.0, activeEnergyKcal: 620, exerciseMinutes: 48)
+    )
+
+    let engine = BallastPhysiologyEngine(sleepGoalHours: 7.5, timeZone: utc)
+    let cockpit = engine.evaluateCockpit(targetDay: "2026-12-10", dailySummaries: [summary], workouts: [])
+    #expect(cockpit.sleep?.deepHours == 1.5)
+    #expect(cockpit.sleep?.remHours == 1.8)
+    #expect(cockpit.sleep?.coreHours == 4.2)
+    #expect(cockpit.sleep?.awakeHours == 0.3)
+    #expect(cockpit.sleep?.bedtime == bed)
+    #expect(cockpit.sleep?.wakeTime == wake)
+    #expect(cockpit.activity?.steps == 9840.0)
+
+    let trends = engine.evaluateTrends(days: 7, dailySummaries: [summary], workouts: [])
+    let pt = try #require(trends.points.first)
+    #expect(pt.respiratoryRateBPM == 14.2)
+    #expect(pt.oxygenSaturationPercent == 98.4)
+    #expect(pt.wristTemperatureCelsius == 36.4)
+    #expect(pt.vo2Max == 49.5)
+    #expect(pt.deepHours == 1.5)
+    #expect(pt.remHours == 1.8)
+    #expect(pt.steps == 9840)
+    #expect(pt.exerciseMinutes == 48)
+    #expect(pt.whoopStrain != nil)
+    #expect(pt.stressScore != nil)
+    #expect(pt.energyLevel != nil)
+    #expect(pt.bedtimeMinutesFromMidnight == -45.0)
+
+    // Backwards-compatible decoding of legacy SleepAssessment & DailyTrendPoint JSON without new optional keys.
+    let legacySleepJSON = Data(#"{"score":84,"totalHours":7.5,"targetNeedHours":7.5,"sleepDebtHours":0,"formulaVersion":"ballast.sleep.v2"}"#.utf8)
+    let decodedSleep = try BulkheadHealthCodec.makeDecoder().decode(SleepAssessment.self, from: legacySleepJSON)
+    #expect(decodedSleep.score == 84)
+    #expect(decodedSleep.deepHours == nil)
+    #expect(decodedSleep.bedtime == nil)
+
+    let legacyPointJSON = Data(#"{"day":"2026-12-10","strainScore":42}"#.utf8)
+    let decodedPoint = try BulkheadHealthCodec.makeDecoder().decode(DailyTrendPoint.self, from: legacyPointJSON)
+    #expect(decodedPoint.day == "2026-12-10")
+    #expect(decodedPoint.strainScore == 42)
+    #expect(decodedPoint.whoopStrain == nil)
+    #expect(decodedPoint.respiratoryRateBPM == nil)
 }

@@ -25,6 +25,7 @@ struct TrainView: View {
     @AppStorage("ballast.train.dismissedReceiptID") private var dismissedReceiptID = ""
     @State private var showUpdateToast = false
     @State private var selectedDay: String?
+    @State private var selectedPRWorkout: WorkoutHistoryView.HistoryItem?
     @State private var newSlot: TrainingSlot?
     @State private var editingProgram: TrainingProgram?
     @State private var copying = false
@@ -176,7 +177,10 @@ struct TrainView: View {
                     }
                 }
             }
-            .sheet(item: $newSlot) { slot in
+            .sheet(item: $selectedPRWorkout) { item in
+            WorkoutHistoryDetailSheet(state: state, item: item) {}
+        }
+        .sheet(item: $newSlot) { slot in
                 TrainSessionEditor(state: state, slot: slot, isNew: true, onSave: focus)
             }
             .sheet(item: $editingProgram) { block in
@@ -460,67 +464,69 @@ struct TrainView: View {
             Button {
                 path.append(.session(entry.id))
             } label: {
-                HStack(spacing: 12) {
-                    Image(systemName: trainingIcon(for: slot.activity))
-                        .font(.title3.weight(.semibold))
-                        .foregroundStyle(accent)
-                        .frame(width: 44, height: 44)
-                        .background(accent.opacity(0.14), in: RoundedRectangle(cornerRadius: 13, style: .continuous))
+                VStack(alignment: .leading, spacing: 10) {
+                    HStack(spacing: 12) {
+                        Image(systemName: trainingIcon(for: slot.activity))
+                            .font(.title3.weight(.semibold))
+                            .foregroundStyle(accent)
+                            .frame(width: 44, height: 44)
+                            .background(accent.opacity(0.14), in: RoundedRectangle(cornerRadius: 13, style: .continuous))
 
-                    VStack(alignment: .leading, spacing: 3) {
-                        HStack(spacing: 6) {
-                            Text(slot.title)
-                                .font(.headline)
-                                .foregroundStyle(.primary)
-                                .lineLimit(2)
-                            if entry.status == .completed || linkedHevy != nil {
-                                Image(systemName: "checkmark.circle.fill")
-                                    .font(.subheadline)
-                                    .foregroundStyle(seafoam)
+                        VStack(alignment: .leading, spacing: 3) {
+                            HStack(spacing: 6) {
+                                Text(slot.title)
+                                    .font(.headline)
+                                    .foregroundStyle(.primary)
+                                    .lineLimit(2)
+                                if entry.status == .completed || linkedHevy != nil {
+                                    Image(systemName: "checkmark.circle.fill")
+                                        .font(.subheadline)
+                                        .foregroundStyle(seafoam)
+                                }
                             }
+
+                            Text(meta)
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                                .lineLimit(1)
                         }
 
-                        Text(meta)
-                            .font(.caption)
-                            .foregroundStyle(.secondary)
-                            .lineLimit(1)
+                        Spacer(minLength: 4)
+
+                        Image(systemName: "chevron.right")
+                            .font(.caption.bold())
+                            .foregroundStyle(.tertiary)
                     }
 
-                    Spacer(minLength: 4)
-
-                    Image(systemName: "chevron.right")
-                        .font(.caption.bold())
-                        .foregroundStyle(.tertiary)
+                    // Compact inline preview of first 3 exercises (tappable with the card body)
+                    if slot.isStrength && !mergedExercises.isEmpty {
+                        VStack(alignment: .leading, spacing: 4) {
+                            ForEach(mergedExercises.prefix(3)) { group in
+                                HStack {
+                                    Text(group.name)
+                                        .font(.caption.weight(.medium))
+                                        .foregroundStyle(.primary)
+                                        .lineLimit(1)
+                                    Spacer(minLength: 6)
+                                    Text("\(group.totalWorkingSets) sets")
+                                        .font(.caption.monospacedDigit())
+                                        .foregroundStyle(.secondary)
+                                }
+                            }
+                            if mergedExercises.count > 3 {
+                                Text("+\(mergedExercises.count - 3) more exercises")
+                                    .font(.caption2)
+                                    .foregroundStyle(.secondary)
+                            }
+                        }
+                        .padding(.vertical, 8)
+                        .padding(.horizontal, 10)
+                        .background(BallastTheme.well(for: scheme), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+                    }
                 }
                 .contentShape(Rectangle())
             }
             .buttonStyle(.plain)
-
-            // Compact inline preview of first 3 exercises or cardio goal + 1-tap launch CTA
-            if slot.isStrength && !mergedExercises.isEmpty {
-                VStack(alignment: .leading, spacing: 4) {
-                    ForEach(mergedExercises.prefix(3)) { group in
-                        HStack {
-                            Text(group.name)
-                                .font(.caption.weight(.medium))
-                                .foregroundStyle(.primary)
-                                .lineLimit(1)
-                            Spacer(minLength: 6)
-                            Text("\(group.totalWorkingSets) sets")
-                                .font(.caption.monospacedDigit())
-                                .foregroundStyle(.secondary)
-                        }
-                    }
-                    if mergedExercises.count > 3 {
-                        Text("+\(mergedExercises.count - 3) more exercises")
-                            .font(.caption2)
-                            .foregroundStyle(.secondary)
-                    }
-                }
-                .padding(.vertical, 8)
-                .padding(.horizontal, 10)
-                .background(BallastTheme.well(for: scheme), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
-            }
 
             if entry.status == .planned {
                 HStack(spacing: 10) {
@@ -779,9 +785,12 @@ struct TrainView: View {
                         case .spike: BallastTheme.coral(for: scheme)
                         }
                         NavigationLink {
-                            List { TrainingLoadDetails(load: acwr) }
-                                .navigationTitle("Training Load")
-                                .navigationBarTitleDisplayMode(.inline)
+                            TrainingLoadDetailView(load: acwr, points: state.trendsReport?.points ?? [])
+                                .task {
+                                    if state.trendsReport == nil && state.features.recovery {
+                                        await state.reloadTrends(days: 30)
+                                    }
+                                }
                         } label: {
                             SemiCircularLoadGauge(
                                 title: "Cardio",
@@ -832,22 +841,33 @@ struct TrainView: View {
 
                 VStack(spacing: 12) {
                     ForEach(prs) { pr in
-                        HStack {
-                            Image(systemName: "trophy.fill")
-                                .font(.subheadline)
-                                .foregroundStyle(BallastTheme.brass(for: scheme))
-                                .frame(width: 24)
-                            VStack(alignment: .leading, spacing: 2) {
-                                Text(recordCategoryTitle(pr.category))
-                                    .font(.subheadline.weight(.semibold))
-                                Text("\(pr.activityType.capitalized) · \(pr.achievedAt.formatted(date: .abbreviated, time: .omitted))")
-                                    .font(.caption)
-                                    .foregroundStyle(.secondary)
+                        Button {
+                            openPRWorkout(pr)
+                        } label: {
+                            HStack {
+                                Image(systemName: "trophy.fill")
+                                    .font(.subheadline)
+                                    .foregroundStyle(BallastTheme.brass(for: scheme))
+                                    .frame(width: 24)
+                                VStack(alignment: .leading, spacing: 2) {
+                                    Text(recordCategoryTitle(pr.category))
+                                        .font(.subheadline.weight(.semibold))
+                                        .foregroundStyle(.primary)
+                                    Text("\(pr.activityType.capitalized) · \(pr.achievedAt.formatted(date: .abbreviated, time: .omitted))")
+                                        .font(.caption)
+                                        .foregroundStyle(.secondary)
+                                }
+                                Spacer()
+                                Text(formatPR(pr))
+                                    .font(.subheadline.weight(.bold).monospacedDigit())
+                                    .foregroundStyle(.primary)
+                                Image(systemName: "chevron.right")
+                                    .font(.caption2.bold())
+                                    .foregroundStyle(.tertiary)
                             }
-                            Spacer()
-                            Text(formatPR(pr))
-                                .font(.subheadline.weight(.bold).monospacedDigit())
+                            .contentShape(Rectangle())
                         }
+                        .buttonStyle(.plain)
                     }
                 }
                 .ballastCard(cornerRadius: 18, padding: 14)
@@ -871,6 +891,29 @@ struct TrainView: View {
             return String(format: "%d:%02d/km", total / 60, total % 60)
         }
         return String(format: "%.1f %@", pr.value, pr.unit)
+    }
+
+    private func openPRWorkout(_ pr: CardioPersonalRecord) {
+        Task {
+            let hw = state.recentWorkouts.first { $0.externalUUID == pr.workoutID }
+                ?? (await state.loadHealthWorkoutsForHistory(limit: 200)).first { $0.externalUUID == pr.workoutID }
+            guard let hw else { return }
+            let sup = state.workoutSupplements[hw.externalUUID]
+            let title = sup?.title ?? hw.brandName ?? WorkoutActivityCatalog.descriptor(for: hw.activityType).displayName
+            selectedPRWorkout = WorkoutHistoryView.HistoryItem(
+                id: "hk-\(hw.externalUUID.uuidString)",
+                start: hw.start,
+                end: hw.end,
+                durationSeconds: hw.durationSeconds,
+                title: title,
+                activityType: hw.activityType,
+                isStrength: WorkoutActivityCatalog.isStrength(hw.activityType),
+                healthWorkout: hw,
+                hevyWorkout: state.hevyWorkout(forHealthID: hw.externalUUID),
+                legacyLift: nil,
+                supplement: sup
+            )
+        }
     }
 
     // MARK: - Smart Default Program Selection

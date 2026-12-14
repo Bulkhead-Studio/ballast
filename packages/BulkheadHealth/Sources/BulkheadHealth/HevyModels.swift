@@ -536,7 +536,7 @@ public struct MergedStrengthExercise: Equatable, Identifiable, Sendable {
         return normalizeName(a.name) == normalizeName(b.name)
     }
 
-    static func normalizeName(_ raw: String) -> String {
+    public static func normalizeName(_ raw: String) -> String {
         raw.lowercased()
             .replacingOccurrences(of: "-", with: " ")
             .replacingOccurrences(of: "_", with: " ")

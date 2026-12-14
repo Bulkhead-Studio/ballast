@@ -114,8 +114,8 @@ struct TodayCockpitView: View {
 
                     if (state.hrvHistory.last ?? nil) != nil || (state.restingHistory.last ?? nil) != nil {
                         adaptiveRow {
-                            vitalTile("Resting HRV", unit: "ms", values: state.hrvHistory, color: BallastTheme.seafoam(for: scheme), icon: "waveform.path.ecg")
-                            vitalTile("Resting HR", unit: "bpm", values: state.restingHistory, color: BallastTheme.coral(for: scheme), icon: "heart.fill")
+                            vitalTile("Resting HRV", metricKey: "hrv", unit: "ms", values: state.hrvHistory, color: BallastTheme.seafoam(for: scheme), icon: "waveform.path.ecg")
+                            vitalTile("Resting HR", metricKey: "resting_heart_rate", unit: "bpm", values: state.restingHistory, color: BallastTheme.coral(for: scheme), icon: "heart.fill")
                         }
                     }
 
@@ -153,7 +153,7 @@ struct TodayCockpitView: View {
             score(.strain, "Strain", icon: "flame.fill", String(format: "%.1f", strain.whoopScale),
                   cue: String(format: "Aim %.1f–%.1f", strain.targetRange.minWhoopScale, strain.targetRange.maxWhoopScale),
                   color: BallastTheme.brass(for: scheme))
-            score(.strain, "Energy", icon: "bolt.fill", "\(energy.currentLevel)%",
+            score(.energy, "Energy", icon: "bolt.fill", "\(energy.currentLevel)%",
                   cue: cockpit.recovery == nil && sleep == nil ? "Estimated" : energy.stateLabel, color: BallastTheme.seafoam(for: scheme))
         }
     }
@@ -250,9 +250,9 @@ struct TodayCockpitView: View {
 
             VStack(spacing: 10) {
                 if let stress = cockpit.stress {
-                    Button { state.sheet = .daily(.vitals) } label: {
+                    Button { state.sheet = .daily(.stress) } label: {
                         HStack(spacing: 14) {
-                            VStack(alignment: .leading, spacing: 6) {
+                            VStack(alignment: .leading, spacing: 8) {
                                 HStack(spacing: 6) {
                                     Circle()
                                         .fill(stressColor(stress.score))
@@ -261,13 +261,8 @@ struct TodayCockpitView: View {
                                         .font(.subheadline.weight(.semibold))
                                         .foregroundStyle(.primary)
                                 }
-                                Text(stress.detail)
-                                    .font(.caption)
-                                    .foregroundStyle(.secondary)
-                                    .lineLimit(2)
-                                    .multilineTextAlignment(.leading)
 
-                                HStack(spacing: 18) {
+                                HStack(spacing: 16) {
                                     if let avgHR = stress.daytimeAverageHeartRateBPM {
                                         VStack(alignment: .leading, spacing: 1) {
                                             Text("\(Int(avgHR.rounded())) bpm")
@@ -282,10 +277,20 @@ struct TodayCockpitView: View {
                                             Text("Baseline").font(.caption2).foregroundStyle(.secondary)
                                         }
                                     }
+                                    if let avgHR = stress.daytimeAverageHeartRateBPM, let baseHR = stress.restingBaselineBPM {
+                                        let diff = Int((avgHR - baseHR).rounded())
+                                        VStack(alignment: .leading, spacing: 1) {
+                                            Text(String(format: "%+d", diff))
+                                                .font(.subheadline.weight(.bold).monospacedDigit())
+                                                .foregroundStyle(stressColor(stress.score))
+                                            Text("Delta").font(.caption2).foregroundStyle(.secondary)
+                                        }
+                                    }
                                 }
                             }
                             Spacer(minLength: 4)
                             stressDial(score: stress.score, band: stress.band)
+                            chevron
                         }
                         .contentShape(Rectangle())
                         .ballastCard(cornerRadius: 20, padding: 15)
@@ -293,9 +298,12 @@ struct TodayCockpitView: View {
                     .buttonStyle(.plain)
                 }
 
-                Button { state.sheet = .daily(.strain) } label: {
-                    SegmentedEnergyBar(level: cockpit.energyBank.currentLevel)
-                        .ballastCard(cornerRadius: 18, padding: 14)
+                Button { state.sheet = .daily(.energy) } label: {
+                    HStack(spacing: 8) {
+                        SegmentedEnergyBar(level: cockpit.energyBank.currentLevel)
+                        chevron
+                    }
+                    .ballastCard(cornerRadius: 18, padding: 14)
                 }
                 .buttonStyle(.plain)
             }
@@ -312,12 +320,24 @@ struct TodayCockpitView: View {
         let tint = stressColor(score)
         let frac = Double(max(0, min(100, score))) / 100.0
         return ZStack {
-            Circle()
-                .stroke(Color.primary.opacity(0.10), lineWidth: 6)
-            Circle()
-                .trim(from: 0, to: frac)
-                .stroke(tint, style: StrokeStyle(lineWidth: 6, lineCap: .round))
-                .rotationEffect(.degrees(-90))
+            Canvas { context, size in
+                let center = CGPoint(x: size.width / 2, y: size.height / 2)
+                let radius = min(size.width, size.height) / 2 - 2
+                let ticks = 32
+                for i in 0..<ticks {
+                    let f = Double(i) / Double(ticks)
+                    let rad = (135.0 + f * 270.0) * .pi / 180.0
+                    var tick = Path()
+                    tick.move(to: CGPoint(x: center.x + (radius - 6) * cos(rad), y: center.y + (radius - 6) * sin(rad)))
+                    tick.addLine(to: CGPoint(x: center.x + radius * cos(rad), y: center.y + radius * sin(rad)))
+                    let filled = f <= frac && score > 0
+                    context.stroke(
+                        tick,
+                        with: .color(filled ? tint : Color.primary.opacity(scheme == .dark ? 0.14 : 0.10)),
+                        style: StrokeStyle(lineWidth: 2, lineCap: .round)
+                    )
+                }
+            }
             VStack(spacing: 0) {
                 Text("\(score)")
                     .font(.system(.headline, design: .rounded, weight: .bold))
@@ -336,19 +356,24 @@ struct TodayCockpitView: View {
         let checks = cockpit.healthMonitor.checks
         let cols = Array(repeating: GridItem(.flexible(), spacing: 10), count: textSize >= .xxLarge ? 1 : 2)
         return VStack(alignment: .leading, spacing: 10) {
-            HStack {
-                Text("Health Monitor")
-                    .font(.headline.weight(.bold))
-                Spacer()
-                Text(cockpit.healthMonitor.vitalsTitle)
-                    .font(.caption.weight(.semibold))
-                    .foregroundStyle(monitorColor(cockpit.healthMonitor.status))
+            Button { state.sheet = .daily(.vitals(metric: nil)) } label: {
+                HStack {
+                    Text("Health Monitor")
+                        .font(.headline.weight(.bold))
+                        .foregroundStyle(.primary)
+                    Spacer()
+                    Text(cockpit.healthMonitor.vitalsTitle)
+                        .font(.caption.weight(.semibold))
+                        .foregroundStyle(monitorColor(cockpit.healthMonitor.status))
+                    chevron
+                }
+                .padding(.horizontal, 2)
             }
-            .padding(.horizontal, 2)
+            .buttonStyle(.plain)
 
             LazyVGrid(columns: cols, spacing: 10) {
                 ForEach(checks) { check in
-                    Button { state.sheet = .daily(.vitals) } label: {
+                    Button { state.sheet = .daily(.vitals(metric: check.metric)) } label: {
                         biomarkerTile(check)
                     }
                     .buttonStyle(.plain)
@@ -463,30 +488,37 @@ struct TodayCockpitView: View {
                         .frame(maxWidth: .infinity, alignment: .leading)
                 } else {
                     ForEach(items) { entry in
-                        HStack(spacing: 12) {
-                            Image(systemName: timelineIcon(entry.kind))
-                                .font(.subheadline.weight(.semibold))
-                                .foregroundStyle(timelineColor(entry.kind))
-                                .frame(width: 36, height: 36)
-                                .background(timelineColor(entry.kind).opacity(0.14), in: .circle)
-
-                            VStack(alignment: .leading, spacing: 2) {
-                                Text(entry.timestamp.formatted(date: .omitted, time: .shortened))
-                                    .font(.caption2.monospacedDigit())
-                                    .foregroundStyle(.secondary)
-                                Text(entry.title)
+                        Button {
+                            openTimelineEntry(entry)
+                        } label: {
+                            HStack(spacing: 12) {
+                                Image(systemName: timelineIcon(entry.kind))
                                     .font(.subheadline.weight(.semibold))
-                                    .foregroundStyle(.primary)
-                                    .lineLimit(1)
-                                if !entry.subtitle.isEmpty {
-                                    Text(entry.subtitle)
-                                        .font(.caption)
+                                    .foregroundStyle(timelineColor(entry.kind))
+                                    .frame(width: 36, height: 36)
+                                    .background(timelineColor(entry.kind).opacity(0.14), in: .circle)
+
+                                VStack(alignment: .leading, spacing: 2) {
+                                    Text(entry.timestamp.formatted(date: .omitted, time: .shortened))
+                                        .font(.caption2.monospacedDigit())
                                         .foregroundStyle(.secondary)
+                                    Text(entry.title)
+                                        .font(.subheadline.weight(.semibold))
+                                        .foregroundStyle(.primary)
                                         .lineLimit(1)
+                                    if !entry.subtitle.isEmpty {
+                                        Text(entry.subtitle)
+                                            .font(.caption)
+                                            .foregroundStyle(.secondary)
+                                            .lineLimit(1)
+                                    }
                                 }
+                                Spacer(minLength: 4)
+                                chevron
                             }
-                            Spacer(minLength: 4)
+                            .contentShape(Rectangle())
                         }
+                        .buttonStyle(.plain)
                     }
                 }
 
@@ -526,19 +558,37 @@ struct TodayCockpitView: View {
         }
     }
 
+    private func openTimelineEntry(_ entry: TimelineEntry) {
+        switch entry.kind {
+        case .sleep:
+            state.sheet = .daily(.sleep)
+        case .workout:
+            state.sheet = .daily(.dayLog)
+        case .weighIn:
+            if state.tabs.contains(.weight) { state.selectedTab = .weight } else { state.sheet = .daily(.dayLog) }
+        case .nutrition:
+            if state.tabs.contains(.nutrition) { state.selectedTab = .nutrition } else { state.sheet = .daily(.dayLog) }
+        case .journal:
+            state.sheet = .daily(.dayLog)
+        }
+    }
+
     // MARK: - HRV / RHR Tiles & Brief
 
-    @ViewBuilder private func vitalTile(_ label: String, unit: String, values: [Double?], color: Color, icon: String) -> some View {
+    @ViewBuilder private func vitalTile(_ label: String, metricKey: String, unit: String, values: [Double?], color: Color, icon: String) -> some View {
         if let last = values.last ?? nil {
-            Button { state.sheet = .daily(.vitals) } label: {
+            Button { state.sheet = .daily(.vitals(metric: metricKey)) } label: {
                 VStack(alignment: .leading, spacing: 9) {
                     HStack(spacing: 6) {
                         Image(systemName: icon).foregroundStyle(color)
                         Text(label).foregroundStyle(.secondary)
+                        Spacer(minLength: 0)
+                        chevron
                     }.font(.subheadline.weight(.medium))
                     HStack(alignment: .lastTextBaseline, spacing: 4) {
                         Text(last, format: .number.precision(.fractionLength(1)))
                             .font(.system(.title2, design: .rounded, weight: .bold))
+                            .monospacedDigit()
                         Text(unit).font(.caption).foregroundStyle(.secondary)
                         Spacer(minLength: 0)
                     }

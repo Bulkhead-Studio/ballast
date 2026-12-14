@@ -4,6 +4,7 @@
 // WHY: Moves workout logs off Train's primary planning canvas into a fast, scannable review & management screen.
 
 import SwiftUI
+import Charts
 import BulkheadUI
 import BulkheadHealth
 
@@ -326,12 +327,18 @@ struct WorkoutHistoryDetailSheet: View {
     @Environment(\.colorScheme) private var scheme
     @State private var editingNotes = false
     @State private var confirmDelete = false
+    @State private var inspectedExerciseTitle: String?
 
     var body: some View {
         NavigationStack {
             ScrollView {
                 VStack(spacing: 14) {
                     summaryCard
+
+                    let muscles = sessionMuscleVolume
+                    if !muscles.isEmpty {
+                        muscleVolumeCard(muscles)
+                    }
 
                     if let hevy = item.hevyWorkout {
                         hevyExercisesSection(hevy)
@@ -400,7 +407,60 @@ struct WorkoutHistoryDetailSheet: View {
                     }
                 }
             }
+            .sheet(isPresented: Binding(get: { inspectedExerciseTitle != nil }, set: { if !$0 { inspectedExerciseTitle = nil } })) {
+                if let title = inspectedExerciseTitle {
+                    HevyExerciseProgressionSheet(title: title, workouts: state.hevyWorkouts)
+                }
+            }
         }
+    }
+
+    private var sessionMuscleVolume: [MuscleVolumeEntry] {
+        if let hevy = item.hevyWorkout {
+            return MuscleVolumeEngine.workoutVolume(hevy: hevy, templates: state.hevyState.templatesByID, library: state.training.strengthLibrary)
+        }
+        if let lift = item.legacyLift {
+            return MuscleVolumeEngine.workoutVolume(lift: lift, library: state.training.strengthLibrary)
+        }
+        return []
+    }
+
+    private func muscleVolumeCard(_ muscles: [MuscleVolumeEntry]) -> some View {
+        let topMuscles = Array(muscles.prefix(6))
+        let peak = max(1.0, topMuscles.map(\.effectiveSets).max() ?? 1.0)
+        let seafoam = BallastTheme.seafoam(for: scheme)
+        return VStack(alignment: .leading, spacing: 10) {
+            HStack {
+                Text("Muscle Volume")
+                    .font(.headline.weight(.bold))
+                Spacer()
+                Text("Effective sets")
+                    .font(.caption2.weight(.semibold))
+                    .foregroundStyle(.secondary)
+            }
+            ForEach(topMuscles) { entry in
+                VStack(alignment: .leading, spacing: 4) {
+                    HStack {
+                        Text(entry.muscle.displayName)
+                            .font(.caption.weight(.semibold))
+                        Spacer()
+                        Text("\(entry.effectiveSets.formatted(.number.precision(.fractionLength(0...1)))) sets")
+                            .font(.caption.weight(.bold).monospacedDigit())
+                            .foregroundStyle(seafoam)
+                    }
+                    GeometryReader { geo in
+                        ZStack(alignment: .leading) {
+                            Capsule().fill(Color.primary.opacity(scheme == .dark ? 0.10 : 0.08))
+                            Capsule()
+                                .fill(seafoam)
+                                .frame(width: max(8, geo.size.width * min(1, entry.effectiveSets / peak)))
+                        }
+                    }
+                    .frame(height: 7)
+                }
+            }
+        }
+        .ballastCard(cornerRadius: 20, padding: 16)
     }
 
     private var summaryCard: some View {
@@ -459,16 +519,27 @@ struct WorkoutHistoryDetailSheet: View {
 
             ForEach(Array(hevy.exercises.enumerated()), id: \.offset) { _, exercise in
                 VStack(alignment: .leading, spacing: 8) {
-                    HStack {
-                        Text(exercise.title)
-                            .font(.subheadline.weight(.bold))
-                        Spacer()
-                        if let best = exercise.best1RMKg {
-                            Text("e1RM \(Int(best.rounded())) kg")
-                                .font(.caption2.weight(.semibold).monospacedDigit())
-                                .foregroundStyle(BallastTheme.seafoam(for: scheme))
+                    Button {
+                        inspectedExerciseTitle = exercise.title
+                    } label: {
+                        HStack {
+                            Text(exercise.title)
+                                .font(.subheadline.weight(.bold))
+                                .foregroundStyle(.primary)
+                                .multilineTextAlignment(.leading)
+                            Spacer()
+                            if let best = exercise.best1RMKg {
+                                Text("e1RM \(Int(best.rounded())) kg")
+                                    .font(.caption2.weight(.semibold).monospacedDigit())
+                                    .foregroundStyle(BallastTheme.seafoam(for: scheme))
+                            }
+                            Image(systemName: "chart.xyaxis.line")
+                                .font(.caption2.weight(.bold))
+                                .foregroundStyle(.tertiary)
                         }
+                        .contentShape(Rectangle())
                     }
+                    .buttonStyle(.plain)
 
                     if let notes = exercise.notes, !notes.isEmpty {
                         Text(notes).font(.caption).foregroundStyle(.secondary)
@@ -533,21 +604,200 @@ struct WorkoutHistoryDetailSheet: View {
     }
 
     private func healthTelemetrySection(_ hw: WorkoutDeltaRecord) -> some View {
-        VStack(alignment: .leading, spacing: 10) {
-            if hw.averageHeartRateBPM != nil || hw.activeEnergyKcal != nil || !hw.heartRateZones.isEmpty || !hw.segments.isEmpty {
-                Text("Apple Health Telemetry")
-                    .font(.headline.weight(.bold))
-                    .padding(.horizontal, 2)
+        let hasMetrics = hw.averageHeartRateBPM != nil
+            || hw.activeEnergyKcal != nil
+            || hw.runningPowerAvgWatts != nil
+            || hw.cyclingPowerAvgWatts != nil
+            || hw.elevationAscendedMeters != nil
+            || !hw.heartRateZones.isEmpty
+            || !hw.segments.isEmpty
 
-                WorkoutRow(
-                    workout: hw,
-                    supplement: state.workoutSupplements[hw.externalUUID],
-                    isExpanded: true,
-                    onToggle: {}
-                )
-                .ballastCard(cornerRadius: 18, padding: 14)
+        return Group {
+            if hasMetrics {
+                VStack(alignment: .leading, spacing: 12) {
+                    Text("Apple Health Telemetry")
+                        .font(.headline.weight(.bold))
+                        .padding(.horizontal, 2)
+
+                    // Compact telemetry metrics grid
+                    let kpis = telemetryKPIs(for: hw)
+                    if !kpis.isEmpty {
+                        LazyVGrid(columns: [GridItem(.flexible(), spacing: 8), GridItem(.flexible(), spacing: 8)], spacing: 8) {
+                            ForEach(kpis, id: \.label) { kpi in
+                                HStack(spacing: 8) {
+                                    Image(systemName: kpi.icon)
+                                        .font(.caption.weight(.bold))
+                                        .foregroundStyle(kpi.color)
+                                        .frame(width: 26, height: 26)
+                                        .background(kpi.color.opacity(0.14), in: Circle())
+                                    VStack(alignment: .leading, spacing: 1) {
+                                        Text(kpi.label).font(.caption2).foregroundStyle(.secondary)
+                                        Text(kpi.value).font(.subheadline.weight(.bold).monospacedDigit())
+                                    }
+                                    Spacer(minLength: 0)
+                                }
+                                .padding(10)
+                                .background(BallastTheme.well(for: scheme), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+                            }
+                        }
+                        .ballastCard(cornerRadius: 18, padding: 14)
+                    }
+
+                    if !hw.heartRateZones.isEmpty {
+                        heartRateZonesCard(hw.heartRateZones)
+                    }
+
+                    if !hw.segments.isEmpty {
+                        lapSplitsCard(hw.segments)
+                    }
+                }
             }
         }
+    }
+
+    private func telemetryKPIs(for hw: WorkoutDeltaRecord) -> [(label: String, value: String, icon: String, color: Color)] {
+        var out: [(String, String, String, Color)] = []
+        let seafoam = BallastTheme.seafoam(for: scheme)
+        let brass = BallastTheme.brass(for: scheme)
+        let coral = BallastTheme.coral(for: scheme)
+        let blue = BallastTheme.steelBlue(for: scheme)
+
+        if let hr = hw.averageHeartRateBPM {
+            out.append(("Avg Heart Rate", "\(Int(hr.rounded())) bpm", "heart.fill", coral))
+        }
+        if let kcal = hw.activeEnergyKcal {
+            out.append(("Active Energy", "\(Int(kcal.rounded())) kcal", "flame.fill", brass))
+        }
+        if let pace = hw.paceSecondsPerKilometer, WorkoutActivityCatalog.isRunning(hw.activityType) {
+            let total = Int(pace.rounded())
+            out.append(("Avg Pace", String(format: "%d:%02d/km", total / 60, total % 60), "speedometer", seafoam))
+        }
+        if let power = hw.cyclingPowerAvgWatts ?? hw.runningPowerAvgWatts {
+            out.append(("Avg Power", "\(Int(power.rounded())) W", "bolt.fill", blue))
+        }
+        if let elev = hw.elevationAscendedMeters, elev >= 1 {
+            out.append(("Elevation", "\(Int(elev.rounded())) m", "arrow.up.right", seafoam))
+        }
+        if let effort = hw.effortScore {
+            out.append(("Effort", String(format: "%.0f / 10", effort), "gauge.high", brass))
+        }
+        return out
+    }
+
+    private func heartRateZonesCard(_ zones: [WorkoutHeartRateZoneDuration]) -> some View {
+        let total = max(1.0, zones.reduce(0.0) { $0 + $1.durationSeconds })
+        return VStack(alignment: .leading, spacing: 10) {
+            Text("Heart Rate Zones")
+                .font(.subheadline.weight(.bold))
+            ForEach(zones, id: \.zoneIndex) { z in
+                let fraction = min(1.0, max(0.0, z.durationSeconds / total))
+                let pct = Int((fraction * 100).rounded())
+                let tint = hrZoneColor(z.zoneIndex)
+                HStack(spacing: 8) {
+                    Text("Z\(z.zoneIndex)")
+                        .font(.caption.weight(.bold).monospacedDigit())
+                        .foregroundStyle(tint)
+                        .frame(width: 24, alignment: .leading)
+                    GeometryReader { geo in
+                        ZStack(alignment: .leading) {
+                            Capsule().fill(Color.primary.opacity(scheme == .dark ? 0.10 : 0.08))
+                            Capsule()
+                                .fill(tint)
+                                .frame(width: max(6, geo.size.width * fraction))
+                        }
+                    }
+                    .frame(height: 9)
+                    Text("\(formatSeconds(z.durationSeconds)) · \(pct)%")
+                        .font(.caption2.weight(.semibold).monospacedDigit())
+                        .foregroundStyle(.secondary)
+                        .frame(width: 74, alignment: .trailing)
+                }
+            }
+        }
+        .ballastCard(cornerRadius: 18, padding: 14)
+    }
+
+    private func lapSplitsCard(_ segments: [WorkoutSegmentRecord]) -> some View {
+        let seafoam = BallastTheme.seafoam(for: scheme)
+        let pacedLaps = segments.enumerated().compactMap { idx, seg -> (lap: Int, paceSec: Double, duration: Double)? in
+            guard let pace = seg.paceSecondsPerKilometer, pace > 0 else { return nil }
+            return (idx + 1, pace, seg.durationSeconds)
+        }
+        return VStack(alignment: .leading, spacing: 10) {
+            Text("Splits · \(segments.count) laps")
+                .font(.subheadline.weight(.bold))
+
+            if pacedLaps.count >= 2 {
+                let minP = pacedLaps.map(\.paceSec).min() ?? 240
+                let maxP = pacedLaps.map(\.paceSec).max() ?? 420
+                Chart(pacedLaps, id: \.lap) { lap in
+                    BarMark(
+                        x: .value("Lap", "L\(lap.lap)"),
+                        y: .value("Pace", lap.paceSec / 60.0)
+                    )
+                    .foregroundStyle(lap.paceSec <= minP + 8 ? seafoam : BallastTheme.steelBlue(for: scheme))
+                    .cornerRadius(4)
+                }
+                .chartYScale(domain: max(0, (minP - 30) / 60.0)...((maxP + 20) / 60.0))
+                .chartYAxis {
+                    AxisMarks(position: .trailing, values: .automatic(desiredCount: 3)) { value in
+                        AxisGridLine(stroke: StrokeStyle(lineWidth: 0.6))
+                            .foregroundStyle(Color.primary.opacity(0.08))
+                        if let m = value.as(Double.self) {
+                            let s = Int((m * 60).rounded())
+                            AxisValueLabel {
+                                Text(String(format: "%d:%02d", s / 60, s % 60))
+                                    .font(.caption2.monospacedDigit())
+                                    .foregroundStyle(.secondary)
+                            }
+                        }
+                    }
+                }
+                .frame(height: 120)
+            }
+
+            ForEach(Array(segments.prefix(12).enumerated()), id: \.offset) { idx, seg in
+                HStack {
+                    Text("Lap \(idx + 1)")
+                        .font(.caption.weight(.bold))
+                        .frame(width: 44, alignment: .leading)
+                    Text(formatSeconds(seg.durationSeconds))
+                        .font(.caption.monospacedDigit())
+                        .foregroundStyle(.secondary)
+                    Spacer()
+                    if let dist = seg.distanceMeters, dist > 0 {
+                        Text(String(format: "%.2f km", dist / 1000.0))
+                            .font(.caption.monospacedDigit())
+                            .foregroundStyle(.secondary)
+                    }
+                    if let pace = seg.paceSecondsPerKilometer {
+                        let s = Int(pace.rounded())
+                        Text(String(format: "%d:%02d/km", s / 60, s % 60))
+                            .font(.caption.weight(.bold).monospacedDigit())
+                            .foregroundStyle(seafoam)
+                    }
+                }
+                .padding(.vertical, 2)
+            }
+        }
+        .ballastCard(cornerRadius: 18, padding: 14)
+    }
+
+    private func hrZoneColor(_ zone: Int) -> Color {
+        switch zone {
+        case 1: BallastTheme.steelBlue(for: scheme)
+        case 2: BallastTheme.seafoam(for: scheme)
+        case 3: BallastTheme.brass(for: scheme)
+        case 4: .orange
+        default: BallastTheme.coral(for: scheme)
+        }
+    }
+
+    private func formatSeconds(_ seconds: Double) -> String {
+        let total = Int(max(0, seconds).rounded())
+        let m = total / 60
+        let s = total % 60
+        return String(format: "%d:%02d", m, s)
     }
 
     private func notesCard(_ hw: WorkoutDeltaRecord) -> some View {
@@ -608,5 +858,135 @@ struct WorkoutHistoryDetailSheet: View {
             return "\(d)s"
         }
         return "Completed"
+    }
+}
+
+// MARK: - Hevy Exercise Progression Sheet (Interactive e1RM & Tonnage Chart)
+
+private struct HevyExerciseProgressionSheet: View {
+    let title: String
+    let workouts: [HevyWorkoutRecord]
+    @Environment(\.dismiss) private var dismiss
+    @Environment(\.colorScheme) private var scheme
+
+    private struct SessionPoint: Identifiable {
+        let id: String
+        let date: Date
+        let best1RM: Double?
+        let bestWeight: Double?
+        let tonnage: Double
+        let setsSummary: String
+    }
+
+    private var sessions: [SessionPoint] {
+        let targetNorm = MergedStrengthExercise.normalizeName(title)
+        return workouts.compactMap { workout -> SessionPoint? in
+            let matching = workout.exercises.filter { MergedStrengthExercise.normalizeName($0.title) == targetNorm }
+            guard !matching.isEmpty else { return nil }
+            let working = matching.flatMap(\.workingSets)
+            let best1RM = matching.compactMap(\.best1RMKg).max()
+            let bestWeight = working.compactMap(\.weightKg).max()
+            let tonnage = matching.reduce(0.0) { $0 + $1.tonnageKg }
+            let summary = working.prefix(4).map { set in
+                if let w = set.weightKg, w > 0, let r = set.reps {
+                    let wStr = w.truncatingRemainder(dividingBy: 1) == 0 ? "\(Int(w))" : String(format: "%.1f", w)
+                    return "\(wStr)×\(r)"
+                }
+                if let r = set.reps { return "\(r) reps" }
+                return "\(set.durationSeconds ?? 0)s"
+            }.joined(separator: " · ")
+            return SessionPoint(
+                id: workout.id,
+                date: workout.startTime,
+                best1RM: best1RM,
+                bestWeight: bestWeight,
+                tonnage: tonnage,
+                setsSummary: summary
+            )
+        }
+        .sorted { $0.date < $1.date }
+    }
+
+    var body: some View {
+        let rows = sessions
+        let e1rmSeries = rows.compactMap { s -> MetricSeriesPoint? in
+            guard let v = s.best1RM, v > 0 else { return nil }
+            return MetricSeriesPoint(id: "rm-\(s.id)", day: BulkheadHealthCodec.dayString(from: s.date), date: s.date, value: v)
+        }
+        let seafoam = BallastTheme.seafoam(for: scheme)
+        let brass = BallastTheme.brass(for: scheme)
+
+        NavigationStack {
+            ScrollView {
+                VStack(spacing: 16) {
+                    if !e1rmSeries.isEmpty {
+                        BaselineRangeChart(
+                            title: "Estimated 1RM",
+                            icon: "dumbbell.fill",
+                            unit: "kg",
+                            points: e1rmSeries,
+                            tint: seafoam,
+                            precision: 1,
+                            higherIsBetter: true,
+                            allowWindowToggle: false,
+                            chartHeight: 190
+                        )
+                    }
+
+                    let tonnageSeries = rows.filter { $0.tonnage > 0 }.map {
+                        MetricSeriesPoint(id: "vol-\($0.id)", day: BulkheadHealthCodec.dayString(from: $0.date), date: $0.date, value: $0.tonnage)
+                    }
+                    if tonnageSeries.count >= 2 {
+                        BaselineRangeChart(
+                            title: "Session Volume",
+                            icon: "scalemass.fill",
+                            unit: "kg",
+                            points: tonnageSeries,
+                            tint: brass,
+                            precision: 0,
+                            higherIsBetter: true,
+                            allowWindowToggle: false,
+                            chartHeight: 150
+                        )
+                    }
+
+                    VStack(alignment: .leading, spacing: 10) {
+                        Text("Recent Sessions · \(rows.count)")
+                            .font(.headline.weight(.bold))
+                            .padding(.horizontal, 2)
+
+                        ForEach(rows.reversed().prefix(12)) { row in
+                            HStack(spacing: 10) {
+                                VStack(alignment: .leading, spacing: 3) {
+                                    Text(row.date.formatted(date: .abbreviated, time: .omitted))
+                                        .font(.caption.weight(.bold))
+                                        .foregroundStyle(.secondary)
+                                    Text(row.setsSummary.isEmpty ? "Logged" : row.setsSummary)
+                                        .font(.subheadline.weight(.medium).monospacedDigit())
+                                        .lineLimit(1)
+                                }
+                                Spacer()
+                                if let rm = row.best1RM {
+                                    Text("\(Int(rm.rounded())) kg")
+                                        .font(.subheadline.weight(.bold).monospacedDigit())
+                                        .foregroundStyle(seafoam)
+                                }
+                            }
+                            .ballastCard(cornerRadius: 16, padding: 12)
+                        }
+                    }
+                }
+                .padding(16)
+            }
+            .background(BallastTheme.canvas(for: scheme))
+            .navigationTitle(title)
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .confirmationAction) {
+                    Button("Done") { dismiss() }
+                        .fontWeight(.semibold)
+                }
+            }
+        }
     }
 }
