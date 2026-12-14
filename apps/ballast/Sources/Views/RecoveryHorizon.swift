@@ -15,7 +15,7 @@ struct RecoveryHorizon: View {
         let dark = scheme == .dark
         switch recovery?.band {
         case .green: return dark ? Color(red: 0.32, green: 0.94, blue: 0.78) : Color(red: 0.02, green: 0.45, blue: 0.37)
-        case .yellow: return dark ? .yellow : Color(red: 0.67, green: 0.37, blue: 0.04)
+        case .yellow: return dark ? .yellow : Color(red: 0.784, green: 0.541, blue: 0.118)
         case .red: return dark ? Color(red: 1, green: 0.53, blue: 0.42) : .red
         case nil: return .secondary
         }

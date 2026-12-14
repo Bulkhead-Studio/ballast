@@ -45,10 +45,16 @@ enum BallastAIService {
     public static func deterministicMorningBrief(for cockpit: BallastCockpitSnapshot) -> BallastMorningBrief {
         let headline: String
         if let rec = cockpit.recovery {
+            let bandWord: String = switch rec.band {
+            case .green: "Good"
+            case .yellow: "Fair"
+            case .red: "Low"
+            }
             if let top = rec.drivers.max(by: { abs($0.impactPoints) < abs($1.impactPoints) }) {
-                headline = "\(rec.score)% \(rec.band.rawValue.capitalized) Readiness · \(top.summary)"
+                let driverLine = plainDriverSummary(top)
+                headline = "\(rec.score)% \(bandWord) Readiness · \(driverLine)"
             } else {
-                headline = "\(rec.score)% \(rec.band.rawValue.capitalized) Readiness · Energy Bank \(cockpit.energyBank.currentLevel)%"
+                headline = "\(rec.score)% \(bandWord) Readiness · Energy Bank \(cockpit.energyBank.currentLevel)%"
             }
         } else {
             headline = "Energy Bank \(cockpit.energyBank.currentLevel)% · Sync overnight vitals to calibrate"
@@ -70,6 +76,31 @@ enum BallastAIService {
         }
 
         return BallastMorningBrief(headline: headline, focusAction: focus, caution: caution, backend: .deterministic)
+    }
+
+    private static func plainDriverSummary(_ driver: ScoreDriver) -> String {
+        let label: String = switch driver.metric {
+        case "hrv", "hrv_native_rmssd", "hrv_rmssd", "hrv_sdnn": "HRV"
+        case "resting_heart_rate": "RHR"
+        case "respiratory_rate": "RR"
+        case "spo2": "SpO₂"
+        case "wrist_temperature": "Temp"
+        case "sleep_performance": "Sleep"
+        default: driver.metric.replacingOccurrences(of: "_", with: " ").capitalized
+        }
+        let unit = driver.unit.trimmingCharacters(in: .whitespaces)
+        func joinUnit(_ num: String) -> String {
+            guard !unit.isEmpty else { return num }
+            return (unit == "%" || unit == "h" || unit == "°C" || unit == "°F") ? "\(num)\(unit)" : "\(num) \(unit)"
+        }
+        if let base = driver.baseline {
+            let delta = driver.value - base
+            let dir = delta >= 0 ? "above" : "below"
+            let num = abs(delta).formatted(.number.precision(.fractionLength(0...1)))
+            return "\(label) \(joinUnit(num)) \(dir) baseline"
+        }
+        let num = driver.value.formatted(.number.precision(.fractionLength(0...1)))
+        return "\(label) \(joinUnit(num))"
     }
 
     public static func deterministicKeywordTags(from text: String) -> [JournalTagEntry] {

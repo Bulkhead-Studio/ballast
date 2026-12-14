@@ -1,4 +1,4 @@
-// ConditionsView — Lightweight medical conditions & active episode tracking (e.g., HS flare-ups, allergies).
+// ConditionsView — Lightweight medical conditions & active episode tracking (e.g., asthma, migraines, allergies).
 // INVARIANT: Stored exclusively in Ballast's private iCloud container and synced to Ballast MCP.
 // WHY: Replaces generic habit journaling with high-signal health episode status that actually informs training & recovery.
 
@@ -8,6 +8,7 @@ import BulkheadHealth
 
 struct MedicalConditionsCard: View {
     let state: BallastAppState
+    @Environment(\.colorScheme) private var scheme
     @State private var showingManager = false
     @State private var loggingCondition: HealthCondition?
 
@@ -16,6 +17,7 @@ struct MedicalConditionsCard: View {
     }
 
     var body: some View {
+        let seafoam = BallastTheme.seafoam(for: scheme)
         VStack(alignment: .leading, spacing: 12) {
             HStack {
                 Label("Medical Conditions", systemImage: "cross.case.fill")
@@ -24,19 +26,19 @@ struct MedicalConditionsCard: View {
                 Spacer()
                 Button("Manage") { showingManager = true }
                     .font(.caption.weight(.semibold))
-                    .foregroundStyle(BulkheadPalette.gaugeEmerald)
+                    .foregroundStyle(seafoam)
             }
 
             if conditions.isEmpty {
                 VStack(alignment: .leading, spacing: 8) {
-                    Text("Track conditions like HS or allergies and flag active episodes.")
+                    Text("Track conditions like asthma, migraines, or allergies and flag active episodes.")
                         .font(.footnote)
                         .foregroundStyle(.secondary)
                     Button("Add Condition", systemImage: "plus.circle.fill") {
                         showingManager = true
                     }
                     .font(.subheadline.weight(.semibold))
-                    .foregroundStyle(BulkheadPalette.gaugeEmerald)
+                    .foregroundStyle(seafoam)
                 }
             } else {
                 ForEach(conditions) { condition in
@@ -55,15 +57,17 @@ struct MedicalConditionsCard: View {
 
     private func conditionRow(_ condition: HealthCondition) -> some View {
         let active = condition.activeEpisode
+        let seafoam = BallastTheme.seafoam(for: scheme)
+        let activeTint = BallastTheme.coral(for: scheme)
         return Button {
             loggingCondition = condition
         } label: {
             HStack(spacing: 12) {
                 Image(systemName: condition.kind.symbolName)
                     .font(.subheadline.weight(.semibold))
-                    .foregroundStyle(active != nil ? .orange : BulkheadPalette.gaugeEmerald)
+                    .foregroundStyle(active != nil ? activeTint : seafoam)
                     .frame(width: 34, height: 34)
-                    .background((active != nil ? Color.orange : BulkheadPalette.gaugeEmerald).opacity(0.14), in: .circle)
+                    .background((active != nil ? activeTint : seafoam).opacity(0.14), in: .circle)
 
                 VStack(alignment: .leading, spacing: 2) {
                     Text(condition.name)
@@ -74,7 +78,7 @@ struct MedicalConditionsCard: View {
                         let days = max(1, Calendar.current.dateComponents([.day], from: active.startedAt, to: .now).day.map { $0 + 1 } ?? 1)
                         Text("Mid-episode · Day \(days) · \(active.severity.displayName)")
                             .font(.caption.weight(.medium))
-                            .foregroundStyle(.orange)
+                            .foregroundStyle(activeTint)
                     } else if let last = condition.episodes.first?.endedAt {
                         Text("Clear · Last ended \(last.formatted(date: .abbreviated, time: .omitted))")
                             .font(.caption)
@@ -93,10 +97,10 @@ struct MedicalConditionsCard: View {
                     .padding(.horizontal, 10)
                     .padding(.vertical, 5)
                     .background(
-                        (active != nil ? Color.orange : BulkheadPalette.gaugeEmerald).opacity(0.15),
+                        (active != nil ? activeTint : seafoam).opacity(0.15),
                         in: Capsule()
                     )
-                    .foregroundStyle(active != nil ? .orange : BulkheadPalette.gaugeEmerald)
+                    .foregroundStyle(active != nil ? activeTint : seafoam)
             }
             .contentShape(Rectangle())
         }

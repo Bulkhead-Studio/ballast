@@ -80,6 +80,9 @@ struct MorningBriefSheet: View {
         case .red: coral
         case nil: .secondary
         }
+        let energyTint: Color = cockpit.energyBank.currentLevel >= 65
+            ? seafoam
+            : (cockpit.energyBank.currentLevel >= 35 ? brass : coral)
         let sleepMins = Int(((cockpit.sleep?.totalHours ?? 0) * 60).rounded())
 
         return HStack(spacing: 10) {
@@ -99,7 +102,7 @@ struct MorningBriefSheet: View {
                 title: "Energy",
                 value: "\(cockpit.energyBank.currentLevel)%",
                 progress: Double(cockpit.energyBank.currentLevel) / 100.0,
-                tint: seafoam
+                tint: energyTint
             )
         }
     }
@@ -114,14 +117,14 @@ struct MorningBriefSheet: View {
                     .stroke(tint, style: StrokeStyle(lineWidth: 5, lineCap: .round))
                     .rotationEffect(.degrees(-90))
                 Text(value)
-                    .font(.system(.subheadline, design: .rounded, weight: .bold))
+                    .font(.system(.footnote, design: .rounded, weight: .bold))
                     .monospacedDigit()
                     .lineLimit(1)
                     .minimumScaleFactor(0.72)
-                    .padding(.horizontal, 6)
+                    .padding(.horizontal, 8)
             }
             .dynamicTypeSize(...DynamicTypeSize.xxLarge)
-            .frame(width: 68, height: 68)
+            .frame(width: 72, height: 72)
 
             Text(title)
                 .font(.caption.weight(.semibold))
@@ -176,7 +179,8 @@ struct MorningBriefSheet: View {
                         .font(.caption.weight(.semibold))
                         .foregroundStyle(.secondary)
                     Spacer()
-                    Text(String(format: "%.1fh", sleep.targetNeedHours))
+                    let needMins = Int((sleep.targetNeedHours * 60).rounded())
+                    Text("\(needMins / 60)h \(needMins % 60)m")
                         .font(.caption.weight(.bold).monospacedDigit())
                     Text(debtPill)
                         .font(.caption2.weight(.bold).monospacedDigit())

@@ -488,7 +488,7 @@ struct WorkoutHistoryDetailSheet: View {
                 }
             }
 
-            HStack(spacing: 16) {
+            HStack(spacing: 10) {
                 metricBox("Duration", value: "\(Int((item.durationSeconds / 60.0).rounded())) min")
                 if let hevy = item.hevyWorkout {
                     metricBox("Working Sets", value: "\(hevy.workingSetCount)")
@@ -513,8 +513,14 @@ struct WorkoutHistoryDetailSheet: View {
 
     private func metricBox(_ label: String, value: String) -> some View {
         VStack(alignment: .leading, spacing: 2) {
-            Text(label).font(.caption2).foregroundStyle(.secondary)
-            Text(value).font(.headline.weight(.bold).monospacedDigit())
+            Text(label)
+                .font(.caption2)
+                .foregroundStyle(.secondary)
+                .lineLimit(1)
+            Text(value)
+                .font(.subheadline.weight(.bold).monospacedDigit())
+                .lineLimit(1)
+                .minimumScaleFactor(0.72)
         }
         .frame(maxWidth: .infinity, alignment: .leading)
     }
@@ -626,27 +632,53 @@ struct WorkoutHistoryDetailSheet: View {
                         .font(.headline.weight(.bold))
                         .padding(.horizontal, 2)
 
-                    // Compact telemetry metrics grid
+                    // Compact telemetry metrics grid (3-column strip when 3 items to avoid orphan slot)
                     if !kpis.isEmpty {
-                        LazyVGrid(columns: [GridItem(.flexible(), spacing: 8), GridItem(.flexible(), spacing: 8)], spacing: 8) {
-                            ForEach(kpis, id: \.label) { kpi in
-                                HStack(spacing: 8) {
-                                    Image(systemName: kpi.icon)
-                                        .font(.caption.weight(.bold))
-                                        .foregroundStyle(kpi.color)
-                                        .frame(width: 26, height: 26)
-                                        .background(kpi.color.opacity(0.14), in: Circle())
-                                    VStack(alignment: .leading, spacing: 1) {
-                                        Text(kpi.label).font(.caption2).foregroundStyle(.secondary)
-                                        Text(kpi.value).font(.subheadline.weight(.bold).monospacedDigit())
+                        if kpis.count == 3 {
+                            HStack(spacing: 8) {
+                                ForEach(kpis, id: \.label) { kpi in
+                                    VStack(alignment: .leading, spacing: 5) {
+                                        HStack(spacing: 5) {
+                                            Image(systemName: kpi.icon)
+                                                .font(.caption2.weight(.bold))
+                                                .foregroundStyle(kpi.color)
+                                            Text(kpi.label)
+                                                .font(.caption2.weight(.semibold))
+                                                .foregroundStyle(.secondary)
+                                                .lineLimit(1)
+                                        }
+                                        Text(kpi.value)
+                                            .font(.subheadline.weight(.bold).monospacedDigit())
+                                            .lineLimit(1)
+                                            .minimumScaleFactor(0.75)
                                     }
-                                    Spacer(minLength: 0)
+                                    .frame(maxWidth: .infinity, alignment: .leading)
+                                    .padding(10)
+                                    .background(BallastTheme.well(for: scheme), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
                                 }
-                                .padding(10)
-                                .background(BallastTheme.well(for: scheme), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
                             }
+                            .ballastCard(cornerRadius: 18, padding: 14)
+                        } else {
+                            LazyVGrid(columns: [GridItem(.flexible(), spacing: 8), GridItem(.flexible(), spacing: 8)], spacing: 8) {
+                                ForEach(kpis, id: \.label) { kpi in
+                                    HStack(spacing: 8) {
+                                        Image(systemName: kpi.icon)
+                                            .font(.caption.weight(.bold))
+                                            .foregroundStyle(kpi.color)
+                                            .frame(width: 26, height: 26)
+                                            .background(kpi.color.opacity(0.14), in: Circle())
+                                        VStack(alignment: .leading, spacing: 1) {
+                                            Text(kpi.label).font(.caption2).foregroundStyle(.secondary).lineLimit(1)
+                                            Text(kpi.value).font(.subheadline.weight(.bold).monospacedDigit()).lineLimit(1).minimumScaleFactor(0.78)
+                                        }
+                                        Spacer(minLength: 0)
+                                    }
+                                    .padding(10)
+                                    .background(BallastTheme.well(for: scheme), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+                                }
+                            }
+                            .ballastCard(cornerRadius: 18, padding: 14)
                         }
-                        .ballastCard(cornerRadius: 18, padding: 14)
                     }
 
                     if !hw.heartRateZones.isEmpty {
@@ -668,11 +700,13 @@ struct WorkoutHistoryDetailSheet: View {
         let coral = BallastTheme.coral(for: scheme)
         let blue = BallastTheme.steelBlue(for: scheme)
 
-        if let hr = hw.averageHeartRateBPM {
-            out.append(("Avg Heart Rate", "\(Int(hr.rounded())) bpm", "heart.fill", coral))
+        // Cardio summaryCard already surfaces Avg HR & Active Energy; keep telemetry non-redundant on cardio workouts.
+        let showHeaderStats = item.hevyWorkout != nil
+        if showHeaderStats, let hr = hw.averageHeartRateBPM {
+            out.append(("Avg HR", "\(Int(hr.rounded())) bpm", "heart.fill", coral))
         }
-        if let kcal = hw.activeEnergyKcal {
-            out.append(("Active Energy", "\(Int(kcal.rounded())) kcal", "flame.fill", brass))
+        if showHeaderStats, let kcal = hw.activeEnergyKcal {
+            out.append(("Active", "\(Int(kcal.rounded())) kcal", "flame.fill", brass))
         }
         if let pace = hw.paceSecondsPerKilometer, WorkoutActivityCatalog.isRunning(hw.activityType) {
             let total = Int(pace.rounded())
@@ -741,21 +775,26 @@ struct WorkoutHistoryDetailSheet: View {
                 let maxP = chartedLaps.map(\.paceSec).max() ?? 420
                 let lowY = max(0, (minP - 30) / 60.0)
                 let highY = max(lowY + 0.5, (maxP + 20) / 60.0)
+                let lapStride = max(1, (chartedLaps.count + 5) / 6)
+                let visibleLabels = chartedLaps.enumerated().compactMap { idx, lap in
+                    (idx.isMultiple(of: lapStride) || idx == chartedLaps.count - 1) ? "L\(lap.lap)" : nil
+                }
                 Chart(chartedLaps, id: \.lap) { lap in
                     BarMark(
-                        x: .value("Lap", lap.lap),
-                        y: .value("Pace", lap.paceSec / 60.0)
+                        x: .value("Lap", "L\(lap.lap)"),
+                        y: .value("Pace", lap.paceSec / 60.0),
+                        width: .ratio(0.52)
                     )
                     .foregroundStyle(lap.paceSec <= minP + 8 ? seafoam : BallastTheme.steelBlue(for: scheme))
-                    .cornerRadius(4)
+                    .cornerRadius(5)
                 }
                 .chartPlotStyle { $0.clipped() }
                 .chartYScale(domain: lowY...highY)
                 .chartXAxis {
-                    AxisMarks(values: .automatic(desiredCount: min(6, chartedLaps.count))) { value in
-                        if let n = value.as(Int.self) {
+                    AxisMarks(values: visibleLabels) { value in
+                        if let label = value.as(String.self) {
                             AxisValueLabel {
-                                Text("L\(n)")
+                                Text(label)
                                     .font(.caption2.monospacedDigit())
                                     .foregroundStyle(.secondary)
                             }
@@ -904,6 +943,7 @@ struct HevyExerciseProgressionSheet: View {
         let date: Date
         let best1RM: Double?
         let bestWeight: Double?
+        let peakRPE: Double?
         let tonnage: Double
         let setsSummary: String
     }
@@ -923,11 +963,12 @@ struct HevyExerciseProgressionSheet: View {
             let working = matching.flatMap(\.workingSets)
             let best1RM = matching.compactMap(\.best1RMKg).max()
             let bestWeight = working.compactMap(\.weightKg).max()
+            let peakRPE = working.compactMap(\.rpe).max()
             let tonnage = matching.reduce(0.0) { $0 + $1.tonnageKg }
             let summary = working.prefix(4).map { set in
                 if let w = set.weightKg, w > 0, let r = set.reps {
                     let wStr = w.truncatingRemainder(dividingBy: 1) == 0 ? "\(Int(w))" : String(format: "%.1f", w)
-                    return "\(wStr)×\(r)"
+                    return "\(wStr)kg×\(r)"
                 }
                 if let r = set.reps { return "\(r) reps" }
                 return "\(set.durationSeconds ?? 0)s"
@@ -937,6 +978,7 @@ struct HevyExerciseProgressionSheet: View {
                 date: workout.startTime,
                 best1RM: best1RM,
                 bestWeight: bestWeight,
+                peakRPE: peakRPE,
                 tonnage: tonnage,
                 setsSummary: summary
             )
@@ -965,7 +1007,10 @@ struct HevyExerciseProgressionSheet: View {
                             tint: seafoam,
                             precision: 1,
                             higherIsBetter: true,
-                            allowWindowToggle: false,
+                            showWindowProgressionBadge: true,
+                            allowWindowToggle: e1rmSeries.count >= 4,
+                            windowOptions: [30, 90, 3650],
+                            defaultWindowDays: 3650,
                             useExactTimestamps: true,
                             chartHeight: 190
                         )
@@ -983,6 +1028,7 @@ struct HevyExerciseProgressionSheet: View {
                             tint: brass,
                             precision: 0,
                             higherIsBetter: true,
+                            showWindowProgressionBadge: true,
                             allowWindowToggle: false,
                             useExactTimestamps: true,
                             chartHeight: 150
@@ -997,9 +1043,19 @@ struct HevyExerciseProgressionSheet: View {
                         ForEach(rows.reversed().prefix(12)) { row in
                             HStack(spacing: 10) {
                                 VStack(alignment: .leading, spacing: 3) {
-                                    Text(row.date.formatted(date: .abbreviated, time: .omitted))
-                                        .font(.caption.weight(.bold))
-                                        .foregroundStyle(.secondary)
+                                    HStack(spacing: 6) {
+                                        Text(row.date.formatted(date: .abbreviated, time: .omitted))
+                                            .font(.caption.weight(.bold))
+                                            .foregroundStyle(.secondary)
+                                        if let rpe = row.peakRPE {
+                                            Text("RPE \(rpe.formatted(.number.precision(.fractionLength(0...1))))")
+                                                .font(.caption2.weight(.bold).monospacedDigit())
+                                                .foregroundStyle(brass)
+                                                .padding(.horizontal, 6)
+                                                .padding(.vertical, 1.5)
+                                                .background(brass.opacity(0.14), in: Capsule())
+                                        }
+                                    }
                                     Text(row.setsSummary.isEmpty ? "Logged" : row.setsSummary)
                                         .font(.subheadline.weight(.medium).monospacedDigit())
                                         .lineLimit(1)

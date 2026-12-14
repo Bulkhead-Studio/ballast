@@ -207,14 +207,15 @@ struct TrendsView: View {
                             .padding(.horizontal, 10)
                             .padding(.vertical, 3)
                             .background(accent.opacity(0.14), in: Capsule())
-
-                        Text(String(format: "Index %+.2f · 1.00× is baseline", healthspan.paceIndex))
-                            .font(.caption2.monospacedDigit())
-                            .foregroundStyle(.secondary)
                     }
                     .dynamicTypeSize(...DynamicTypeSize.xxLarge)
-                    .offset(y: 22)
+                    .offset(y: 16)
                 }
+
+                Text(String(format: "Index %+.2f · 1.00× is baseline", healthspan.paceIndex))
+                    .font(.caption2.monospacedDigit())
+                    .foregroundStyle(.secondary)
+                    .padding(.top, -4)
 
                 HStack {
                     Label("SLOWER", systemImage: "arrow.down.right")
@@ -268,11 +269,11 @@ struct TrendsView: View {
                     DualComparisonBar(
                         primaryLabel: "Last 30 days",
                         primaryValue: pillar.current30d,
-                        primaryText: String(format: "%.1f %@", pillar.current30d, pillar.unit),
+                        primaryText: formatPillarValue(pillar.current30d, pillar: pillar),
                         primaryColor: color,
                         secondaryLabel: "Prior 60 days",
                         secondaryValue: prior,
-                        secondaryText: String(format: "%.1f %@", prior, pillar.unit),
+                        secondaryText: formatPillarValue(prior, pillar: pillar),
                         secondaryColor: .secondary.opacity(0.65)
                     )
                 }
@@ -306,7 +307,7 @@ struct TrendsView: View {
                             .font(.caption.weight(.medium).monospacedDigit())
                             .foregroundStyle(color)
                     } else {
-                        Text(String(format: "%.1f %@", pillar.current30d, pillar.unit))
+                        Text(formatPillarValue(pillar.current30d, pillar: pillar))
                             .font(.caption.monospacedDigit())
                             .foregroundStyle(.secondary)
                     }
@@ -413,7 +414,9 @@ struct TrendsView: View {
 
             if let last = hrvValues.last {
                 let avg = hrvValues.reduce(0, +) / Double(hrvValues.count)
-                let (status, icon, col) = levelBadge(value: last, baseline: avg, higherIsBetter: true, tolerance: max(3, avg * 0.08))
+                let hrvCheck = state.cockpit?.healthMonitor.checks.first { $0.metric.hasPrefix("hrv") }
+                let (status, icon, col) = hrvCheck.map { monitorStatusBadge($0.status) }
+                    ?? levelBadge(value: last, baseline: avg, higherIsBetter: true, tolerance: max(3, avg * 0.15))
                 let series = report.points.compactMap { pt -> MetricSeriesPoint? in
                     guard let d = BulkheadHealthCodec.date(fromDayString: pt.day), let v = pt.hrvMs else { return nil }
                     return MetricSeriesPoint(day: pt.day, date: d, value: v)
@@ -450,7 +453,9 @@ struct TrendsView: View {
 
             if let last = rhrValues.last {
                 let avg = rhrValues.reduce(0, +) / Double(rhrValues.count)
-                let (status, icon, col) = levelBadge(value: last, baseline: avg, higherIsBetter: false, tolerance: 2.0)
+                let rhrCheck = state.cockpit?.healthMonitor.checks.first { $0.metric == "resting_heart_rate" }
+                let (status, icon, col) = rhrCheck.map { monitorStatusBadge($0.status) }
+                    ?? levelBadge(value: last, baseline: avg, higherIsBetter: false, tolerance: 2.5)
                 let series = report.points.compactMap { pt -> MetricSeriesPoint? in
                     guard let d = BulkheadHealthCodec.date(fromDayString: pt.day), let v = pt.restingHeartRateBPM else { return nil }
                     return MetricSeriesPoint(day: pt.day, date: d, value: v)
@@ -525,6 +530,22 @@ struct TrendsView: View {
         return ("Steady", "equal.circle.fill", BallastInk.emerald(for: scheme))
     }
 
+    private func monitorStatusBadge(_ status: BiomarkerRangeStatus) -> (String, String, Color) {
+        switch status {
+        case .inRange: ("Normal", "checkmark.circle.fill", BallastInk.emerald(for: scheme))
+        case .cycleExpected: ("Cycle", "checkmark.circle.fill", BallastInk.emerald(for: scheme))
+        case .elevated: ("Higher", "arrow.up.circle.fill", BallastInk.amber(for: scheme))
+        case .depressed: ("Lower", "arrow.down.circle.fill", BallastInk.amber(for: scheme))
+        }
+    }
+
+    private func formatPillarValue(_ value: Double, pillar: HealthspanPillar) -> String {
+        if pillar.name.lowercased() == "weekly_exercise" {
+            return "\(Int(value.rounded())) \(pillar.unit)"
+        }
+        return formatMetricUnit(String(format: "%.1f", value), unit: pillar.unit)
+    }
+
     private func levelBadge(value: Double, baseline: Double, higherIsBetter: Bool, tolerance: Double) -> (String, String, Color) {
         let diff = value - baseline
         if abs(diff) <= tolerance { return ("Normal", "checkmark.circle.fill", BallastInk.emerald(for: scheme)) }
@@ -589,6 +610,8 @@ struct TrendsView: View {
                 }
             }
 
+            let xTicks = balancedDateAxisTicks(dates: dated.map(\.date), maxCount: 4)
+            let xDomain = paddedDateDomain(for: dated.map(\.date), fraction: 0.04)
             Chart {
                 ForEach(dated, id: \.point.id) { item in
                     if let rec = item.point.recoveryScore {
@@ -603,7 +626,7 @@ struct TrendsView: View {
                                 endPoint: .bottom
                             )
                         )
-                        .interpolationMethod(.catmullRom)
+                        .interpolationMethod(.monotone)
 
                         LineMark(
                             x: .value("Date", item.date, unit: .day),
@@ -612,7 +635,7 @@ struct TrendsView: View {
                         )
                         .foregroundStyle(BulkheadPalette.gaugeEmerald)
                         .lineStyle(StrokeStyle(lineWidth: 2.2))
-                        .interpolationMethod(.catmullRom)
+                        .interpolationMethod(.monotone)
                     }
 
                     LineMark(
@@ -622,7 +645,7 @@ struct TrendsView: View {
                     )
                     .foregroundStyle(BulkheadPalette.marineBrass)
                     .lineStyle(StrokeStyle(lineWidth: 1.8, dash: [4, 3]))
-                    .interpolationMethod(.catmullRom)
+                    .interpolationMethod(.monotone)
                 }
 
                 if let scrubbed {
@@ -633,11 +656,21 @@ struct TrendsView: View {
             }
             .chartPlotStyle { $0.clipped() }
             .chartYScale(domain: 0...100)
+            .chartXScale(domain: xDomain)
             .chartXSelection(value: $scrubbedRecoveryDate)
             .chartXAxis {
-                AxisMarks(values: .automatic(desiredCount: 5)) { _ in
+                AxisMarks(values: xTicks) { value in
                     AxisGridLine()
-                    AxisValueLabel(format: .dateTime.month(.abbreviated).day())
+                    if let date = value.as(Date.self) {
+                        let isFirst = value.index == 0
+                        let isLast = value.index == value.count - 1
+                        AxisValueLabel(anchor: isFirst ? .topLeading : (isLast ? .topTrailing : .top)) {
+                            Text(date, format: .dateTime.month(.abbreviated).day())
+                                .font(.caption2)
+                                .foregroundStyle(.secondary)
+                                .fixedSize()
+                        }
+                    }
                 }
             }
             .frame(height: 180)
@@ -678,6 +711,8 @@ struct TrendsView: View {
                     .font(.caption)
                     .foregroundStyle(.secondary)
             } else {
+                let hrvXTicks = balancedDateAxisTicks(dates: hrvPoints.map(\.date), maxCount: 4)
+                let hrvXDomain = paddedDateDomain(for: hrvPoints.map(\.date), fraction: 0.04)
                 Chart {
                     ForEach(hrvPoints, id: \.point.id) { item in
                         let marked = markedDays.contains((item.point.hrvSeries ?? "") + item.point.day)
@@ -688,7 +723,7 @@ struct TrendsView: View {
                         )
                         .foregroundStyle(Color.cyan)
                         .lineStyle(StrokeStyle(lineWidth: 2.2))
-                        .interpolationMethod(.catmullRom)
+                        .interpolationMethod(.monotone)
 
                         PointMark(
                             x: .value("Date", item.date, unit: .day),
@@ -704,11 +739,21 @@ struct TrendsView: View {
                     }
                 }
                 .chartPlotStyle { $0.clipped() }
+                .chartXScale(domain: hrvXDomain)
                 .chartXSelection(value: $scrubbedHRVDate)
                 .chartXAxis {
-                    AxisMarks(values: .automatic(desiredCount: 5)) { _ in
+                    AxisMarks(values: hrvXTicks) { value in
                         AxisGridLine()
-                        AxisValueLabel(format: .dateTime.month(.abbreviated).day())
+                        if let date = value.as(Date.self) {
+                            let isFirst = value.index == 0
+                            let isLast = value.index == value.count - 1
+                            AxisValueLabel(anchor: isFirst ? .topLeading : (isLast ? .topTrailing : .top)) {
+                                Text(date, format: .dateTime.month(.abbreviated).day())
+                                    .font(.caption2)
+                                    .foregroundStyle(.secondary)
+                                    .fixedSize()
+                            }
+                        }
                     }
                 }
                 .frame(height: 150)
@@ -789,13 +834,36 @@ struct BiologyMetricDetailView: View {
                     if recent7.count >= 3 && prior7.count >= 3 {
                         let recentAvg = recent7.map(\.value).reduce(0, +) / Double(recent7.count)
                         let priorAvg = prior7.map(\.value).reduce(0, +) / Double(prior7.count)
+                        let delta = recentAvg - priorAvg
+                        let pct = priorAvg > 0.001 ? (delta / priorAvg) * 100.0 : nil
+                        let shiftGood: Bool? = higherIsBetter.map { $0 ? delta >= 0 : delta <= 0 }
+                        let shiftTint: Color = switch shiftGood {
+                        case true: BallastTheme.seafoam(for: scheme)
+                        case false: BallastTheme.brass(for: scheme)
+                        case nil: tint
+                        }
                         let fmt: (Double) -> String = { v in
                             let num = precision == 0 ? "\(Int(v.rounded()))" : String(format: "%.\(precision)f", v)
-                            return unit.isEmpty ? num : "\(num) \(unit)"
+                            return formatMetricUnit(num, unit: unit)
                         }
                         VStack(alignment: .leading, spacing: 12) {
-                            Text("7-Day Shift")
-                                .font(.headline.weight(.bold))
+                            HStack {
+                                Text("7-Day Shift")
+                                    .font(.headline.weight(.bold))
+                                Spacer()
+                                let sign = delta >= 0 ? "+" : "−"
+                                let deltaCore = formatMetricUnit(
+                                    precision == 0 ? "\(Int(abs(delta).rounded()))" : String(format: "%.\(precision)f", abs(delta)),
+                                    unit: unit
+                                )
+                                let pctPart = pct.map { String(format: " (%+.1f%%)", $0) } ?? ""
+                                Text("\(sign)\(deltaCore)\(pctPart)")
+                                    .font(.caption2.weight(.bold).monospacedDigit())
+                                    .foregroundStyle(shiftTint)
+                                    .padding(.horizontal, 8)
+                                    .padding(.vertical, 3)
+                                    .background(shiftTint.opacity(0.14), in: Capsule())
+                            }
                             DualComparisonBar(
                                 primaryLabel: "Last 7 days",
                                 primaryValue: recentAvg,
@@ -809,6 +877,41 @@ struct BiologyMetricDetailView: View {
                         }
                         .ballastCard(cornerRadius: 20, padding: 16)
                     }
+                }
+
+                if let latest = points.last?.value, let band = normalBand, band.upperBound > band.lowerBound {
+                    let vals = points.map(\.value).filter(\.isFinite)
+                    let minV = min(vals.min() ?? band.lowerBound, band.lowerBound)
+                    let maxV = max(vals.max() ?? band.upperBound, band.upperBound)
+                    let span = max(0.01, maxV - minV)
+                    let fmt: (Double) -> String = { v in
+                        let num = precision == 0 ? "\(Int(v.rounded()))" : String(format: "%.\(precision)f", v)
+                        return formatMetricUnit(num, unit: unit)
+                    }
+                    let inBand = band.contains(latest)
+                    let statusCol = inBand ? BallastTheme.seafoam(for: scheme) : BallastTheme.brass(for: scheme)
+                    VStack(alignment: .leading, spacing: 12) {
+                        HStack {
+                            Text("Personal Range")
+                                .font(.headline.weight(.bold))
+                            Spacer()
+                            Text(inBand ? "Within Normal" : (latest > band.upperBound ? "Above Normal" : "Below Normal"))
+                                .font(.caption2.weight(.bold))
+                                .foregroundStyle(statusCol)
+                                .padding(.horizontal, 8)
+                                .padding(.vertical, 3)
+                                .background(statusCol.opacity(0.14), in: Capsule())
+                        }
+                        TargetZoneGaugeBar(
+                            valueFraction: (latest - minV) / span,
+                            zoneRange: ((band.lowerBound - minV) / span)...((band.upperBound - minV) / span),
+                            tint: statusCol,
+                            leftLabel: fmt(minV),
+                            centerLabel: "Normal \(fmt(band.lowerBound))–\(fmt(band.upperBound))",
+                            rightLabel: fmt(maxV)
+                        )
+                    }
+                    .ballastCard(cornerRadius: 20, padding: 16)
                 }
             }
             .padding(16)

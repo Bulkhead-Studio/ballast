@@ -154,8 +154,15 @@ struct TodayCockpitView: View {
                   cue: String(format: "Aim %.1f–%.1f", strain.targetRange.minWhoopScale, strain.targetRange.maxWhoopScale),
                   color: BallastTheme.brass(for: scheme))
             score(.energy, "Energy", icon: "bolt.fill", "\(energy.currentLevel)%",
-                  cue: cockpit.recovery == nil && sleep == nil ? "Estimated" : energy.stateLabel, color: BallastTheme.seafoam(for: scheme))
+                  cue: cockpit.recovery == nil && sleep == nil ? "Estimated" : energy.stateLabel,
+                  color: energyColor(energy.currentLevel))
         }
+    }
+
+    private func energyColor(_ level: Int) -> Color {
+        if level >= 65 { return BallastTheme.seafoam(for: scheme) }
+        if level >= 35 { return BallastTheme.brass(for: scheme) }
+        return BallastTheme.coral(for: scheme)
     }
 
     private func score(_ detail: DailyDetail, _ title: String, icon: String, _ number: String,
@@ -325,43 +332,53 @@ struct TodayCockpitView: View {
     private func stressDial(score: Int, band: String) -> some View {
         let tint = stressColor(score)
         let frac = Double(max(0, min(100, score))) / 100.0
-        return ZStack {
-            Canvas { context, size in
-                let center = CGPoint(x: size.width / 2, y: size.height / 2)
-                let radius = min(size.width, size.height) / 2 - 2
-                let ticks = 32
-                for i in 0..<ticks {
-                    let f = Double(i) / Double(ticks)
-                    let rad = (135.0 + f * 270.0) * .pi / 180.0
-                    var tick = Path()
-                    tick.move(to: CGPoint(x: center.x + (radius - 6) * cos(rad), y: center.y + (radius - 6) * sin(rad)))
-                    tick.addLine(to: CGPoint(x: center.x + radius * cos(rad), y: center.y + radius * sin(rad)))
-                    let filled = f <= frac && score > 0
-                    context.stroke(
-                        tick,
-                        with: .color(filled ? tint : Color.primary.opacity(scheme == .dark ? 0.14 : 0.10)),
-                        style: StrokeStyle(lineWidth: 2, lineCap: .round)
-                    )
+        return VStack(spacing: -10) {
+            ZStack {
+                Canvas { context, size in
+                    let center = CGPoint(x: size.width / 2, y: size.height / 2)
+                    let radius = min(size.width, size.height) / 2 - 2
+                    let ticks = 28
+                    for i in 0..<ticks {
+                        let f = Double(i) / Double(ticks - 1)
+                        let rad = (150.0 + f * 240.0) * .pi / 180.0
+                        var tick = Path()
+                        tick.move(to: CGPoint(x: center.x + (radius - 4.5) * cos(rad), y: center.y + (radius - 4.5) * sin(rad)))
+                        tick.addLine(to: CGPoint(x: center.x + radius * cos(rad), y: center.y + radius * sin(rad)))
+                        let filled = f <= frac && score > 0
+                        context.stroke(
+                            tick,
+                            with: .color(filled ? tint : Color.primary.opacity(scheme == .dark ? 0.14 : 0.10)),
+                            style: StrokeStyle(lineWidth: 2, lineCap: .round)
+                        )
+                    }
                 }
-            }
-            VStack(spacing: 0) {
                 Text("\(score)")
-                    .font(.system(.headline, design: .rounded, weight: .bold))
+                    .font(.system(.title3, design: .rounded, weight: .bold))
                     .monospacedDigit()
-                Text(band.capitalized)
-                    .font(.caption2.weight(.semibold))
-                    .foregroundStyle(tint)
+                    .offset(y: -2)
             }
-            .dynamicTypeSize(...DynamicTypeSize.xxLarge)
+            .frame(width: 66, height: 66)
+
+            Text(band.capitalized)
+                .font(.system(size: 10, weight: .bold))
+                .foregroundStyle(tint)
+                .lineLimit(1)
+                .minimumScaleFactor(0.75)
+                .padding(.horizontal, 6)
+                .padding(.vertical, 1.5)
+                .background(tint.opacity(0.14), in: Capsule())
         }
-        .frame(width: 68, height: 68)
+        .dynamicTypeSize(...DynamicTypeSize.xxLarge)
     }
 
     // MARK: - Health Monitor 2x3 Grid (Vertical Normal-Range Gauges)
 
     private func healthMonitorGrid(_ cockpit: BallastCockpitSnapshot) -> some View {
         let checks = cockpit.healthMonitor.checks
-        let cols = Array(repeating: GridItem(.flexible(), spacing: 10), count: textSize >= .xxLarge ? 1 : 2)
+        let useTwoColumns = textSize < .xxLarge
+        let hasTrailingOdd = useTwoColumns && checks.count > 1 && !checks.count.isMultiple(of: 2)
+        let gridChecks = hasTrailingOdd ? Array(checks.dropLast()) : checks
+        let cols = Array(repeating: GridItem(.flexible(), spacing: 10), count: useTwoColumns ? 2 : 1)
         return VStack(alignment: .leading, spacing: 10) {
             Button { state.sheet = .daily(.vitals(metric: nil)) } label: {
                 HStack {
@@ -379,12 +396,19 @@ struct TodayCockpitView: View {
             .buttonStyle(.plain)
 
             LazyVGrid(columns: cols, spacing: 10) {
-                ForEach(checks) { check in
+                ForEach(gridChecks) { check in
                     Button { state.sheet = .daily(.vitals(metric: check.metric)) } label: {
                         biomarkerTile(check)
                     }
                     .buttonStyle(.plain)
                 }
+            }
+
+            if hasTrailingOdd, let lastCheck = checks.last {
+                Button { state.sheet = .daily(.vitals(metric: lastCheck.metric)) } label: {
+                    biomarkerTile(lastCheck)
+                }
+                .buttonStyle(.plain)
             }
         }
     }
@@ -416,8 +440,9 @@ struct TodayCockpitView: View {
                         .lineLimit(1)
                 }
 
-                HStack(alignment: .lastTextBaseline, spacing: 3) {
-                    Text(check.value, format: .number.precision(.fractionLength(0...1)))
+                let tightUnit = check.unit == "%" || check.unit == "°C" || check.unit == "°F"
+                HStack(alignment: .lastTextBaseline, spacing: tightUnit ? 1 : 3) {
+                    Text(check.value, format: .number.precision(.fractionLength(0...(check.metric == "wrist_temperature" ? 2 : 1))))
                         .font(.system(.title3, design: .rounded, weight: .bold))
                         .monospacedDigit()
                         .foregroundStyle(.primary)
@@ -499,7 +524,7 @@ struct TodayCockpitView: View {
                             openTimelineEntry(entry)
                         } label: {
                             HStack(spacing: 12) {
-                                Image(systemName: timelineIcon(entry.kind))
+                                Image(systemName: timelineIcon(entry))
                                     .font(.subheadline.weight(.semibold))
                                     .foregroundStyle(timelineColor(entry.kind))
                                     .frame(width: 36, height: 36)
@@ -545,10 +570,21 @@ struct TodayCockpitView: View {
         }
     }
 
-    private func timelineIcon(_ kind: TimelineEntry.Kind) -> String {
-        switch kind {
+    private func timelineIcon(_ entry: TimelineEntry) -> String {
+        switch entry.kind {
         case .sleep: "moon.stars.fill"
-        case .workout: "figure.strengthtraining.traditional"
+        case .workout:
+            if entry.id.hasPrefix("workout."),
+               let wid = UUID(uuidString: String(entry.id.dropFirst("workout.".count))),
+               let hw = state.recentWorkouts.first(where: { $0.externalUUID == wid }) {
+                return trainingIcon(for: hw.activityType)
+            }
+            let lower = entry.title.lowercased()
+            if lower.contains("run") || lower.contains("jog") { return "figure.run" }
+            if lower.contains("cycl") || lower.contains("bike") || lower.contains("ride") { return "figure.outdoor.cycle" }
+            if lower.contains("swim") { return "figure.pool.swim" }
+            if lower.contains("walk") || lower.contains("hike") { return "figure.walk" }
+            return "figure.strengthtraining.traditional"
         case .weighIn: "scalemass.fill"
         case .nutrition: "fork.knife"
         case .journal: "note.text"
@@ -616,7 +652,7 @@ struct TodayCockpitView: View {
         let cue: String = if let load = strain.acwr, load.status == .spike || load.status == .overreaching {
             load.status == .spike ? "Training load has spiked" : "Training load is high"
         } else if let sleep = cockpit.sleep, sleep.sleepDebtHours >= 1.5 {
-            String(format: "%.1f h of sleep debt", sleep.sleepDebtHours)
+            String(format: "%.1fh of sleep debt", sleep.sleepDebtHours)
         } else if cockpit.recovery == nil {
             "Waiting for overnight readings"
         } else if strain.whoopScale > range.maxWhoopScale {

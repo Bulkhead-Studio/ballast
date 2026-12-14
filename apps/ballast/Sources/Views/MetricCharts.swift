@@ -7,6 +7,37 @@ import Charts
 import BulkheadUI
 import BulkheadHealth
 
+// MARK: - Shared Formatting & Chart Axis Helpers
+
+func formatMetricUnit(_ number: String, unit: String) -> String {
+    let trimmed = unit.trimmingCharacters(in: .whitespaces)
+    guard !trimmed.isEmpty else { return number }
+    if trimmed == "%" || trimmed == "h" || trimmed == "°" || trimmed == "°C" || trimmed == "°F" || trimmed == "×" {
+        return "\(number)\(trimmed)"
+    }
+    return "\(number) \(trimmed)"
+}
+
+func balancedDateAxisTicks(dates: [Date], maxCount: Int = 4) -> [Date] {
+    let sorted = dates.sorted()
+    guard let first = sorted.first, let last = sorted.last else { return [] }
+    guard sorted.count > 1, last > first else { return [first] }
+    let count = max(2, min(maxCount, sorted.count))
+    let span = last.timeIntervalSince(first)
+    return (0..<count).map { idx in
+        first.addingTimeInterval(span * Double(idx) / Double(count - 1))
+    }
+}
+
+func paddedDateDomain(for dates: [Date], fraction: Double = 0.05) -> ClosedRange<Date> {
+    let sorted = dates.sorted()
+    let first = sorted.first ?? Date()
+    let last = sorted.last ?? first
+    let span = max(86_400, last.timeIntervalSince(first))
+    let pad = span * fraction
+    return first.addingTimeInterval(-pad)...last.addingTimeInterval(pad)
+}
+
 // MARK: - Time-Series Point & Window
 
 struct MetricSeriesPoint: Identifiable, Equatable, Sendable {
@@ -40,7 +71,9 @@ struct BaselineRangeChart: View {
     var higherIsBetter: Bool? = nil
     var statusText: String? = nil
     var statusColor: Color? = nil
+    var terminalTint: Color? = nil
     var fallbackValue: Double? = nil
+    var showWindowProgressionBadge: Bool = false
     var allowWindowToggle: Bool = true
     var windowOptions: [Int] = [7, 14, 30]
     var defaultWindowDays: Int = 30
@@ -64,7 +97,9 @@ struct BaselineRangeChart: View {
         higherIsBetter: Bool? = nil,
         statusText: String? = nil,
         statusColor: Color? = nil,
+        terminalTint: Color? = nil,
         fallbackValue: Double? = nil,
+        showWindowProgressionBadge: Bool = false,
         allowWindowToggle: Bool = true,
         windowOptions: [Int] = [7, 14, 30],
         defaultWindowDays: Int = 30,
@@ -83,7 +118,9 @@ struct BaselineRangeChart: View {
         self.higherIsBetter = higherIsBetter
         self.statusText = statusText
         self.statusColor = statusColor
+        self.terminalTint = terminalTint
         self.fallbackValue = fallbackValue
+        self.showWindowProgressionBadge = showWindowProgressionBadge
         self.allowWindowToggle = allowWindowToggle
         self.windowOptions = windowOptions
         self.defaultWindowDays = defaultWindowDays
@@ -113,6 +150,7 @@ struct BaselineRangeChart: View {
         guard !valid.isEmpty else { return [] }
         let sorted = valid.sorted { $0.date < $1.date }
         guard allowWindowToggle else { return sorted }
+        if windowDays >= 3650 { return sorted }
         guard let anchor = sorted.last?.date,
               let cutoff = Calendar.current.date(byAdding: .day, value: -(windowDays - 1), to: anchor) else {
             return Array(sorted.suffix(windowDays))
@@ -152,7 +190,7 @@ struct BaselineRangeChart: View {
         if let med = computedBaseline { vals.append(med) }
         guard let lo = vals.min(), let hi = vals.max(), lo.isFinite, hi.isFinite else { return 0...100 }
         let span = max(hi - lo, max(abs(lo) * 0.08, 1.0))
-        let pad = span * 0.16
+        let pad = span * 0.24
         return (lo - pad)...(hi + pad)
     }
 
@@ -176,7 +214,8 @@ struct BaselineRangeChart: View {
                             .foregroundStyle(.secondary)
                     }
 
-                    HStack(alignment: .lastTextBaseline, spacing: 5) {
+                    let tightUnit = unit == "%" || unit == "h" || unit == "°" || unit == "°C" || unit == "°F" || unit == "×"
+                    HStack(alignment: .lastTextBaseline, spacing: tightUnit ? 1 : 5) {
                         let heroValue: Double? = active?.value ?? (fallbackValue?.isFinite == true ? fallbackValue : nil)
                         Text(heroValue.map { formatNumber($0) } ?? "—")
                             .font(.system(.title, design: .rounded, weight: .bold))
@@ -197,6 +236,7 @@ struct BaselineRangeChart: View {
                                 .padding(.horizontal, 7)
                                 .padding(.vertical, 3)
                                 .background(badge.color.opacity(0.14), in: Capsule())
+                                .padding(.leading, tightUnit ? 4 : 0)
                         }
                     }
 
@@ -205,7 +245,7 @@ struct BaselineRangeChart: View {
                             .font(.caption2.weight(.semibold))
                             .foregroundStyle(tint)
                     } else if let med = computedBaseline {
-                        Text("Baseline \(formatNumber(med))\(unit.isEmpty ? "" : " \(unit)")")
+                        Text("Baseline \(formatMetricUnit(formatNumber(med), unit: unit))")
                             .font(.caption2.monospacedDigit())
                             .foregroundStyle(.secondary)
                     }
@@ -213,7 +253,8 @@ struct BaselineRangeChart: View {
 
                 Spacer(minLength: 4)
 
-                if allowWindowToggle && finitePoints.count > (windowOptions.first ?? 7) {
+                let showPills = allowWindowToggle && (windowOptions.contains(where: { $0 >= 90 }) ? finitePoints.count >= 4 : finitePoints.count > (windowOptions.first ?? 7))
+                if showPills {
                     windowPills
                 }
             }
@@ -252,7 +293,7 @@ struct BaselineRangeChart: View {
         HStack(spacing: 3) {
             ForEach(windowOptions, id: \.self) { days in
                 let active = windowDays == days
-                Button("\(days)D") {
+                Button(windowPillLabel(days)) {
                     withAnimation(.snappy(duration: 0.2)) {
                         windowDays = days
                         selectedDate = nil
@@ -270,11 +311,23 @@ struct BaselineRangeChart: View {
         .background(BallastTheme.well(for: scheme), in: Capsule())
     }
 
+    private func windowPillLabel(_ days: Int) -> String {
+        if days >= 3650 { return "ALL" }
+        if days == 90 { return "3M" }
+        if days == 30 && windowOptions.contains(90) { return "1M" }
+        return "\(days)D"
+    }
+
     @ViewBuilder
     private func chartView(_ displayed: [MetricSeriesPoint]) -> some View {
         let dark = scheme == .dark
         let domain = yDomain
         let coral = BallastTheme.coral(for: scheme)
+        let dotTint = terminalTint ?? tint
+        let dates = displayed.map(\.date)
+        let xTicks = balancedDateAxisTicks(dates: dates, maxCount: 4)
+        let xDomain = paddedDateDomain(for: dates, fraction: 0.05)
+
         Chart {
             if let band = safeNormalBand {
                 let lo = max(domain.lowerBound, band.lowerBound)
@@ -308,7 +361,7 @@ struct BaselineRangeChart: View {
                             endPoint: .bottom
                         )
                     )
-                    .interpolationMethod(.catmullRom)
+                    .interpolationMethod(.monotone)
 
                     LineMark(
                         x: .value("Date", pt.date),
@@ -316,7 +369,7 @@ struct BaselineRangeChart: View {
                     )
                     .foregroundStyle(tint)
                     .lineStyle(StrokeStyle(lineWidth: 2.3, lineCap: .round, lineJoin: .round))
-                    .interpolationMethod(.catmullRom)
+                    .interpolationMethod(.monotone)
 
                     if pt.isFlagged {
                         PointMark(
@@ -339,7 +392,7 @@ struct BaselineRangeChart: View {
                             endPoint: .bottom
                         )
                     )
-                    .interpolationMethod(.catmullRom)
+                    .interpolationMethod(.monotone)
 
                     LineMark(
                         x: .value("Date", pt.date, unit: .day),
@@ -347,7 +400,7 @@ struct BaselineRangeChart: View {
                     )
                     .foregroundStyle(tint)
                     .lineStyle(StrokeStyle(lineWidth: 2.3, lineCap: .round, lineJoin: .round))
-                    .interpolationMethod(.catmullRom)
+                    .interpolationMethod(.monotone)
 
                     if pt.isFlagged {
                         PointMark(
@@ -363,17 +416,17 @@ struct BaselineRangeChart: View {
             if let last = displayed.last, scrubbedPoint == nil {
                 if useExactTimestamps {
                     PointMark(x: .value("Date", last.date), y: .value("Value", last.value))
-                        .foregroundStyle(tint.opacity(0.28))
+                        .foregroundStyle(dotTint.opacity(0.30))
                         .symbolSize(140)
                     PointMark(x: .value("Date", last.date), y: .value("Value", last.value))
-                        .foregroundStyle(tint)
+                        .foregroundStyle(dotTint)
                         .symbolSize(46)
                 } else {
                     PointMark(x: .value("Date", last.date, unit: .day), y: .value("Value", last.value))
-                        .foregroundStyle(tint.opacity(0.28))
+                        .foregroundStyle(dotTint.opacity(0.30))
                         .symbolSize(140)
                     PointMark(x: .value("Date", last.date, unit: .day), y: .value("Value", last.value))
-                        .foregroundStyle(tint)
+                        .foregroundStyle(dotTint)
                         .symbolSize(46)
                 }
             }
@@ -404,6 +457,7 @@ struct BaselineRangeChart: View {
         }
         .chartPlotStyle { $0.clipped() }
         .chartYScale(domain: domain)
+        .chartXScale(domain: xDomain)
         .chartXSelection(value: $selectedDate)
         .chartYAxis {
             AxisMarks(position: .trailing, values: .automatic(desiredCount: 4)) { _ in
@@ -415,17 +469,37 @@ struct BaselineRangeChart: View {
             }
         }
         .chartXAxis {
-            AxisMarks(values: .automatic(desiredCount: 4)) { _ in
-                AxisValueLabel(format: .dateTime.month(.abbreviated).day())
-                    .font(.caption2)
-                    .foregroundStyle(.secondary)
+            AxisMarks(values: xTicks) { value in
+                if let date = value.as(Date.self) {
+                    let isFirst = value.index == 0
+                    let isLast = value.index == value.count - 1
+                    AxisValueLabel(anchor: isFirst ? .topLeading : (isLast ? .topTrailing : .top)) {
+                        Text(date, format: .dateTime.month(.abbreviated).day())
+                            .font(.caption2)
+                            .foregroundStyle(.secondary)
+                            .fixedSize()
+                    }
+                }
             }
         }
     }
 
     private func activeBadge(active: MetricSeriesPoint?) -> (text: String, color: Color)? {
-        if scrubbedPoint == nil, let statusText, let statusColor {
-            return (statusText, statusColor)
+        if scrubbedPoint == nil {
+            if showWindowProgressionBadge,
+               let first = visiblePoints.first?.value,
+               let last = visiblePoints.last?.value,
+               visiblePoints.count >= 2,
+               first > 0.01 {
+                let diff = last - first
+                let pct = (diff / first) * 100.0
+                let sign = diff >= 0 ? "+" : "−"
+                let core = formatMetricUnit(formatNumber(abs(diff)), unit: unit)
+                let good = (higherIsBetter ?? true) ? diff >= 0 : diff <= 0
+                let col = good ? BallastTheme.seafoam(for: scheme) : BallastTheme.brass(for: scheme)
+                return ("\(sign)\(core) (\(String(format: "%+.1f%%", pct)))", col)
+            }
+            if let statusText, let statusColor { return (statusText, statusColor) }
         }
         guard let active, let med = computedBaseline else { return nil }
         let delta = active.value - med
@@ -448,7 +522,7 @@ struct BaselineRangeChart: View {
                 .font(.caption2.weight(.bold))
                 .tracking(0.6)
                 .foregroundStyle(.secondary)
-            Text(unit.isEmpty ? value : "\(value) \(unit)")
+            Text(formatMetricUnit(value, unit: unit))
                 .font(.caption.weight(.bold).monospacedDigit())
                 .foregroundStyle(.primary)
                 .lineLimit(1)
@@ -484,79 +558,109 @@ struct SegmentedTickDial: View {
     var body: some View {
         let clamped = progress.isFinite ? max(0, min(1, progress)) : 0
         let seafoam = BallastTheme.seafoam(for: scheme)
-        ZStack {
-            Canvas { context, size in
-                let center = CGPoint(x: size.width / 2, y: size.height / 2)
-                let radius = min(size.width, size.height) / 2 - 12
-                let startDeg = 140.0
-                let spanDeg = 260.0
-                let totalTicks = 44
+        let dark = scheme == .dark
+        VStack(spacing: -8) {
+            ZStack {
+                Canvas { context, size in
+                    let center = CGPoint(x: size.width / 2, y: size.height / 2)
+                    let outerRadius = min(size.width, size.height) / 2 - 9
+                    let trackRadius = outerRadius - 13
+                    let startDeg = 142.0
+                    let spanDeg = 256.0
+                    let totalTicks = 44
 
-                func angle(_ frac: Double) -> Angle {
-                    .degrees(startDeg + max(0, min(1, frac)) * spanDeg)
-                }
+                    func angle(_ frac: Double) -> Angle {
+                        .degrees(startDeg + max(0, min(1, frac)) * spanDeg)
+                    }
 
-                for i in 0...totalTicks {
-                    let f = Double(i) / Double(totalTicks)
-                    let rad = angle(f).radians
-                    let isMajor = i.isMultiple(of: 11)
-                    let inner = radius - (isMajor ? 14 : 11)
-                    var tick = Path()
-                    tick.move(to: CGPoint(x: center.x + inner * cos(rad), y: center.y + inner * sin(rad)))
-                    tick.addLine(to: CGPoint(x: center.x + radius * cos(rad), y: center.y + radius * sin(rad)))
-                    let filled = f <= clamped && clamped > 0.001
+                    // Outer machined instrument bezel ticks
+                    for i in 0...totalTicks {
+                        let f = Double(i) / Double(totalTicks)
+                        let rad = angle(f).radians
+                        let isMajor = i.isMultiple(of: 11)
+                        let tickInner = outerRadius - (isMajor ? 6.5 : 4.0)
+                        var tick = Path()
+                        tick.move(to: CGPoint(x: center.x + tickInner * cos(rad), y: center.y + tickInner * sin(rad)))
+                        tick.addLine(to: CGPoint(x: center.x + outerRadius * cos(rad), y: center.y + outerRadius * sin(rad)))
+                        context.stroke(
+                            tick,
+                            with: .color(Color.primary.opacity(isMajor ? (dark ? 0.36 : 0.32) : (dark ? 0.14 : 0.12))),
+                            style: StrokeStyle(lineWidth: isMajor ? 1.6 : 1.1, lineCap: .round)
+                        )
+                    }
+
+                    // Optional optimal target range highlight on outer rim
+                    if let target = targetRange {
+                        var targetArc = Path()
+                        targetArc.addArc(
+                            center: center,
+                            radius: outerRadius + 4.5,
+                            startAngle: angle(target.lowerBound),
+                            endAngle: angle(target.upperBound),
+                            clockwise: false
+                        )
+                        context.stroke(
+                            targetArc,
+                            with: .color(seafoam.opacity(0.85)),
+                            style: StrokeStyle(lineWidth: 2.8, lineCap: .round)
+                        )
+                    }
+
+                    // Recessed progress track & luminous gradient fill (matches RecoveryHorizon craft)
+                    let strokeWidth: CGFloat = diameter >= 160 ? 9 : 7
+                    var fullTrack = Path()
+                    fullTrack.addArc(center: center, radius: trackRadius, startAngle: angle(0), endAngle: angle(1), clockwise: false)
                     context.stroke(
-                        tick,
-                        with: .color(filled ? tint : Color.primary.opacity(scheme == .dark ? 0.14 : 0.10)),
-                        style: StrokeStyle(lineWidth: isMajor ? 2.6 : 2.1, lineCap: .round)
+                        fullTrack,
+                        with: .color(Color.primary.opacity(dark ? 0.12 : 0.09)),
+                        style: StrokeStyle(lineWidth: strokeWidth, lineCap: .round)
                     )
-                }
 
-                if let target = targetRange {
-                    var targetArc = Path()
-                    targetArc.addArc(
-                        center: center,
-                        radius: radius + 7,
-                        startAngle: angle(target.lowerBound),
-                        endAngle: angle(target.upperBound),
-                        clockwise: false
-                    )
-                    context.stroke(
-                        targetArc,
-                        with: .color(seafoam.opacity(0.85)),
-                        style: StrokeStyle(lineWidth: 3.5, lineCap: .round)
-                    )
+                    if clamped > 0.005 {
+                        var fillTrack = Path()
+                        fillTrack.addArc(center: center, radius: trackRadius, startAngle: angle(0), endAngle: angle(clamped), clockwise: false)
+                        let startPt = CGPoint(x: center.x + trackRadius * cos(angle(0).radians), y: center.y + trackRadius * sin(angle(0).radians))
+                        let endPt = CGPoint(x: center.x + trackRadius * cos(angle(clamped).radians), y: center.y + trackRadius * sin(angle(clamped).radians))
+                        context.stroke(
+                            fillTrack,
+                            with: .linearGradient(Gradient(colors: [tint.opacity(0.65), tint]), startPoint: startPt, endPoint: endPt),
+                            style: StrokeStyle(lineWidth: strokeWidth, lineCap: .round)
+                        )
+                        // Clean white/obsidian-cored jewel on the track itself (zero tick collision)
+                        context.fill(Path(ellipseIn: CGRect(x: endPt.x - 6, y: endPt.y - 6, width: 12, height: 12)), with: .color(tint.opacity(0.32)))
+                        context.fill(Path(ellipseIn: CGRect(x: endPt.x - 3.4, y: endPt.y - 3.4, width: 6.8, height: 6.8)), with: .color(dark ? Color.black.opacity(0.85) : Color.white))
+                    }
                 }
+                .frame(width: diameter, height: diameter)
 
-                if clamped > 0.001 {
-                    let pRad = angle(clamped).radians
-                    let pt = CGPoint(x: center.x + (radius - 6) * cos(pRad), y: center.y + (radius - 6) * sin(pRad))
-                    context.fill(Path(ellipseIn: CGRect(x: pt.x - 8, y: pt.y - 8, width: 16, height: 16)), with: .color(tint.opacity(0.32)))
-                    context.fill(Path(ellipseIn: CGRect(x: pt.x - 4.5, y: pt.y - 4.5, width: 9, height: 9)), with: .color(tint))
+                VStack(spacing: 2) {
+                    Text(title.uppercased())
+                        .font(.system(size: diameter >= 160 ? 10 : 9, weight: .bold))
+                        .tracking(0.8)
+                        .foregroundStyle(.secondary)
+                        .lineLimit(1)
+                        .minimumScaleFactor(0.75)
+                    Text(valueText)
+                        .font(.system(size: diameter * 0.21, weight: .bold, design: .rounded))
+                        .monospacedDigit()
+                        .foregroundStyle(.primary)
+                        .lineLimit(1)
+                        .minimumScaleFactor(0.72)
                 }
+                .frame(maxWidth: diameter * 0.56)
+                .dynamicTypeSize(...DynamicTypeSize.xxLarge)
+                .offset(y: -2)
             }
-            .frame(width: diameter, height: diameter)
+            .frame(height: diameter * 0.86, alignment: .top)
 
-            VStack(spacing: 3) {
-                Text(title.uppercased())
-                    .font(.caption2.weight(.bold))
-                    .tracking(0.8)
-                    .foregroundStyle(.secondary)
-                Text(valueText)
-                    .font(.system(size: diameter * 0.22, weight: .bold, design: .rounded))
-                    .monospacedDigit()
-                    .foregroundStyle(.primary)
-                Text(subtitle)
-                    .font(.caption.weight(.bold))
-                    .foregroundStyle(tint)
-                    .lineLimit(1)
-                    .minimumScaleFactor(0.75)
-                    .padding(.horizontal, 9)
-                    .padding(.vertical, 2.5)
-                    .background(tint.opacity(0.14), in: Capsule())
-            }
-            .dynamicTypeSize(...DynamicTypeSize.xxLarge)
-            .offset(y: 4)
+            Text(subtitle)
+                .font(.caption.weight(.bold))
+                .foregroundStyle(tint)
+                .lineLimit(1)
+                .minimumScaleFactor(0.8)
+                .padding(.horizontal, 10)
+                .padding(.vertical, 3)
+                .background(tint.opacity(0.14), in: Capsule())
         }
         .accessibilityElement(children: .ignore)
         .accessibilityLabel(title)
@@ -877,6 +981,7 @@ struct SleepScheduleChart: View {
                         .foregroundStyle(blue)
                 }
 
+                let xTicks = balancedDateAxisTicks(dates: nights.map(\.date), maxCount: 3)
                 Chart {
                     RuleMark(y: .value("Median Bed", medBed))
                         .foregroundStyle(blue.opacity(0.45))
@@ -902,6 +1007,7 @@ struct SleepScheduleChart: View {
                         .cornerRadius(4)
                     }
                 }
+                .chartPlotStyle { $0.clipped() }
                 .chartYAxis {
                     AxisMarks(position: .trailing, values: .automatic(desiredCount: 4)) { value in
                         AxisGridLine(stroke: StrokeStyle(lineWidth: 0.6))
@@ -916,10 +1022,17 @@ struct SleepScheduleChart: View {
                     }
                 }
                 .chartXAxis {
-                    AxisMarks(values: .automatic(desiredCount: 4)) { _ in
-                        AxisValueLabel(format: .dateTime.month(.abbreviated).day())
-                            .font(.caption2)
-                            .foregroundStyle(.secondary)
+                    AxisMarks(values: xTicks) { value in
+                        if let date = value.as(Date.self) {
+                            let isFirst = value.index == 0
+                            let isLast = value.index == value.count - 1
+                            AxisValueLabel(anchor: isFirst ? .topLeading : (isLast ? .topTrailing : .top)) {
+                                Text(date, format: .dateTime.month(.abbreviated).day())
+                                    .font(.caption2)
+                                    .foregroundStyle(.secondary)
+                                    .fixedSize()
+                            }
+                        }
                     }
                 }
                 .frame(height: 152)
@@ -947,6 +1060,9 @@ struct EnergyWaterfallCard: View {
         let seafoam = BallastTheme.seafoam(for: scheme)
         let brass = BallastTheme.brass(for: scheme)
         let coral = BallastTheme.coral(for: scheme)
+        let levelTint: Color = energy.currentLevel >= 65
+            ? seafoam
+            : (energy.currentLevel >= 35 ? brass : coral)
 
         VStack(alignment: .leading, spacing: 14) {
             HStack {
@@ -955,10 +1071,10 @@ struct EnergyWaterfallCard: View {
                 Spacer()
                 Text(isEstimated ? "Estimated" : energy.stateLabel)
                     .font(.caption.weight(.bold))
-                    .foregroundStyle(seafoam)
+                    .foregroundStyle(levelTint)
                     .padding(.horizontal, 9)
                     .padding(.vertical, 3)
-                    .background(seafoam.opacity(0.14), in: Capsule())
+                    .background(levelTint.opacity(0.14), in: Capsule())
             }
 
             // Proportional breakdown of morning start -> remaining + strain drain + stress drain
@@ -969,7 +1085,7 @@ struct EnergyWaterfallCard: View {
                 let stress = Double(max(0, energy.stressDrain))
                 let denom = max(100.0, rem + strain + stress)
                 let activeSegments: [(Double, Color)] = [
-                    (rem, seafoam),
+                    (rem, levelTint),
                     (strain, brass.opacity(0.82)),
                     (stress, coral.opacity(0.82))
                 ].filter { $0.0 > 0 }
@@ -994,7 +1110,7 @@ struct EnergyWaterfallCard: View {
 
             LazyVGrid(columns: [GridItem(.flexible(), spacing: 8), GridItem(.flexible(), spacing: 8)], spacing: 8) {
                 flowChip(title: isEstimated ? "Est. Start" : "Morning Start", value: "\(start)%", icon: "sunrise.fill", color: BallastTheme.steelBlue(for: scheme))
-                flowChip(title: "Remaining", value: "\(energy.currentLevel)%", icon: "bolt.fill", color: seafoam)
+                flowChip(title: "Remaining", value: "\(energy.currentLevel)%", icon: "bolt.fill", color: levelTint)
                 flowChip(title: "Strain Drain", value: "−\(energy.strainDrain)%", icon: "flame.fill", color: brass)
                 flowChip(title: "Stress Drain", value: "−\(energy.stressDrain)%", icon: "waveform.path.ecg", color: coral)
             }
@@ -1055,9 +1171,11 @@ struct DualComparisonBar: View {
             GeometryReader { geo in
                 ZStack(alignment: .leading) {
                     Capsule().fill(Color.primary.opacity(scheme == .dark ? 0.10 : 0.08))
-                    Capsule()
-                        .fill(color)
-                        .frame(width: max(8, geo.size.width * min(1, max(0, fraction))))
+                    if fraction > 0.001 {
+                        Capsule()
+                            .fill(color)
+                            .frame(width: max(8, geo.size.width * min(1, max(0, fraction))))
+                    }
                 }
             }
             .frame(height: 8)

@@ -167,9 +167,9 @@ struct SegmentedEnergyBar: View {
     @Environment(\.colorScheme) private var scheme
 
     private var fillColor: Color {
-        if level >= 65 { return BulkheadPalette.gaugeEmerald }
-        if level >= 35 { return BulkheadPalette.marineBrass }
-        return .orange
+        if level >= 65 { return BallastTheme.seafoam(for: scheme) }
+        if level >= 25 { return BallastTheme.brass(for: scheme) }
+        return BallastTheme.coral(for: scheme)
     }
 
     var body: some View {

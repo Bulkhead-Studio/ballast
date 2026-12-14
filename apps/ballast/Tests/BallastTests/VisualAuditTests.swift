@@ -15,15 +15,15 @@ import BulkheadHealth
     defer { try? FileManager.default.removeItem(at: directory) }
     let store = CoordinatedContainerFileStore(rootURL: directory)
 
-    // Seed 30 realistic days of HealthKit summaries + workouts + Hevy lift in isolated temp store.
-    let utc = TimeZone(secondsFromGMT: 0)!
-    let anchor = BulkheadHealthCodec.parseISO8601("2026-12-14T08:00:00Z")!
+    // Seed 30 realistic days of HealthKit summaries + workouts + Hevy lift in isolated temp store using local TimeZone.
+    let tz = TimeZone.current
     var cal = Calendar(identifier: .gregorian)
-    cal.timeZone = utc
+    cal.timeZone = tz
+    let anchor = cal.date(from: DateComponents(year: 2026, month: 12, day: 14, hour: 8, minute: 0))!
 
     for offset in stride(from: -29, through: 0, by: 1) {
         let dayDate = cal.date(byAdding: .day, value: offset, to: anchor)!
-        let dayStr = BulkheadHealthCodec.dayString(from: dayDate, timeZone: utc)
+        let dayStr = BulkheadHealthCodec.dayString(from: dayDate, timeZone: tz)
         let wave = sin(Double(offset) * 0.45)
         let isToday = offset == 0
         let hrv = isToday ? 52.4 : (61.0 + wave * 9.5)
@@ -135,7 +135,7 @@ import BulkheadHealth
         }
     }
 
-    let router = BallastCommandRouter(store: store, timeZone: utc)
+    let router = BallastCommandRouter(store: store, timeZone: tz)
     let today = try router.todayData(day: "2026-12-14", referenceDate: anchor)
     let trends = try router.trends(days: 30)
     let explanation = BallastPhysiologyEngine.explanation(for: today.cockpit)

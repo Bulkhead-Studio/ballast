@@ -171,7 +171,8 @@ struct DailyDetailSheet: View {
                 precision: 0,
                 higherIsBetter: true,
                 statusText: cockpit.recovery.map { recoveryBandLabel($0.band) },
-                statusColor: cockpit.recovery.map { recoveryBandColor($0.band) }
+                statusColor: cockpit.recovery.map { recoveryBandColor($0.band) },
+                terminalTint: cockpit.recovery.map { recoveryBandColor($0.band) }
             )
         }
 
@@ -373,6 +374,7 @@ struct DailyDetailSheet: View {
                     Spacer()
                 }
 
+                let xTicks = balancedDateAxisTicks(dates: nights.map(\.date), maxCount: 3)
                 Chart {
                     RuleMark(y: .value("Need", needHours))
                         .foregroundStyle(seafoam.opacity(0.65))
@@ -405,10 +407,17 @@ struct DailyDetailSheet: View {
                     }
                 }
                 .chartXAxis {
-                    AxisMarks(values: .automatic(desiredCount: 4)) { _ in
-                        AxisValueLabel(format: .dateTime.month(.abbreviated).day())
-                            .font(.caption2)
-                            .foregroundStyle(.secondary)
+                    AxisMarks(values: xTicks) { value in
+                        if let date = value.as(Date.self) {
+                            let isFirst = value.index == 0
+                            let isLast = value.index == value.count - 1
+                            AxisValueLabel(anchor: isFirst ? .topLeading : (isLast ? .topTrailing : .top)) {
+                                Text(date, format: .dateTime.month(.abbreviated).day())
+                                    .font(.caption2)
+                                    .foregroundStyle(.secondary)
+                                    .fixedSize()
+                            }
+                        }
                     }
                 }
                 .frame(height: 158)
@@ -602,7 +611,7 @@ struct DailyDetailSheet: View {
 
             VStack(spacing: 14) {
                 SegmentedTickDial(
-                    title: "Daytime Stress",
+                    title: "Stress",
                     valueText: "\(stress.score)",
                     subtitle: stress.band.capitalized,
                     progress: Double(stress.score) / 100.0,
@@ -704,39 +713,23 @@ struct DailyDetailSheet: View {
         }
         .ballastCard(cornerRadius: 18, padding: 14)
 
-        // Metric Selector Pill Strip (one tap switches the featured 30D chart)
+        // Metric Selector Pill Strip (fits up to 5 vitals cleanly edge-to-edge without mid-word clipping)
         if !monitor.checks.isEmpty {
-            ScrollView(.horizontal, showsIndicators: false) {
-                HStack(spacing: 8) {
+            if monitor.checks.count <= 5 {
+                HStack(spacing: 6) {
                     ForEach(monitor.checks) { check in
-                        let isSelected = check.metric == activeCheck?.metric
-                        let accent = vitalColor(check.metric)
-                        Button {
-                            withAnimation(.snappy(duration: 0.2)) {
-                                selectedVitalMetric = check.metric
-                            }
-                        } label: {
-                            HStack(spacing: 5) {
-                                Image(systemName: Self.metricIcon(check.metric))
-                                    .font(.caption2.weight(.bold))
-                                Text(Self.shortMetricName(check.metric))
-                                    .font(.caption.weight(.bold))
-                                if check.status == .elevated || check.status == .depressed {
-                                    Circle()
-                                        .fill(isSelected ? .white : BallastTheme.coral(for: scheme))
-                                        .frame(width: 5, height: 5)
-                                }
-                            }
-                            .foregroundStyle(isSelected ? .white : .primary)
-                            .padding(.horizontal, 12)
-                            .padding(.vertical, 8)
-                            .background(isSelected ? accent : BallastTheme.card(for: scheme), in: Capsule())
-                            .overlay(Capsule().strokeBorder(BallastTheme.hairline(for: scheme), lineWidth: isSelected ? 0 : 1))
-                        }
-                        .buttonStyle(.plain)
+                        vitalSelectorChip(check: check, isSelected: check.metric == activeCheck?.metric, fillWidth: true)
                     }
                 }
-                .padding(.horizontal, 2)
+            } else {
+                ScrollView(.horizontal, showsIndicators: false) {
+                    HStack(spacing: 8) {
+                        ForEach(monitor.checks) { check in
+                            vitalSelectorChip(check: check, isSelected: check.metric == activeCheck?.metric, fillWidth: false)
+                        }
+                    }
+                    .padding(.horizontal, 2)
+                }
             }
         }
 
@@ -887,7 +880,7 @@ struct DailyDetailSheet: View {
                     } label: {
                         HStack(alignment: .top, spacing: 12) {
                             VStack(spacing: 0) {
-                                Image(systemName: timelineSymbol(entry.kind))
+                                Image(systemName: timelineSymbol(entry))
                                     .font(.caption.weight(.bold))
                                     .foregroundStyle(accent)
                                     .frame(width: 32, height: 32)
@@ -1175,10 +1168,51 @@ struct DailyDetailSheet: View {
         }
     }
 
-    private func timelineSymbol(_ kind: TimelineEntry.Kind) -> String {
-        switch kind {
+    private func vitalSelectorChip(check: BiomarkerCheck, isSelected: Bool, fillWidth: Bool) -> some View {
+        let accent = vitalColor(check.metric)
+        return Button {
+            withAnimation(.snappy(duration: 0.2)) {
+                selectedVitalMetric = check.metric
+            }
+        } label: {
+            HStack(spacing: 4) {
+                Image(systemName: Self.metricIcon(check.metric))
+                    .font(.system(size: 10, weight: .bold))
+                Text(Self.shortMetricName(check.metric))
+                    .font(.caption.weight(.bold))
+                    .lineLimit(1)
+                    .minimumScaleFactor(0.78)
+                if check.status == .elevated || check.status == .depressed {
+                    Circle()
+                        .fill(isSelected ? .white : BallastTheme.coral(for: scheme))
+                        .frame(width: 5, height: 5)
+                }
+            }
+            .foregroundStyle(isSelected ? .white : .primary)
+            .padding(.horizontal, fillWidth ? 6 : 12)
+            .padding(.vertical, 8)
+            .frame(maxWidth: fillWidth ? .infinity : nil)
+            .background(isSelected ? accent : BallastTheme.card(for: scheme), in: Capsule())
+            .overlay(Capsule().strokeBorder(BallastTheme.hairline(for: scheme), lineWidth: isSelected ? 0 : 1))
+        }
+        .buttonStyle(.plain)
+    }
+
+    private func timelineSymbol(_ entry: TimelineEntry) -> String {
+        switch entry.kind {
         case .sleep: "moon.stars.fill"
-        case .workout: "figure.strengthtraining.traditional"
+        case .workout:
+            if entry.id.hasPrefix("workout."),
+               let wid = UUID(uuidString: String(entry.id.dropFirst("workout.".count))),
+               let hw = state.recentWorkouts.first(where: { $0.externalUUID == wid }) {
+                return trainingIcon(for: hw.activityType)
+            }
+            let lower = entry.title.lowercased()
+            if lower.contains("run") || lower.contains("jog") { return "figure.run" }
+            if lower.contains("cycl") || lower.contains("bike") || lower.contains("ride") { return "figure.outdoor.cycle" }
+            if lower.contains("swim") { return "figure.pool.swim" }
+            if lower.contains("walk") || lower.contains("hike") { return "figure.walk" }
+            return "figure.strengthtraining.traditional"
         case .weighIn: "scalemass.fill"
         case .nutrition: "fork.knife"
         case .journal: "note.text"
@@ -1198,7 +1232,7 @@ struct DailyDetailSheet: View {
     private func formatVitalValue(_ value: Double, metric: String, unit: String) -> String {
         let digits = metric == "wrist_temperature" ? 2 : 1
         let num = value.formatted(.number.precision(.fractionLength(0...digits)))
-        return unit.isEmpty ? num : "\(num) \(unit)"
+        return formatMetricUnit(num, unit: unit)
     }
 
     private func formatHours(_ hours: Double) -> String {
@@ -1299,11 +1333,11 @@ struct TrainingLoadVisualCard: View {
                     DualComparisonBar(
                         primaryLabel: "7d Acute",
                         primaryValue: load.acuteLoadEWMA,
-                        primaryText: load.acuteLoadEWMA.formatted(.number.precision(.fractionLength(0...1))),
+                        primaryText: String(format: "%.1f", load.acuteLoadEWMA),
                         primaryColor: accent,
                         secondaryLabel: "28d Chronic",
                         secondaryValue: load.chronicLoadEWMA,
-                        secondaryText: load.chronicLoadEWMA.formatted(.number.precision(.fractionLength(0...1))),
+                        secondaryText: String(format: "%.1f", load.chronicLoadEWMA),
                         secondaryColor: BallastTheme.steelBlue(for: scheme)
                     )
                     Text("Sweet spot: 0.80× – 1.30×")
@@ -1425,7 +1459,7 @@ struct SleepRegularityDetailView: View {
                     SegmentedTickDial(
                         title: "Regularity",
                         valueText: "\(Int(score.rounded()))",
-                        subtitle: score >= 80 ? "Consistent" : (score >= 65 ? "Steady" : "Variable"),
+                        subtitle: score >= 80 ? "Highly Consistent" : (score >= 65 ? "Steady" : "Variable"),
                         progress: score / 100.0,
                         tint: score >= 80 ? BallastTheme.seafoam(for: scheme) : BallastTheme.steelBlue(for: scheme),
                         targetRange: 0.75...1.0
