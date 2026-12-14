@@ -1,46 +1,35 @@
-// TrainView — Planned week, program overview, fitness load/PRs, and one-tap floating workout launch.
-// INVARIANT: Programs anchor their weeks; empty programs never shadow populated active programs.
-// WHY: Next planned workout is one bottom-right Play tap away while empty/ad-hoc workouts stay tucked in +.
+// TrainView — Day-filtered training plan, Program view, Training Load gauges, and 1-tap Hevy / Apple Watch handoffs.
+// INVARIANT: Programs anchor their weeks; empty programs never shadow populated active programs; Workout History lives
+// on its dedicated clock-icon screen so Train stays calm, scannable, and free of floating overlays.
+// WHY: Tapping any day focuses immediately on that day's 1–2 sessions with direct Hevy & WorkoutKit handoffs.
 
 import SwiftUI
+import WorkoutKit
 import BulkheadUI
 import BulkheadHealth
 
 struct TrainView: View {
+    enum Destination: Hashable {
+        case session(UUID)
+        case history
+    }
+
     @Bindable var state: BallastAppState
-    @State private var path: [UUID] = []
+    @State private var path: [Destination] = []
     @State private var programID: UUID?
     @State private var overview = false
     @State private var userSelectedProgram = false
     @State private var undoRevision: Int?
     @Environment(\.dynamicTypeSize) private var textSize
     @Environment(\.colorScheme) private var scheme
-    @AppStorage("ballast.lift.includeHealth") private var includeHealth = true
     @AppStorage("ballast.train.dismissedReceiptID") private var dismissedReceiptID = ""
     @State private var showUpdateToast = false
     @State private var selectedDay: String?
     @State private var newSlot: TrainingSlot?
     @State private var editingProgram: TrainingProgram?
     @State private var copying = false
-    @State private var expandedWorkoutID: UUID?
-    @State private var editingWorkoutSupplement: WorkoutDeltaRecord?
-    @State private var startingQuick = false
-
-    private var activeLiftEntry: TrainingEntry? { state.activeLiftEntry }
-
-    private var nextPlannedEntry: TrainingEntry? {
-        let currentDay = today
-        let planned = state.training.entries.filter {
-            $0.status == .planned && $0.lift == nil && enabled($0.slot)
-        }.sorted {
-            ($0.slot.day, $0.slot.time ?? "24:00", $0.slot.order, $0.slot.title, $0.id.uuidString) <
-                ($1.slot.day, $1.slot.time ?? "24:00", $1.slot.order, $1.slot.title, $1.id.uuidString)
-        }
-        if let upcoming = planned.first(where: { $0.slot.day >= currentDay }) {
-            return upcoming
-        }
-        return planned.last
-    }
+    @State private var previewPlan: WorkoutPlan?
+    @State private var showingWorkoutPreview = false
 
     private var hasOptions: Bool {
         !state.ownsCalendar || state.config.aiEnabled || program != nil || (!copyable.isEmpty && maxCopies > 0)
@@ -48,10 +37,6 @@ struct TrainView: View {
 
     private func enabled(_ slot: TrainingSlot) -> Bool {
         state.features.allows(slot)
-    }
-
-    private var recent: [WorkoutDeltaRecord] {
-        state.recentWorkouts.filter(state.features.includes)
     }
 
     private var program: TrainingProgram? {
@@ -62,8 +47,12 @@ struct TrainView: View {
         BulkheadHealthCodec.dayString(from: .now, timeZone: program.flatMap { TimeZone(identifier: $0.timeZone) } ?? .current)
     }
 
+    private var activeDay: String {
+        selectedDay ?? today
+    }
+
     private var week: TrainWeek {
-        let day = selectedDay ?? today
+        let day = activeDay
         guard let program else { return TrainWeek(day: day, program: nil) }
         return TrainWeek(day: min(max(program.startDay, day), program.trainEndDay), program: program)
     }
@@ -77,6 +66,15 @@ struct TrainView: View {
             ($0.slot.day, $0.slot.time ?? "24:00", $0.slot.order, $0.slot.title, $0.id.uuidString) <
                 ($1.slot.day, $1.slot.time ?? "24:00", $1.slot.order, $1.slot.title, $1.id.uuidString)
         }
+    }
+
+    private var focusedDayKey: String {
+        let current = activeDay
+        return week.days.contains(current) ? current : (week.days.contains(today) ? today : week.days[0])
+    }
+
+    private var selectedDayEntries: [TrainingEntry] {
+        visibleEntries.filter { $0.slot.day == focusedDayKey }
     }
 
     private var copyable: [TrainingSlot] {
@@ -110,133 +108,62 @@ struct TrainView: View {
 
     var body: some View {
         NavigationStack(path: $path) {
-            ZStack(alignment: .bottomTrailing) {
-                List {
-                    Section {
-                        Picker("Train view", selection: Binding(
-                            get: { overview },
-                            set: { nextOverview in
-                                if nextOverview && program == nil { chooseDefaultProgram() }
-                                overview = nextOverview
-                            }
-                        )) {
-                            Text("Week").tag(false)
-                            Text("Program").tag(true)
-                        }
-                        .pickerStyle(.segmented)
-                        .listRowInsets(EdgeInsets())
-                        .listRowBackground(Color.clear)
-                        .listRowSeparator(.hidden)
-                        if !overview {
-                            weekHeader.listRowBackground(Color.clear).listRowSeparator(.hidden)
-                                .listRowInsets(EdgeInsets(top: 4, leading: 0, bottom: 4, trailing: 0))
-                        }
-                    }
-
-                    if !overview && (!state.ownsCalendar || (state.config.aiEnabled && (state.trainingReviewCount > 0 || state.trainingUnreadable > 0))) {
-                        Section { TrainingReviewButton(state: state, prominent: true) }
-                    }
-
-                    if let rejected = latestRejectedReceipt {
-                        Section {
-                            HStack(spacing: 10) {
-                                Image(systemName: "exclamationmark.triangle.fill")
-                                    .foregroundStyle(.orange)
-                                VStack(alignment: .leading, spacing: 2) {
-                                    Text("MCP change was rejected").font(.subheadline.weight(.semibold))
-                                    if let msg = rejected.message {
-                                        Text(msg).font(.caption).foregroundStyle(.secondary)
-                                    }
-                                }
-                                Spacer()
-                                Button("Dismiss", systemImage: "xmark") {
-                                    dismissedReceiptID = rejected.id.uuidString
-                                }
-                                .labelStyle(.iconOnly)
-                                .font(.caption)
-                                .buttonStyle(.borderless)
-                            }
-                        }
-                    }
-
+            ZStack(alignment: .bottom) {
+                Group {
                     if overview {
-                        let resolvedProgram = program ?? Self.preferredProgram(
-                            in: state.training.visiblePrograms(for: state.features),
-                            entries: state.training.entries,
-                            on: selectedDay ?? today
-                        )
-                        if let resolvedProgram {
-                            TrainProgrammeView(
-                                state: state,
-                                program: resolvedProgram,
-                                week: week.number ?? 1,
-                                select: { programID = $0.id; userSelectedProgram = true; selectedDay = nil },
-                                focus: { selectedDay = $0 },
-                                openWeek: { overview = false },
-                                openSlot: { slot in
-                                    selectedDay = slot.day
-                                    overview = false
-                                    path.append(slot.id)
-                                }
-                            )
-                        } else if state.ownsCalendar {
-                            Section {
-                                Button("New Program", systemImage: "calendar.badge.plus") { createProgram() }
-                            } footer: { Text("Create a program to track weekly sets, running volume, and muscle balance.") }
-                        }
+                        programOverviewContent
                     } else {
-                        if let hero = activeLiftEntry ?? nextPlannedEntry {
-                            Section {
-                                upNextHeroCard(hero)
-                                    .listRowInsets(EdgeInsets())
-                                    .listRowBackground(Color.clear)
-                                    .listRowSeparator(.hidden)
-                            }
-                        }
-                        weekContents
-                        fitnessMetricsSection
-                        Section("Recent Workouts") {
-                            if recent.isEmpty {
-                                Text("Workouts from Apple Health will appear here.").foregroundStyle(.secondary)
-                            }
-                            ForEach(recent) { workout in
-                                let linkedEntry = state.training.entries.first {
-                                    $0.workoutID == workout.externalUUID || $0.lift?.id == workout.externalUUID
-                                }
-                                let muscles = linkedEntry?.lift.map {
-                                    MuscleVolumeEngine.workoutVolume(lift: $0, library: state.training.strengthLibrary)
-                                } ?? []
-                                WorkoutRow(
-                                    workout: workout,
-                                    supplement: state.workoutSupplements[workout.externalUUID],
-                                    muscleVolume: muscles,
-                                    isExpanded: expandedWorkoutID == workout.id,
-                                    onToggle: {
-                                        expandedWorkoutID = expandedWorkoutID == workout.id ? nil : workout.id
-                                    },
-                                    onEditNotes: {
-                                        editingWorkoutSupplement = workout
-                                    }
-                                )
-                            }
-                        }
+                        planContent
                     }
                 }
-                .listSectionSpacing(14)
-                .contentMargins(.bottom, 86, for: .scrollContent)
 
-                VStack(alignment: .trailing, spacing: 10) {
-                    if showUpdateToast, let receipt = freshAcceptedReceipt {
-                        updateToast(receipt: receipt)
-                            .transition(.move(edge: .bottom).combined(with: .opacity))
-                    }
-                    if state.ownsCalendar && activeLiftEntry == nil && (nextPlannedEntry != nil || state.features.strength) {
-                        floatingPlayButton
-                    }
+                if showUpdateToast, let receipt = freshAcceptedReceipt {
+                    updateToast(receipt: receipt)
+                        .padding(.bottom, 12)
+                        .transition(.move(edge: .bottom).combined(with: .opacity))
                 }
-                .padding(.trailing, 18)
-                .padding(.bottom, 16)
             }
+            .background(BallastTheme.canvas(for: scheme))
+            .navigationTitle("Train")
+            .navigationDestination(for: Destination.self) { dest in
+                switch dest {
+                case .session(let id):
+                    TrainSessionDetail(state: state, id: id, onSave: focus)
+                case .history:
+                    WorkoutHistoryView(state: state)
+                }
+            }
+            .toolbar {
+                ToolbarItemGroup(placement: .topBarTrailing) {
+                    Button("Workout History", systemImage: "clock.arrow.circlepath") {
+                        path.append(.history)
+                    }
+                    .accessibilityLabel("Workout History")
+
+                    if state.ownsCalendar || hasOptions {
+                        Menu("Add", systemImage: "plus") {
+                            if state.ownsCalendar { addActions }
+                            if hasOptions {
+                                Divider()
+                                if !state.ownsCalendar || state.config.aiEnabled {
+                                    TrainingReviewButton(state: state)
+                                }
+                                if state.ownsCalendar {
+                                    if let program {
+                                        Button("Edit Program", systemImage: "pencil") { editingProgram = program }
+                                    }
+                                    if !copyable.isEmpty && maxCopies > 0 {
+                                        Button("Copy Week", systemImage: "doc.on.doc") { copying = true }
+                                    }
+                                }
+                            }
+                        }
+                    }
+
+                    Button("Settings", systemImage: "gearshape") { state.openSettings() }
+                }
+            }
+            .optionalWorkoutPreview(previewPlan, isPresented: $showingWorkoutPreview)
             .confirmationDialog("Undo the last calendar edit?", isPresented: Binding(
                 get: { undoRevision != nil }, set: { if !$0 { undoRevision = nil } }
             ), titleVisibility: .visible, presenting: undoRevision) { revision in
@@ -251,32 +178,6 @@ struct TrainView: View {
                     }
                 }
             }
-            .navigationTitle("Train")
-            .navigationDestination(for: UUID.self) { id in
-                TrainSessionDetail(state: state, id: id, onSave: focus)
-            }
-            .toolbar {
-                ToolbarItem(placement: .topBarLeading) {
-                    Button("Settings", systemImage: "gearshape") { state.openSettings() }
-                }
-                ToolbarItemGroup(placement: .topBarTrailing) {
-                    if hasOptions {
-                        Menu("Training Options", systemImage: "ellipsis") {
-                            if !state.ownsCalendar || state.config.aiEnabled { TrainingReviewButton(state: state) }
-                            if state.ownsCalendar {
-                                if let program {
-                                    Button("Edit Program", systemImage: "pencil") { editingProgram = program }
-                                }
-                                if !copyable.isEmpty && maxCopies > 0 {
-                                    Button("Copy Week", systemImage: "doc.on.doc") { copying = true }
-                                }
-                            }
-                        }
-                    }
-                    if state.ownsCalendar { Menu("Add", systemImage: "plus") { addActions } }
-                }
-            }
-            .refreshable { await state.refreshTraining() }
             .sheet(item: $newSlot) { slot in
                 TrainSessionEditor(state: state, slot: slot, isNew: true, onSave: focus)
             }
@@ -289,14 +190,6 @@ struct TrainView: View {
             .sheet(isPresented: $copying) {
                 TrainCopyEditor(state: state, slots: copyable, limit: maxCopies) {
                     selectedDay = TrainWeek.shift(week.days[0], by: 7)
-                }
-            }
-            .sheet(item: $editingWorkoutSupplement) { workout in
-                WorkoutSupplementEditor(
-                    workout: workout,
-                    existing: state.workoutSupplements[workout.externalUUID]
-                ) { supplement in
-                    try await state.saveWorkoutSupplement(supplement)
                 }
             }
             .alert("Training", isPresented: Binding(
@@ -330,143 +223,494 @@ struct TrainView: View {
         .onChange(of: state.trainingFocus) { _, _ in focusFromToday() }
     }
 
-    // MARK: - Floating Bottom-Right Play FAB (#10)
+    // MARK: - Segmented Mode Switch
 
-    private var floatingPlayButton: some View {
-        let target = nextPlannedEntry
-        let pillFill = scheme == .dark ? Color(red: 0.07, green: 0.48, blue: 0.33) : Color(red: 0.04, green: 0.43, blue: 0.29)
+    private var modePicker: some View {
+        Picker("Train view", selection: Binding(
+            get: { overview },
+            set: { nextOverview in
+                if nextOverview && program == nil { chooseDefaultProgram() }
+                overview = nextOverview
+            }
+        )) {
+            Text("Plan").tag(false)
+            Text("Program").tag(true)
+        }
+        .pickerStyle(.segmented)
+    }
+
+    // MARK: - Plan Canvas (Day-Filtered, Zero Floating Chrome)
+
+    private var planContent: some View {
+        ScrollView {
+            VStack(spacing: 16) {
+                modePicker
+
+                weekHeader
+
+                dayStrip
+
+                if !state.ownsCalendar || (state.config.aiEnabled && (state.trainingReviewCount > 0 || state.trainingUnreadable > 0)) {
+                    TrainingReviewButton(state: state, prominent: true)
+                        .ballastCard(cornerRadius: 18, padding: 14)
+                }
+
+                if let rejected = latestRejectedReceipt {
+                    rejectedReceiptBanner(rejected)
+                }
+
+                selectedDaySection
+
+                if state.features.strength && !state.isHevyConnected {
+                    hevyConnectBanner
+                }
+
+                fitnessMetricsSection
+            }
+            .padding(.horizontal, 16)
+            .padding(.top, 8)
+            .padding(.bottom, 28)
+        }
+        .background(BallastTheme.canvas(for: scheme))
+        .refreshable {
+            await state.refreshTraining()
+            if state.isHevyConnected {
+                await state.syncHevyNow(syncRoutines: true, syncWorkouts: true)
+            }
+        }
+    }
+
+    // MARK: - Program Overview (Preserves Existing Rich Programme Matrix)
+
+    private var programOverviewContent: some View {
+        List {
+            Section {
+                modePicker
+                    .listRowInsets(EdgeInsets())
+                    .listRowBackground(Color.clear)
+                    .listRowSeparator(.hidden)
+            }
+
+            let resolvedProgram = program ?? Self.preferredProgram(
+                in: state.training.visiblePrograms(for: state.features),
+                entries: state.training.entries,
+                on: activeDay
+            )
+            if let resolvedProgram {
+                TrainProgrammeView(
+                    state: state,
+                    program: resolvedProgram,
+                    week: week.number ?? 1,
+                    select: { programID = $0.id; userSelectedProgram = true; selectedDay = nil },
+                    focus: { selectedDay = $0 },
+                    openWeek: { overview = false },
+                    openSlot: { slot in
+                        selectedDay = slot.day
+                        overview = false
+                        path.append(.session(slot.id))
+                    }
+                )
+            } else if state.ownsCalendar {
+                Section {
+                    Button("New Program", systemImage: "calendar.badge.plus") { createProgram() }
+                } footer: {
+                    Text("Create a program to track weekly sets, running volume, and muscle balance.")
+                }
+            }
+        }
+        .scrollContentBackground(.hidden)
+        .background(BallastTheme.canvas(for: scheme))
+        .refreshable { await state.refreshTraining() }
+    }
+
+    // MARK: - Interactive 7-Day Selector Strip
+
+    private var dayStrip: some View {
+        let visible = week.days
+        let groups = Dictionary(grouping: visibleEntries, by: { $0.slot.day })
+        let focused = focusedDayKey
+        let current = today
+
+        return HStack(spacing: 6) {
+            ForEach(visible, id: \.self) { key in
+                dayPill(
+                    key: key,
+                    sessions: groups[key] ?? [],
+                    isSelected: key == focused,
+                    isToday: key == current
+                )
+            }
+        }
+    }
+
+    private func dayPill(key: String, sessions: [TrainingEntry], isSelected: Bool, isToday: Bool) -> some View {
+        let date = TrainWeek.date(key)
+        let seafoam = BallastTheme.seafoam(for: scheme)
+        let brass = BallastTheme.brass(for: scheme)
+        let primary = sessions.first { $0.status == .planned } ?? sessions.first
 
         return Button {
-            launchPrimaryWorkout(next: target)
-        } label: {
-            HStack(spacing: 8) {
-                Image(systemName: target?.slot.isStrength == false ? trainingIcon(for: target?.slot.activity ?? "running") : "play.fill")
-                    .font(.headline.weight(.bold))
-                Text(target != nil ? "Start" : "Start Lift")
-                    .font(.headline.weight(.bold))
+            withAnimation(.snappy(duration: 0.2)) {
+                selectedDay = key
             }
-            .foregroundStyle(.white)
-            .padding(.horizontal, 20)
-            .padding(.vertical, 14)
-            .frame(minHeight: 54)
-            .background(pillFill, in: Capsule())
-            .glassEffect(.regular.tint(pillFill.opacity(0.45)).interactive(), in: .capsule)
-            .shadow(color: pillFill.opacity(0.34), radius: 12, x: 0, y: 5)
+        } label: {
+            VStack(spacing: 5) {
+                Text(date, format: Date.FormatStyle(calendar: TrainWeek.calendar, timeZone: .gmt).weekday(.narrow))
+                    .font(.caption2.weight(.semibold))
+                    .foregroundStyle(isSelected ? .white.opacity(0.88) : .secondary)
+
+                Text(date, format: Date.FormatStyle(calendar: TrainWeek.calendar, timeZone: .gmt).day())
+                    .font(.system(.subheadline, design: .rounded, weight: .bold))
+                    .monospacedDigit()
+                    .foregroundStyle(isSelected ? .white : .primary)
+
+                Group {
+                    if let workout = primary {
+                        if workout.status == .completed {
+                            Image(systemName: "checkmark")
+                                .font(.system(size: 9, weight: .bold))
+                                .foregroundStyle(isSelected ? .white : seafoam)
+                        } else {
+                            Circle()
+                                .fill(isSelected ? Color.white : (workout.slot.isStrength ? brass : seafoam))
+                                .frame(width: 6, height: 6)
+                        }
+                    } else {
+                        Circle()
+                            .fill(Color.clear)
+                            .frame(width: 6, height: 6)
+                    }
+                }
+                .frame(height: 10)
+            }
+            .dynamicTypeSize(...DynamicTypeSize.xLarge)
+            .frame(maxWidth: .infinity)
+            .padding(.vertical, 9)
+            .background(
+                isSelected ? seafoam : BallastTheme.card(for: scheme),
+                in: RoundedRectangle(cornerRadius: 14, style: .continuous)
+            )
+            .overlay(
+                RoundedRectangle(cornerRadius: 14, style: .continuous)
+                    .strokeBorder(
+                        isSelected ? Color.clear : (isToday ? seafoam.opacity(0.8) : BallastTheme.hairline(for: scheme)),
+                        lineWidth: isToday && !isSelected ? 1.5 : 1
+                    )
+            )
         }
         .buttonStyle(.plain)
-        .disabled(startingQuick)
-        .accessibilityLabel(target.map { "Start \($0.slot.title)" } ?? "Start Empty Lift")
-        .contextMenu {
-            if state.features.strength {
-                Button("Start Empty Lift", systemImage: "dumbbell.fill") { startEmptyLift() }
-            }
-            if state.features.running {
-                Button("Quick Run", systemImage: "figure.run") { startQuickCardio(activity: "running", title: "Open Run") }
-                Button("Quick Cycling", systemImage: "bicycle") { startQuickCardio(activity: "cycling", title: "Open Ride") }
-                Button("Quick Walk", systemImage: "figure.walk") { startQuickCardio(activity: "walking", title: "Open Walk") }
-            }
-        }
+        .accessibilityLabel(key.trainWeekdayLabel)
+        .accessibilityValue(sessions.isEmpty ? "Rest day" : "\(sessions.count) \(sessions.count == 1 ? "session" : "sessions")")
+        .accessibilityAddTraits(isSelected ? .isSelected : [])
     }
 
-    private func launchPrimaryWorkout(next: TrainingEntry?) {
-        guard let next else {
-            if state.features.strength { startEmptyLift() }
-            return
-        }
-        if next.slot.isStrength {
-            startPlannedLift(next)
-        } else if state.isWatchAppAvailable && LiftHealthRecorder.supportedCardioActivity(from: next.slot.activity) != nil {
-            startCardioOnWatch(entry: next, activity: next.slot.activity, indoor: next.slot.indoor, fallbackTitle: nil)
-        } else {
-            path.append(next.id)
-        }
-    }
+    // MARK: - Focused Day Sessions (Zero Redundancy)
 
-    private func startCardioOnWatch(entry: TrainingEntry? = nil, activity: String, indoor: Bool, fallbackTitle: String? = nil) {
-        guard !startingQuick else { return }
-        startingQuick = true
-        Task {
-            defer { startingQuick = false }
-            do {
-                try await state.launchCardioOnWatch(
-                    entry: entry,
-                    activity: activity,
-                    title: entry?.slot.title ?? fallbackTitle ?? "Workout",
-                    indoor: indoor
-                )
-            } catch {
-                if let entry {
-                    path.append(entry.id)
-                } else if let fallbackTitle {
-                    addCardio(activity: activity, title: fallbackTitle)
-                } else {
-                    state.trainingError = error.localizedDescription
+    private var selectedDaySection: some View {
+        let dayKey = focusedDayKey
+        let daySessions = selectedDayEntries
+        let heading = dayKey == today ? "Today · \(dayKey.trainDateLabel)" : dayKey.trainWeekdayLabel
+
+        return VStack(alignment: .leading, spacing: 10) {
+            HStack {
+                Text(heading)
+                    .font(.headline.weight(.bold))
+                Spacer()
+                if dayKey != today {
+                    Button("Jump to Today") {
+                        withAnimation(.snappy(duration: 0.2)) { selectedDay = today }
+                    }
+                    .font(.caption.weight(.semibold))
+                    .foregroundStyle(BallastTheme.seafoam(for: scheme))
+                }
+            }
+            .padding(.horizontal, 2)
+
+            if daySessions.isEmpty {
+                restDayCard(after: dayKey)
+            } else {
+                ForEach(daySessions) { entry in
+                    sessionCard(entry)
                 }
             }
         }
     }
 
-    private func startQuickCardio(activity: String, title: String) {
-        if state.isWatchAppAvailable && LiftHealthRecorder.supportedCardioActivity(from: activity) != nil {
-            startCardioOnWatch(entry: nil, activity: activity, indoor: false, fallbackTitle: title)
-        } else {
-            addCardio(activity: activity, title: title)
-        }
-    }
+    private func sessionCard(_ entry: TrainingEntry) -> some View {
+        let slot = entry.slot
+        let accent = slot.isStrength ? BallastTheme.brass(for: scheme) : BallastTheme.seafoam(for: scheme)
+        let seafoam = BallastTheme.seafoam(for: scheme)
+        let mergedExercises = slot.isStrength ? MergedStrengthExercise.group(slot.exercises) : []
+        let totalSets = mergedExercises.reduce(0) { $0 + $1.totalWorkingSets }
+        let linkedHevy = slot.isStrength
+            ? (state.hevyWorkout(forSessionID: entry.id) ?? entry.workoutID.flatMap { state.hevyWorkout(forHealthID: $0) })
+            : nil
+        let hevyURL = slot.isStrength ? state.hevyRoutineURL(for: slot.id) : nil
+        let watchPlan = !slot.isStrength ? state.workoutPlan(for: slot) : nil
+        let isOnWatch = !slot.isStrength && state.scheduledWatchPlans.contains { $0.id == entry.id }
 
-    private func startPlannedLift(_ entry: TrainingEntry) {
-        guard !startingQuick else { return }
-        startingQuick = true
-        let revision = state.training.revision
-        Task {
-            defer { startingQuick = false }
-            do {
-                let id = try await LiftHealthRecorder.shared.start(
-                    state: state,
-                    plannedID: entry.id,
-                    revision: revision,
-                    health: includeHealth
-                )
-                state.openActiveLift(id)
-            } catch {
-                state.trainingError = error.localizedDescription
+        return VStack(alignment: .leading, spacing: 12) {
+            Button {
+                path.append(.session(entry.id))
+            } label: {
+                HStack(spacing: 12) {
+                    Image(systemName: trainingIcon(for: slot.activity))
+                        .font(.title3.weight(.semibold))
+                        .foregroundStyle(accent)
+                        .frame(width: 44, height: 44)
+                        .background(accent.opacity(0.14), in: RoundedRectangle(cornerRadius: 13, style: .continuous))
+
+                    VStack(alignment: .leading, spacing: 3) {
+                        HStack(spacing: 6) {
+                            Text(slot.title)
+                                .font(.headline)
+                                .foregroundStyle(.primary)
+                                .lineLimit(2)
+                            if entry.status == .completed || linkedHevy != nil {
+                                Image(systemName: "checkmark.circle.fill")
+                                    .font(.subheadline)
+                                    .foregroundStyle(seafoam)
+                            }
+                        }
+
+                        let meta: String = if let linkedHevy {
+                            "\(linkedHevy.workingSetCount) sets · \(Int(linkedHevy.totalTonnageKg.rounded())) kg · Logged in Hevy"
+                        } else if slot.isStrength {
+                            let exLabel = mergedExercises.count == 1 ? "1 exercise" : "\(mergedExercises.count) exercises"
+                            let statusSuffix = hevyURL != nil ? " · Hevy Ready" : ""
+                            "\(exLabel) · \(totalSets) sets\(statusSuffix)"
+                        } else {
+                            let watchSuffix = isOnWatch ? " · On Watch" : ""
+                            "\(slot.trainSummary)\(watchSuffix)"
+                        }
+                        Text(meta)
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                            .lineLimit(1)
+                    }
+
+                    Spacer(minLength: 4)
+
+                    Image(systemName: "chevron.right")
+                        .font(.caption.bold())
+                        .foregroundStyle(.tertiary)
+                }
+                .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+
+            // Compact inline preview of first 3 exercises or cardio goal + 1-tap launch CTA
+            if slot.isStrength && !mergedExercises.isEmpty {
+                VStack(alignment: .leading, spacing: 4) {
+                    ForEach(mergedExercises.prefix(3)) { group in
+                        HStack {
+                            Text(group.name)
+                                .font(.caption.weight(.medium))
+                                .foregroundStyle(.primary)
+                                .lineLimit(1)
+                            Spacer(minLength: 6)
+                            Text("\(group.totalWorkingSets) sets")
+                                .font(.caption.monospacedDigit())
+                                .foregroundStyle(.secondary)
+                        }
+                    }
+                    if mergedExercises.count > 3 {
+                        Text("+\(mergedExercises.count - 3) more exercises")
+                            .font(.caption2)
+                            .foregroundStyle(.secondary)
+                    }
+                }
+                .padding(.vertical, 8)
+                .padding(.horizontal, 10)
+                .background(BallastTheme.well(for: scheme), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+            }
+
+            if entry.status == .planned {
+                HStack(spacing: 10) {
+                    if slot.isStrength {
+                        if let hevyURL {
+                            Link(destination: hevyURL) {
+                                Label("Open in Hevy", systemImage: "arrow.up.right")
+                                    .font(.subheadline.weight(.bold))
+                                    .foregroundStyle(.white)
+                                    .frame(maxWidth: .infinity, minHeight: 40)
+                                    .background(seafoam, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+                            }
+                        } else if state.isHevyConnected {
+                            Button {
+                                Task { await state.syncHevyNow(syncRoutines: true, syncWorkouts: false) }
+                            } label: {
+                                Label(state.isHevySyncing ? "Syncing Hevy…" : "Push to Hevy", systemImage: "arrow.triangle.2.circlepath")
+                                    .font(.subheadline.weight(.bold))
+                                    .foregroundStyle(.white)
+                                    .frame(maxWidth: .infinity, minHeight: 40)
+                                    .background(seafoam, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+                            }
+                            .buttonStyle(.plain)
+                            .disabled(state.isHevySyncing)
+                        } else {
+                            Button {
+                                path.append(.session(entry.id))
+                            } label: {
+                                Label("View Prescription", systemImage: "list.bullet.clipboard")
+                                    .font(.subheadline.weight(.semibold))
+                                    .foregroundStyle(.primary)
+                                    .frame(maxWidth: .infinity, minHeight: 40)
+                                    .background(BallastTheme.well(for: scheme), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+                            }
+                            .buttonStyle(.plain)
+                        }
+                    } else if let watchPlan {
+                        Button {
+                            previewPlan = watchPlan
+                            showingWorkoutPreview = true
+                        } label: {
+                            Label(isOnWatch ? "Preview Watch Workout" : "Send to Apple Watch", systemImage: "applewatch")
+                                .font(.subheadline.weight(.bold))
+                                .foregroundStyle(.white)
+                                .frame(maxWidth: .infinity, minHeight: 40)
+                                .background(seafoam, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+                        }
+                        .buttonStyle(.plain)
+                    }
+                }
             }
         }
+        .ballastCard(cornerRadius: 20, padding: 15)
     }
 
-    private func startEmptyLift() {
-        guard !startingQuick else { return }
-        startingQuick = true
-        let revision = state.training.revision
-        Task {
-            defer { startingQuick = false }
-            do {
-                let id = try await LiftHealthRecorder.shared.start(
-                    state: state,
-                    plannedID: nil,
-                    revision: revision,
-                    health: includeHealth
-                )
-                programID = nil
-                selectedDay = nil
-                state.openActiveLift(id)
-            } catch {
-                state.trainingError = error.localizedDescription
+    private func restDayCard(after dayKey: String) -> some View {
+        let filterID = program?.id
+        let nextUpcoming = state.training.entries.filter {
+            $0.status == .planned && enabled($0.slot) && $0.slot.day > dayKey && (filterID == nil || $0.slot.programID == filterID)
+        }.min {
+            ($0.slot.day, $0.slot.order) < ($1.slot.day, $1.slot.order)
+        }
+
+        return VStack(alignment: .leading, spacing: 12) {
+            HStack(spacing: 12) {
+                Image(systemName: "leaf.fill")
+                    .font(.title3)
+                    .foregroundStyle(BallastTheme.seafoam(for: scheme))
+                    .frame(width: 40, height: 40)
+                    .background(BallastTheme.seafoam(for: scheme).opacity(0.14), in: Circle())
+                VStack(alignment: .leading, spacing: 2) {
+                    Text("Rest Day")
+                        .font(.headline)
+                    Text("No sessions scheduled for \(dayKey.trainDateLabel).")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                }
+                Spacer()
+            }
+
+            HStack(spacing: 10) {
+                if let nextUpcoming {
+                    Button {
+                        withAnimation(.snappy(duration: 0.2)) {
+                            selectedDay = nextUpcoming.slot.day
+                        }
+                    } label: {
+                        HStack(spacing: 6) {
+                            Text("Up next · \(nextUpcoming.slot.day.trainDateLabel)")
+                                .font(.caption.weight(.semibold))
+                            Image(systemName: "arrow.right")
+                                .font(.caption2.bold())
+                        }
+                        .foregroundStyle(BallastTheme.seafoam(for: scheme))
+                        .padding(.horizontal, 12)
+                        .padding(.vertical, 8)
+                        .background(BallastTheme.seafoam(for: scheme).opacity(0.12), in: Capsule())
+                    }
+                    .buttonStyle(.plain)
+                }
+
+                Spacer()
+
+                if state.ownsCalendar {
+                    Menu {
+                        if state.features.strength {
+                            Button("Add Strength Session", systemImage: "dumbbell.fill") { add(lift: true, day: dayKey) }
+                        }
+                        if state.features.running {
+                            Button("Add Run", systemImage: "figure.run") { add(lift: false, day: dayKey) }
+                        }
+                    } label: {
+                        Label("Add", systemImage: "plus")
+                            .font(.caption.weight(.semibold))
+                            .foregroundStyle(.primary)
+                            .padding(.horizontal, 12)
+                            .padding(.vertical, 8)
+                            .background(BallastTheme.well(for: scheme), in: Capsule())
+                    }
+                }
             }
         }
+        .ballastCard(cornerRadius: 20, padding: 15)
     }
 
-    // MARK: - Dismissible Program Updated Toast (#11)
+    private var hevyConnectBanner: some View {
+        Button {
+            state.openSettings()
+        } label: {
+            HStack(spacing: 12) {
+                Image(systemName: "dumbbell.fill")
+                    .font(.subheadline.weight(.semibold))
+                    .foregroundStyle(BallastTheme.brass(for: scheme))
+                    .frame(width: 36, height: 36)
+                    .background(BallastTheme.brass(for: scheme).opacity(0.14), in: Circle())
+                VStack(alignment: .leading, spacing: 2) {
+                    Text("Connect Hevy")
+                        .font(.subheadline.weight(.bold))
+                        .foregroundStyle(.primary)
+                    Text("Auto-sync routines to your Ballast folder and pull logged sets.")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                        .lineLimit(2)
+                }
+                Spacer(minLength: 4)
+                Image(systemName: "chevron.right")
+                    .font(.caption.bold())
+                    .foregroundStyle(.tertiary)
+            }
+            .contentShape(Rectangle())
+            .ballastCard(cornerRadius: 18, padding: 14)
+        }
+        .buttonStyle(.plain)
+    }
+
+    private func rejectedReceiptBanner(_ rejected: TrainingReceipt) -> some View {
+        HStack(spacing: 10) {
+            Image(systemName: "exclamationmark.triangle.fill")
+                .foregroundStyle(BallastTheme.coral(for: scheme))
+            VStack(alignment: .leading, spacing: 2) {
+                Text("MCP change was rejected").font(.subheadline.weight(.semibold))
+                if let msg = rejected.message {
+                    Text(msg).font(.caption).foregroundStyle(.secondary)
+                }
+            }
+            Spacer()
+            Button("Dismiss", systemImage: "xmark") {
+                dismissedReceiptID = rejected.id.uuidString
+            }
+            .labelStyle(.iconOnly)
+            .font(.caption)
+            .buttonStyle(.borderless)
+        }
+        .ballastCard(cornerRadius: 16, padding: 12)
+    }
+
+    // MARK: - Dismissible Program Updated Toast
 
     private func updateToast(receipt: TrainingReceipt) -> some View {
         HStack(spacing: 10) {
             Image(systemName: "checkmark.circle.fill")
-                .foregroundStyle(BallastInk.emerald(for: scheme))
+                .foregroundStyle(BallastTheme.seafoam(for: scheme))
             Text("Program updated")
                 .font(.footnote.weight(.semibold))
             Button("Undo") { undoRevision = receipt.revision }
                 .font(.footnote.weight(.bold))
-                .foregroundStyle(BallastInk.emerald(for: scheme))
+                .foregroundStyle(BallastTheme.seafoam(for: scheme))
                 .buttonStyle(.borderless)
             Button {
                 dismissedReceiptID = receipt.id.uuidString
@@ -484,60 +728,7 @@ struct TrainView: View {
         .glassEffect(.regular, in: Capsule())
     }
 
-    // MARK: - Up Next Workout Hero Card
-
-    private func upNextHeroCard(_ entry: TrainingEntry) -> some View {
-        let slot = entry.slot
-        let isActive = entry.lift?.active == true
-        let exerciseCount = entry.lift?.orderedExercises.count ?? slot.exercises.count
-        let setsCount = entry.lift?.rows.filter { $0.performance != nil }.count ?? slot.exercises.reduce(0) { $0 + $1.sets }
-        let meta = slot.isStrength
-            ? "\(exerciseCount) \(exerciseCount == 1 ? "exercise" : "exercises") · \(setsCount) \(setsCount == 1 ? "set" : "sets")"
-            : slot.trainSummary
-
-        return Button {
-            if isActive {
-                state.openActiveLift(entry.id)
-            } else {
-                path.append(entry.id)
-            }
-        } label: {
-            HStack(spacing: 14) {
-                ZStack {
-                    RoundedRectangle(cornerRadius: 14, style: .continuous)
-                        .fill((slot.isStrength ? BulkheadPalette.marineBrass : BulkheadPalette.gaugeEmerald).opacity(0.16))
-                        .frame(width: 48, height: 48)
-                    Image(systemName: trainingIcon(for: slot.activity))
-                        .font(.title3.weight(.semibold))
-                        .foregroundStyle(slot.isStrength ? BulkheadPalette.marineBrass : BulkheadPalette.gaugeEmerald)
-                }
-
-                VStack(alignment: .leading, spacing: 3) {
-                    Text(isActive ? "IN PROGRESS" : (slot.day == today ? "TODAY'S WORKOUT" : "UP NEXT · \(slot.day.trainDateLabel.uppercased())"))
-                        .font(.caption2.weight(.bold))
-                        .foregroundStyle(isActive ? BulkheadPalette.gaugeEmerald : .secondary)
-                    Text(slot.title)
-                        .font(.headline)
-                        .foregroundStyle(.primary)
-                        .lineLimit(2)
-                    Text(meta)
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
-                }
-
-                Spacer(minLength: 4)
-
-                Image(systemName: "chevron.right")
-                    .font(.caption.bold())
-                    .foregroundStyle(.tertiary)
-            }
-            .contentShape(Rectangle())
-        }
-        .buttonStyle(.plain)
-        .ballastCard(cornerRadius: 20, padding: 14)
-    }
-
-    // MARK: - Fitness Metrics Section (Training Load + Cardio PRs separated from Biology, #8)
+    // MARK: - Training Load & Cardio PRs
 
     @ViewBuilder private var fitnessMetricsSection: some View {
         let acwr = state.trainACWR ?? state.cockpit?.strain.acwr ?? state.trendsReport?.latestACWR
@@ -548,6 +739,8 @@ struct TrainView: View {
         let weekVolume = state.features.strength
             ? MuscleVolumeEngine.weeklyVolume(
                 calendar: state.training,
+                hevyWorkouts: state.hevyWorkouts,
+                hevyTemplates: state.hevyState.templatesByID,
                 fromDay: weekRange.first ?? today,
                 throughDay: weekRange.last ?? today,
                 programID: program?.id
@@ -557,15 +750,19 @@ struct TrainView: View {
         let plannedSets = weekVolume?.totalPlannedSets ?? 0
 
         if acwr != nil || plannedSets > 0 || doneSets > 0 {
-            Section("Training Load") {
+            VStack(alignment: .leading, spacing: 10) {
+                Text("Training Load")
+                    .font(.headline.weight(.bold))
+                    .padding(.horizontal, 2)
+
                 HStack(spacing: 12) {
                     if let acwr {
                         let progress = min(1.0, max(0.0, acwr.ratio / 2.0))
                         let color: Color = switch acwr.status {
-                        case .sweetSpot: BallastInk.emerald(for: scheme)
-                        case .taper, .calibrating: .blue
-                        case .overreaching: BallastInk.amber(for: scheme)
-                        case .spike: .red
+                        case .sweetSpot: BallastTheme.seafoam(for: scheme)
+                        case .taper, .calibrating: BallastTheme.steelBlue(for: scheme)
+                        case .overreaching: BallastTheme.brass(for: scheme)
+                        case .spike: BallastTheme.coral(for: scheme)
                         }
                         NavigationLink {
                             List { TrainingLoadDetails(load: acwr) }
@@ -604,38 +801,42 @@ struct TrainView: View {
                                 rangeMinLabel: "0",
                                 rangeMaxLabel: "\(max(doneSets, plannedSets))",
                                 optimalCaption: plannedSets > 0 ? "Plan: \(plannedSets) sets" : "Working sets",
-                                tint: BallastInk.amber(for: scheme)
+                                tint: BallastTheme.brass(for: scheme)
                             )
                         }
                         .buttonStyle(.plain)
                     }
                 }
-                .listRowInsets(EdgeInsets(top: 4, leading: 0, bottom: 4, trailing: 0))
-                .listRowBackground(Color.clear)
-                .listRowSeparator(.hidden)
             }
         }
 
         if !prs.isEmpty {
-            Section("Cardio Personal Records") {
-                ForEach(prs) { pr in
-                    HStack {
-                        Image(systemName: "trophy.fill")
-                            .font(.subheadline)
-                            .foregroundStyle(BulkheadPalette.marineBrass)
-                            .frame(width: 24)
-                        VStack(alignment: .leading, spacing: 2) {
-                            Text(recordCategoryTitle(pr.category))
-                                .font(.subheadline.weight(.semibold))
-                            Text("\(pr.activityType.capitalized) · \(pr.achievedAt.formatted(date: .abbreviated, time: .omitted))")
-                                .font(.caption)
-                                .foregroundStyle(.secondary)
+            VStack(alignment: .leading, spacing: 10) {
+                Text("Cardio Personal Records")
+                    .font(.headline.weight(.bold))
+                    .padding(.horizontal, 2)
+
+                VStack(spacing: 12) {
+                    ForEach(prs) { pr in
+                        HStack {
+                            Image(systemName: "trophy.fill")
+                                .font(.subheadline)
+                                .foregroundStyle(BallastTheme.brass(for: scheme))
+                                .frame(width: 24)
+                            VStack(alignment: .leading, spacing: 2) {
+                                Text(recordCategoryTitle(pr.category))
+                                    .font(.subheadline.weight(.semibold))
+                                Text("\(pr.activityType.capitalized) · \(pr.achievedAt.formatted(date: .abbreviated, time: .omitted))")
+                                    .font(.caption)
+                                    .foregroundStyle(.secondary)
+                            }
+                            Spacer()
+                            Text(formatPR(pr))
+                                .font(.subheadline.weight(.bold).monospacedDigit())
                         }
-                        Spacer()
-                        Text(formatPR(pr))
-                            .font(.subheadline.weight(.bold).monospacedDigit())
                     }
                 }
+                .ballastCard(cornerRadius: 18, padding: 14)
             }
         }
     }
@@ -658,9 +859,9 @@ struct TrainView: View {
         return String(format: "%.1f %@", pr.value, pr.unit)
     }
 
-    // MARK: - Smart Default Program Selection (#13 fix)
+    // MARK: - Smart Default Program Selection
 
-    /// Prefer an active program that actually has sessions over an empty placeholder program (e.g. "Test").
+    /// Prefer an active program that actually has sessions over an empty placeholder program.
     nonisolated static func preferredProgram(
         in programs: [TrainingProgram],
         entries: [TrainingEntry],
@@ -686,7 +887,7 @@ struct TrainView: View {
     }
 
     private func chooseDefaultProgram(onlyIfSingleOrPopulated: Bool = false) {
-        let day = selectedDay ?? today
+        let day = activeDay
         let programs = state.training.visiblePrograms(for: state.features)
         guard let best = Self.preferredProgram(in: programs, entries: state.training.entries, on: day) else { return }
         if onlyIfSingleOrPopulated {
@@ -724,8 +925,10 @@ struct TrainView: View {
             }
             .disabled(visible.number == 1)
             .labelStyle(.iconOnly)
-            .frame(minWidth: 44, minHeight: 44)
+            .frame(minWidth: 40, minHeight: 40)
+
             Spacer(minLength: 0)
+
             Menu {
                 Button("This Week", systemImage: "calendar") { selectedDay = nil }
                 Picker("Program", selection: Binding(
@@ -745,176 +948,50 @@ struct TrainView: View {
                     }
                 }
             } label: {
-                VStack(spacing: 4) {
+                VStack(spacing: 2) {
                     HStack(spacing: 5) {
-                        Text(program?.name ?? "All Sessions").font(.headline)
-                        Image(systemName: "chevron.down").font(.caption.bold())
+                        Text(program?.name ?? "All Sessions").font(.subheadline.weight(.bold))
+                        Image(systemName: "chevron.down").font(.caption2.bold())
                     }
                     let range = visible.days[0].trainDateLabel + " – " + visible.days[6].trainDateLabel
                     let prefix = visible.number.map { "Week \($0) of \(program?.weeks ?? 1) · " } ?? ""
-                    Text(prefix + range).font(.caption).foregroundStyle(Color(uiColor: .secondaryLabel))
+                    Text(prefix + range).font(.caption).foregroundStyle(.secondary)
                 }
                 .multilineTextAlignment(.center)
                 .foregroundStyle(.primary)
             }
             .tint(.primary)
             .accessibilityHint("Select a program or jump to a week")
+
             Spacer(minLength: 0)
+
             Button("Next Week", systemImage: "chevron.right") {
                 selectedDay = TrainWeek.shift(visible.days[0], by: 7)
             }
             .disabled(program != nil && visible.number == program?.weeks)
             .labelStyle(.iconOnly)
-            .frame(minWidth: 44, minHeight: 44)
+            .frame(minWidth: 40, minHeight: 40)
         }
         .buttonStyle(.borderless)
-    }
-
-    @ViewBuilder private var weekContents: some View {
-        let visible = week.days
-        let entries = visibleEntries
-        let groups = Dictionary(grouping: entries, by: { $0.slot.day })
-        let current = today
-        Section {
-            HStack(spacing: 4) {
-                ForEach(visible, id: \.self) { key in
-                    dayMenu(key, sessions: groups[key] ?? [], current: current == key)
-                }
-            }
-            .listRowInsets(EdgeInsets(top: 0, leading: 0, bottom: 8, trailing: 0))
-            .listRowBackground(Color.clear)
-            .listRowSeparator(.hidden)
-            ForEach(entries) { entry in
-                NavigationLink(value: entry.id) { sessionLabel(entry) }
-            }
-            if entries.isEmpty {
-                if state.ownsCalendar {
-                    Menu("Add to This Week", systemImage: "plus.circle") { addActions }
-                } else {
-                    Text("No sessions this week").foregroundStyle(.secondary)
-                }
-                let chosen = program?.id
-                if let next = state.training.entries.filter({
-                    $0.status == .planned && enabled($0.slot) && $0.slot.day > visible[6] &&
-                        (chosen == nil || $0.slot.programID == chosen)
-                }).min(by: { $0.slot.day < $1.slot.day }) {
-                    Button("Next session · \(next.slot.day.trainDateLabel)") { selectedDay = next.slot.day }
-                }
-            }
-        }
-    }
-
-    private func dayMenu(_ key: String, sessions: [TrainingEntry], current: Bool) -> some View {
-        let date = TrainWeek.date(key)
-        let workout = sessions.first { $0.status == .planned } ?? sessions.first
-        return Menu {
-            ForEach(sessions) { entry in
-                Button(entry.slot.title, systemImage: trainingIcon(for: entry.slot.activity)) { path.append(entry.id) }
-            }
-            if state.ownsCalendar {
-                if state.features.strength { Button("New Strength Session", systemImage: "dumbbell") { add(lift: true, day: key) } }
-                if state.features.running { Button("New Run", systemImage: "figure.run") { add(lift: false, day: key) } }
-            }
-        } label: {
-            VStack(spacing: 6) {
-                Text(date, format: Date.FormatStyle(calendar: TrainWeek.calendar, timeZone: .gmt).weekday(.narrow))
-                    .font(.caption.weight(.semibold)).foregroundStyle(.secondary)
-                Text(date, format: Date.FormatStyle(calendar: TrainWeek.calendar, timeZone: .gmt).day())
-                    .font(.system(.headline, design: .rounded)).monospacedDigit()
-                Group {
-                    if let workout {
-                        Image(systemName: workout.status == .completed ? "checkmark.circle.fill" :
-                                (workout.status == .skipped ? "forward.end.fill" : trainingIcon(for: workout.slot.activity)))
-                            .foregroundStyle(workout.slot.isStrength && workout.status != .completed
-                                ? BulkheadPalette.marineBrass : BulkheadPalette.gaugeEmerald)
-                    } else {
-                        Image(systemName: "minus").foregroundStyle(.tertiary)
-                    }
-                }
-                .font(.caption.bold()).frame(height: 16)
-            }
-            .dynamicTypeSize(...DynamicTypeSize.xLarge)
-            .frame(maxWidth: .infinity).padding(.vertical, 9)
-            .background(current ? BulkheadPalette.gaugeEmerald.opacity(0.17) : Color(uiColor: .secondarySystemGroupedBackground),
-                        in: .capsule)
-            .overlay { if current { Capsule().strokeBorder(BulkheadPalette.gaugeEmerald.opacity(0.8)) } }
-        }
-        .tint(.primary)
-        .buttonStyle(.borderless)
-        .accessibilityLabel(key.trainWeekdayLabel)
-        .accessibilityValue(sessions.isEmpty ? "Rest" : "\(sessions.count) sessions")
-    }
-
-    private func dayLabel(_ day: String) -> some View {
-        Text(TrainWeek.date(day), format: Date.FormatStyle(calendar: TrainWeek.calendar, timeZone: .gmt).weekday(.abbreviated).day())
-            .font(.footnote.weight(day == today ? .bold : .medium))
-            .foregroundStyle(day == today ? BulkheadPalette.gaugeEmerald : Color.secondary)
-            .frame(width: textSize.isAccessibilitySize ? nil : 58, alignment: .leading)
-            .accessibilityLabel(day == today ? "Today" : day.trainWeekdayLabel)
-    }
-
-    private func sessionLabel(_ entry: TrainingEntry) -> some View {
-        let slot = entry.slot
-        let detail = [slot.time, entry.status == .completed ? nil : entry.trainStatus].compactMap { $0 }.joined(separator: " · ")
-        let sets = entry.lift?.rows.filter { $0.performance != nil }.count ?? slot.exercises.reduce(0) { $0 + $1.sets }
-        let summary = slot.isStrength ? "\(sets) \(sets == 1 ? "set" : "sets")" : slot.trainSummary
-        let layout = textSize.isAccessibilitySize ? AnyLayout(VStackLayout(alignment: .leading)) : AnyLayout(HStackLayout(spacing: 10))
-        return layout {
-            dayLabel(slot.day)
-            Image(systemName: trainingIcon(for: slot.activity))
-                .font(.body.weight(.medium)).frame(width: 25)
-                .foregroundStyle(slot.isStrength ? BulkheadPalette.marineBrass : BulkheadPalette.gaugeEmerald)
-            VStack(alignment: .leading, spacing: 3) {
-                Text(slot.title).font(.body.weight(.medium))
-                if !detail.isEmpty { Text(detail).font(.caption).foregroundStyle(.secondary) }
-            }
-            if !textSize.isAccessibilitySize { Spacer(minLength: 0) }
-            Text(summary).font(.subheadline.monospacedDigit()).foregroundStyle(.secondary)
-            if entry.status == .completed {
-                Image(systemName: "checkmark.circle.fill").foregroundStyle(BulkheadPalette.gaugeEmerald).accessibilityLabel("Completed")
-            } else if entry.pinned {
-                Image(systemName: "pin.fill").font(.caption).foregroundStyle(.secondary).accessibilityLabel("Pinned")
-            }
-        }.padding(.vertical, 5)
     }
 
     @ViewBuilder private var addActions: some View {
         if state.features.strength { Button("New Strength Session", systemImage: "dumbbell.fill") { add(lift: true) } }
         if state.features.running { Button("New Run", systemImage: "figure.run") { add(lift: false) } }
         Button("New Program", systemImage: "calendar.badge.plus") { createProgram() }
-        Divider()
-        Menu("Start Empty Workout", systemImage: "play.circle") {
-            if state.features.strength {
-                Button("Strength Lift", systemImage: "dumbbell.fill") { startEmptyLift() }
-            }
-            if state.features.running {
-                Button("Run", systemImage: "figure.run") { startQuickCardio(activity: "running", title: "Open Run") }
-                Button("Cycling", systemImage: "bicycle") { startQuickCardio(activity: "cycling", title: "Open Ride") }
-                Button("Walk", systemImage: "figure.walk") { startQuickCardio(activity: "walking", title: "Open Walk") }
-                Button("Swim", systemImage: "figure.pool.swim") { startQuickCardio(activity: "swimming", title: "Open Swim") }
-            }
-        }
     }
 
     private func createProgram() {
         editingProgram = TrainingProgram(name: "", startDay: defaultDay, weeks: 8)
     }
 
-    private var defaultDay: String { week.days.contains(today) ? today : week.days[0] }
+    private var defaultDay: String { week.days.contains(focusedDayKey) ? focusedDayKey : (week.days.contains(today) ? today : week.days[0]) }
 
     private func add(lift: Bool, day: String? = nil) {
         newSlot = TrainingSlot(
             programID: program?.id, day: day ?? defaultDay, timeZone: program?.timeZone ?? TimeZone.current.identifier,
             title: lift ? "Strength" : "Run", activity: lift ? "strength_training" : "running",
             goal: lift ? nil : PlannedWorkoutStep(goalKind: .timeSeconds, goalValue: 1800)
-        )
-    }
-
-    private func addCardio(activity: String, title: String) {
-        newSlot = TrainingSlot(
-            programID: nil, day: today, timeZone: TimeZone.current.identifier,
-            title: title, activity: activity,
-            goal: PlannedWorkoutStep(goalKind: .open)
         )
     }
 }

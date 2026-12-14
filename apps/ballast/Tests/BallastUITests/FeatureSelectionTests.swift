@@ -30,16 +30,16 @@ final class FeatureSelectionTests: XCTestCase {
         let mcp = app.switches["mcp.master"].firstMatch
         XCTAssertTrue(mcp.waitForExistence(timeout: 4))
         if mcp.value as? String == "1" { try toggle("mcp.master", on: app) }
-        let link = app.buttons["Advanced & Diagnostics"]
+        let link = app.buttons["Post-Workout AI Wake"]
         XCTAssertTrue(link.waitForExistence(timeout: 4))
         link.tap()
-        try toggle("Workout-finished webhook", on: app)
+        try toggle("Post-Workout AI Wake", on: app)
         let delivery = app.switches["Delivery enabled"].firstMatch
         XCTAssertTrue(delivery.waitForExistence(timeout: 5))
         XCTAssertEqual(delivery.value as? String, "0")
         XCTAssertTrue(app.secureTextFields["Private HTTPS webhook URL"].exists)
         capture("Finish settings", app)
-        try toggle("Workout-finished webhook", on: app)
+        try toggle("Post-Workout AI Wake", on: app)
         XCTAssertTrue(delivery.waitForNonExistence(timeout: 5))
     }
 
@@ -58,7 +58,7 @@ final class FeatureSelectionTests: XCTestCase {
         XCTAssertTrue(next.waitForExistence(timeout: 5))
         XCTAssertTrue(next.isEnabled)
         next.tap()
-        let settings = app.buttons["Ballast settings"]
+        let settings = app.buttons["Settings"]
         XCTAssertTrue(settings.waitForExistence(timeout: 10))
         XCTAssertFalse(app.tabBars.firstMatch.exists)
         XCTAssertFalse(app.buttons["Connect Apple Health"].exists)
@@ -70,7 +70,7 @@ final class FeatureSelectionTests: XCTestCase {
         settings.tap()
         let features = app.buttons["Features"]
         XCTAssertTrue(features.waitForExistence(timeout: 4))
-        XCTAssertFalse(app.buttons["Sync Apple Health"].exists)
+        XCTAssertFalse(app.buttons["Apple Health"].exists)
         features.tap()
         for label in ["Strength", "Running", "Recovery and sleep"] { try toggle(label, on: app) }
         picker.coordinate(withNormalizedOffset: CGVector(dx: 0.86, dy: 0.5)).tap()

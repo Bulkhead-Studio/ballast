@@ -72,6 +72,14 @@ public protocol HealthContainerStore: Sendable {
     func loadWorkoutSupplement(workoutID: UUID) throws -> WorkoutSupplement?
     func loadWorkoutSupplements() throws -> [WorkoutSupplement]
     func deleteWorkoutSupplement(workoutID: UUID) throws
+    func saveHevyState(_ state: HevySyncState) throws
+    func loadHevyState() throws -> HevySyncState?
+    func saveHevyWorkout(_ workout: HevyWorkoutRecord) throws
+    func loadHevyWorkouts(since: Date?, limit: Int?) throws -> [HevyWorkoutRecord]
+    func loadHevyWorkout(id: String) throws -> HevyWorkoutRecord?
+    func loadHevyWorkout(linkedHealthWorkoutID: UUID) throws -> HevyWorkoutRecord?
+    func deleteHevyWorkout(id: String) throws
+    func clearHevyData() throws
     func purgeMirroredHealthCache() throws
     func mirrorHealthCacheToContainer() throws
     func migrateLegacyHealthCacheIfNeeded() throws
@@ -135,6 +143,14 @@ public extension HealthContainerStore {
     func loadWorkoutSupplement(workoutID: UUID) throws -> WorkoutSupplement? { nil }
     func loadWorkoutSupplements() throws -> [WorkoutSupplement] { [] }
     func deleteWorkoutSupplement(workoutID: UUID) throws {}
+    func saveHevyState(_ state: HevySyncState) throws {}
+    func loadHevyState() throws -> HevySyncState? { nil }
+    func saveHevyWorkout(_ workout: HevyWorkoutRecord) throws {}
+    func loadHevyWorkouts(since: Date?, limit: Int?) throws -> [HevyWorkoutRecord] { [] }
+    func loadHevyWorkout(id: String) throws -> HevyWorkoutRecord? { nil }
+    func loadHevyWorkout(linkedHealthWorkoutID: UUID) throws -> HevyWorkoutRecord? { nil }
+    func deleteHevyWorkout(id: String) throws {}
+    func clearHevyData() throws {}
     func purgeMirroredHealthCache() throws {}
     func mirrorHealthCacheToContainer() throws {}
     func migrateLegacyHealthCacheIfNeeded() throws {}
@@ -827,6 +843,105 @@ public final class CoordinatedContainerFileStore: HealthContainerStore, @uncheck
     private func supplementFileURL(workoutID: UUID) -> URL {
         directoryURL(BulkheadContainerLayout.workoutSupplementsDirectory)
             .appendingPathComponent("\(workoutID.uuidString.lowercased()).json")
+    }
+
+    // MARK: - Hevy Sync State & Logged Strength Workouts (Ballast-Owned iCloud Semantic Container)
+
+    public func saveHevyState(_ state: HevySyncState) throws {
+        let fileURL = directoryURL(BulkheadContainerLayout.hevyDirectory)
+            .appendingPathComponent(BulkheadContainerLayout.hevyStateFilename)
+        try writeJSON(state, to: fileURL)
+    }
+
+    public func loadHevyState() throws -> HevySyncState? {
+        let fileURL = directoryURL(BulkheadContainerLayout.hevyDirectory)
+            .appendingPathComponent(BulkheadContainerLayout.hevyStateFilename)
+        guard let data = try readData(from: fileURL) else { return nil }
+        return try BulkheadHealthCodec.makeDecoder().decode(HevySyncState.self, from: data)
+    }
+
+    public static func hevyWorkoutFilename(for workout: HevyWorkoutRecord, timeZone: TimeZone = .gmt) -> String {
+        let day = BulkheadHealthCodec.dayString(from: workout.startTime, timeZone: timeZone)
+        let safeID = sanitizeHevyID(workout.id)
+        return "\(day)_\(safeID).json"
+    }
+
+    private static func sanitizeHevyID(_ raw: String) -> String {
+        let allowed = CharacterSet.alphanumerics.union(CharacterSet(charactersIn: "-_"))
+        let cleaned = raw.unicodeScalars.map { allowed.contains($0) ? Character($0) : "_" }
+        let value = String(cleaned).trimmingCharacters(in: CharacterSet(charactersIn: "_"))
+        return value.isEmpty ? "workout" : value
+    }
+
+    public func saveHevyWorkout(_ workout: HevyWorkoutRecord) throws {
+        let dir = directoryURL(BulkheadContainerLayout.hevyWorkoutsDirectory)
+        let targetName = Self.hevyWorkoutFilename(for: workout)
+        let targetURL = dir.appendingPathComponent(targetName)
+        let suffix = "_\(Self.sanitizeHevyID(workout.id)).json"
+        if let existing = try? listJSONFiles(in: dir) {
+            for file in existing where file.lastPathComponent != targetName && file.lastPathComponent.hasSuffix(suffix) {
+                try? deleteFile(at: file)
+            }
+        }
+        try writeJSON(workout, to: targetURL)
+    }
+
+    public func loadHevyWorkouts(since: Date? = nil, limit: Int? = nil) throws -> [HevyWorkoutRecord] {
+        let dir = directoryURL(BulkheadContainerLayout.hevyWorkoutsDirectory)
+        var records: [HevyWorkoutRecord] = try readHistory(in: dir) { record in
+            if let since, record.startTime < since { return false }
+            return true
+        }
+        records.sort { ($0.startTime, $0.id) > ($1.startTime, $1.id) }
+        if let limit, limit > 0, records.count > limit {
+            return Array(records.prefix(limit))
+        }
+        return records
+    }
+
+    public func loadHevyWorkout(id: String) throws -> HevyWorkoutRecord? {
+        let dir = directoryURL(BulkheadContainerLayout.hevyWorkoutsDirectory)
+        let suffix = "_\(Self.sanitizeHevyID(id)).json"
+        let files = try listJSONFiles(in: dir)
+        let decoder = BulkheadHealthCodec.makeDecoder()
+        for file in files where file.lastPathComponent.hasSuffix(suffix) {
+            if let data = try readData(from: file),
+               let record = try? decoder.decode(HevyWorkoutRecord.self, from: data),
+               record.id == id {
+                return record
+            }
+        }
+        return try loadHevyWorkouts(since: nil, limit: nil).first { $0.id == id }
+    }
+
+    public func loadHevyWorkout(linkedHealthWorkoutID: UUID) throws -> HevyWorkoutRecord? {
+        try loadHevyWorkouts(since: nil, limit: nil).first { $0.linkedHealthWorkoutID == linkedHealthWorkoutID }
+    }
+
+    public func deleteHevyWorkout(id: String) throws {
+        let dir = directoryURL(BulkheadContainerLayout.hevyWorkoutsDirectory)
+        let suffix = "_\(Self.sanitizeHevyID(id)).json"
+        let decoder = BulkheadHealthCodec.makeDecoder()
+        for file in try listJSONFiles(in: dir) {
+            if file.lastPathComponent.hasSuffix(suffix) {
+                try deleteFile(at: file)
+                continue
+            }
+            if let data = try readData(from: file),
+               let record = try? decoder.decode(HevyWorkoutRecord.self, from: data),
+               record.id == id {
+                try deleteFile(at: file)
+            }
+        }
+    }
+
+    public func clearHevyData() throws {
+        let stateURL = directoryURL(BulkheadContainerLayout.hevyDirectory)
+            .appendingPathComponent(BulkheadContainerLayout.hevyStateFilename)
+        try deleteFile(at: stateURL)
+        for file in try listJSONFiles(in: directoryURL(BulkheadContainerLayout.hevyWorkoutsDirectory)) {
+            try deleteFile(at: file)
+        }
     }
 
     // MARK: - Rebuildable Health Cache Lifecycle & Mac Mirror

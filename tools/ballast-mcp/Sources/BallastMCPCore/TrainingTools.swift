@@ -147,14 +147,30 @@ extension BallastMCPServer {
         ]
         let fromDay = args["from_day"]?.stringValue
         let throughDay = args["through_day"]?.stringValue
+        let allHevy = (try? router.hevyWorkouts(since: nil, limit: nil)) ?? []
+        let hevyTemplates = (try? router.hevyState())?.templatesByID ?? [:]
         if fromDay != nil || throughDay != nil {
             guard let fromDay, let throughDay else {
                 throw ToolIssue("from_day", "Supply both from_day and through_day for muscle volume.")
             }
             if fromDay > throughDay { throw ToolIssue("through_day", "Must be on or after from_day") }
             let programID = args["program_id"]?.stringValue.flatMap(UUID.init(uuidString:))
-            let volume = MuscleVolumeEngine.weeklyVolume(calendar: calendar, fromDay: fromDay, throughDay: throughDay, programID: programID)
+            let volume = MuscleVolumeEngine.weeklyVolume(
+                calendar: calendar,
+                hevyWorkouts: allHevy,
+                hevyTemplates: hevyTemplates,
+                fromDay: fromDay,
+                throughDay: throughDay,
+                programID: programID
+            )
             output["muscle_volume"] = try wire(volume)
+            let rangeHevy = allHevy.filter { workout in
+                let day = BulkheadHealthCodec.dayString(from: workout.startTime)
+                return day >= fromDay && day <= throughDay
+            }
+            if !rangeHevy.isEmpty {
+                output["hevy_workouts"] = try wire(Array(rangeHevy.prefix(25)))
+            }
         }
         guard session != nil || execution != nil || variant != nil else { return .object(output) }
         let entries = calendar.entries.filter {
@@ -163,8 +179,13 @@ extension BallastMCPServer {
             .sorted { ($0.lift?.startedAt ?? .distantPast, $0.id.uuidString) > ($1.lift?.startedAt ?? .distantPast, $1.id.uuidString) }
         var results = [JSONValue]()
         var seen = 0
+        var representedSessionIDs = Set<UUID>()
+        var representedExecutionIDs = Set<UUID>()
         for entry in entries {
             guard let log = entry.lift else { continue }
+            representedSessionIDs.insert(entry.id)
+            representedExecutionIDs.insert(log.id)
+            if let wid = entry.workoutID { representedExecutionIDs.insert(wid) }
             for row in log.rows.reversed() {
                 guard variant == nil || variant == row.exercise.variantID,
                       gym == nil || gym == library.station(row.exercise.stationID)?.gym else { continue }
@@ -176,6 +197,7 @@ extension BallastMCPServer {
                     return .object(output)
                 }
                 var item = try wire(row).objectValue ?? [:]
+                item["source"] = .string("ballast")
                 item["session_id"] = .string(entry.id.uuidString)
                 item["execution_id"] = .string(log.id.uuidString)
                 item["skipped"] = .bool(row.performance == nil)
@@ -189,6 +211,54 @@ extension BallastMCPServer {
                 item["finished"] = .bool(log.finishedAt != nil)
                 if let effort = log.workoutEffort { item["workout_effort"] = .int(effort) }
                 results.append(.object(item))
+            }
+        }
+        let matchingHevy = allHevy.filter { workout in
+            if let sid = workout.linkedSessionID, representedSessionIDs.contains(sid) { return false }
+            if let hid = workout.linkedHealthWorkoutID, representedExecutionIDs.contains(hid) { return false }
+            if let session, workout.linkedSessionID != session { return false }
+            if let execution, workout.linkedHealthWorkoutID != execution && UUID(uuidString: workout.id) != execution { return false }
+            return true
+        }
+        if !matchingHevy.isEmpty, (session != nil || execution != nil) {
+            output["hevy_workouts"] = try wire(Array(matchingHevy.prefix(10)))
+        }
+        for workout in matchingHevy {
+            for exercise in workout.exercises.reversed() {
+                let matchedVariant = HevyExerciseMatcher.matchVariant(title: exercise.title, library: library)
+                if let variant, matchedVariant?.id != variant { continue }
+                for set in exercise.sets.reversed() {
+                    defer { seen += 1 }
+                    if seen < offset { continue }
+                    if results.count == 40 {
+                        output["next_offset"] = .int(seen)
+                        output["history"] = .array(results)
+                        return .object(output)
+                    }
+                    var item: ToolFields = [
+                        "source": .string("hevy"),
+                        "hevy_workout_id": .string(workout.id),
+                        "workout_title": .string(workout.title),
+                        "exercise_title": .string(exercise.title),
+                        "exercise_template_id": .string(exercise.exerciseTemplateId),
+                        "started_at": .string(BulkheadHealthCodec.iso8601String(from: workout.startTime)),
+                        "finished_at": .string(BulkheadHealthCodec.iso8601String(from: workout.endTime)),
+                        "set_index": .int(set.index),
+                        "set_type": .string(set.type.rawValue),
+                        "warmup": .bool(!set.type.isWorking),
+                        "skipped": .bool(false),
+                        "finished": .bool(true)
+                    ]
+                    if let matchedVariant { item["variant_id"] = .string(matchedVariant.id) }
+                    if let sid = workout.linkedSessionID { item["session_id"] = .string(sid.uuidString) }
+                    if let hid = workout.linkedHealthWorkoutID { item["execution_id"] = .string(hid.uuidString) }
+                    if let w = set.weightKg { item["weight_kg"] = .number(w) }
+                    if let r = set.reps { item["reps"] = .int(r) }
+                    if let d = set.durationSeconds { item["duration_seconds"] = .int(d) }
+                    if let rpe = set.rpe { item["rpe"] = .number(rpe) }
+                    if let e1rm = set.estimated1RMKg { item["estimated_1rm_kg"] = .number((e1rm * 10.0).rounded() / 10.0) }
+                    results.append(.object(item))
+                }
             }
         }
         output["history"] = .array(results)

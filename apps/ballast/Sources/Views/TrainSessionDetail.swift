@@ -1,8 +1,10 @@
-// TrainSessionDetail — Session prescription, Ballast Watch launch, and optional Apple Health link.
-// INVARIANT: Health recording is opt-in. Linking matches a specific, unclaimed activity.
-// WHY: Ballast Watch owns cardio recording directly and saves finished workouts to Apple Health.
+// TrainSessionDetail — Session prescription (merged top/backoff sets), Hevy handoff, Apple WorkoutKit preview, and Health linking.
+// INVARIANT: Planning stays in Ballast; Hevy executes strength; Apple Watch Workout executes cardio via WorkoutKit.
+// WHY: Eliminates duplicate exercise cards and gives 1-tap handoffs to the exact native tool for each sport.
 
 import SwiftUI
+import WorkoutKit
+import BulkheadUI
 import BulkheadHealth
 
 struct TrainSessionDetail: View {
@@ -10,12 +12,14 @@ struct TrainSessionDetail: View {
     let id: UUID
     let onSave: (TrainingSlot) -> Void
     @Environment(\.dismiss) private var dismiss
-    @State private var setAsideRevision: Int?
+    @Environment(\.colorScheme) private var scheme
     @State private var moving = false
     @State private var editing: TrainingSlot?
     @State private var copying: TrainingSlot?
     @State private var target: TrainTarget?
     @State private var removalRevision: Int?
+    @State private var previewPlan: WorkoutPlan?
+    @State private var showingWorkoutPreview = false
     @State private var busy = false
     @State private var failure: String?
 
@@ -33,30 +37,45 @@ struct TrainSessionDetail: View {
                     if let program = state.training.programs.first(where: { $0.id == slot.programID }) {
                         LabeledContent("Program", value: program.name)
                     }
-                    if let status = entry.trainStatus { Text(status).foregroundStyle(.secondary) }
-                    if let notes = slot.notes, !notes.isEmpty { Text(notes).font(.subheadline) }
+                    if let status = entry.trainStatus {
+                        Text(status).foregroundStyle(.secondary)
+                    }
+                    if let notes = slot.notes, !notes.isEmpty {
+                        Text(notes).font(.subheadline)
+                    }
                 }
-                if state.ownsCalendar && slot.isStrength && (entry.status == .planned || entry.lift != nil) {
-                    liftActions(entry)
+
+                if slot.isStrength {
+                    hevyExecutionSection(entry)
+                } else if entry.status == .planned {
+                    workoutKitSection(entry)
                 }
-                if !slot.isStrength || !slot.exercises.isEmpty { prescription(slot) }
+
+                if !slot.isStrength || !slot.exercises.isEmpty {
+                    prescription(slot)
+                }
+
                 if state.ownsCalendar {
-                    if entry.status == .planned && !slot.isStrength { watchSection(entry) }
-                    if entry.status == .completed || (entry.status == .planned && entry.lift == nil) { workoutLink(entry) }
-                    if entry.lift == nil || entry.status == .completed { actions(entry) }
+                    if entry.status == .completed || entry.status == .planned {
+                        workoutLink(entry)
+                    }
+                    actions(entry)
                 }
             } else {
                 ContentUnavailableView("Session Removed", systemImage: "calendar.badge.minus")
             }
         }
+        .scrollContentBackground(.hidden)
+        .background(BallastTheme.canvas(for: scheme))
         .navigationTitle(entry?.slot.title ?? "Session")
         .navigationBarTitleDisplayMode(.inline)
         .toolbar {
-            if state.ownsCalendar, let entry, entry.status == .planned, entry.lift == nil {
+            if state.ownsCalendar, let entry, entry.status == .planned {
                 Button("Edit") { editing = entry.slot }
             }
         }
         .disabled(busy)
+        .optionalWorkoutPreview(previewPlan, isPresented: $showingWorkoutPreview)
         .sheet(isPresented: $moving) {
             if let entry { TrainReschedule(state: state, entry: entry, onSave: onSave) }
         }
@@ -84,37 +103,89 @@ struct TrainSessionDetail: View {
         } message: { Text(failure ?? "") }
     }
 
+    // MARK: - Merged Strength Prescription (Eliminates Duplicate Top/Backoff Exercise Cards)
+
     @ViewBuilder private func prescription(_ slot: TrainingSlot) -> some View {
         if slot.isStrength {
+            let merged = MergedStrengthExercise.group(slot.exercises)
+            let editable = state.ownsCalendar && entry?.status == .planned
+            let library = state.training.strengthLibrary
+            let revision = state.training.revision
+
             Section("Exercises") {
-                ForEach(slot.exercises.indices, id: \.self) { index in
-                    let item = slot.exercises[index]
-                    let editable = state.ownsCalendar && entry?.status == .planned && entry?.lift == nil
-                    let library = state.training.strengthLibrary
-                    let revision = state.training.revision
-                    Button {
-                        target = TrainTarget(slot: slot, index: index, revision: revision)
-                    } label: {
-                        HStack(spacing: 10) {
-                            if let group = item.group, !group.isEmpty {
-                                let order = slot.exercises[...index].filter { $0.group == group }.count
-                                Text("\(group)\(order)").font(.subheadline.bold()).foregroundStyle(.tint)
+                ForEach(merged) { group in
+                    let primary = group.primary
+                    VStack(alignment: .leading, spacing: 8) {
+                        HStack(spacing: 8) {
+                            if let superset = primary.group, !superset.isEmpty {
+                                let order = slot.exercises[...group.primaryIndex].filter { $0.group == superset }.count
+                                Text("\(superset)\(order)")
+                                    .font(.caption.weight(.bold))
+                                    .foregroundStyle(BallastTheme.brass(for: scheme))
+                                    .padding(.horizontal, 7)
+                                    .padding(.vertical, 3)
+                                    .background(BallastTheme.brass(for: scheme).opacity(0.14), in: Capsule())
                             }
-                            VStack(alignment: .leading, spacing: 5) {
-                                HStack(spacing: 6) {
-                                    if let kind = Equipment(item, in: library) {
-                                        TrainEquipmentGlyph(kind: kind, width: 22).foregroundStyle(.secondary)
+                            if let kind = Equipment(primary, in: library) {
+                                TrainEquipmentGlyph(kind: kind, width: 20).foregroundStyle(.secondary)
+                            }
+                            Text(group.name)
+                                .font(.headline)
+                            Spacer(minLength: 4)
+                            Text("\(group.totalWorkingSets) \(group.totalWorkingSets == 1 ? "set" : "sets")")
+                                .font(.caption.weight(.semibold).monospacedDigit())
+                                .foregroundStyle(.secondary)
+                        }
+
+                        if !group.warmups.isEmpty {
+                            let warmupSummary = group.warmups.map { w in
+                                let load = w.load.map { "\(Int($0.rounded())) \(primary.unit) × " } ?? ""
+                                return "\(load)\(w.count)"
+                            }.joined(separator: " · ")
+                            Label("Warm-up: \(warmupSummary)", systemImage: "flame")
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                        }
+
+                        ForEach(group.blocks, id: \.sourceIndex) { block in
+                            let item = slot.exercises[block.sourceIndex]
+                            Button {
+                                target = TrainTarget(slot: slot, index: block.sourceIndex, revision: revision)
+                            } label: {
+                                HStack(spacing: 8) {
+                                    if block.isBackoff {
+                                        Text("BACKOFF")
+                                            .font(.caption2.weight(.bold))
+                                            .foregroundStyle(BallastTheme.steelBlue(for: scheme))
+                                            .padding(.horizontal, 6)
+                                            .padding(.vertical, 2)
+                                            .background(BallastTheme.steelBlue(for: scheme).opacity(0.14), in: Capsule())
+                                    } else if group.blocks.count > 1 {
+                                        Text("TOP")
+                                            .font(.caption2.weight(.bold))
+                                            .foregroundStyle(BallastTheme.seafoam(for: scheme))
+                                            .padding(.horizontal, 6)
+                                            .padding(.vertical, 2)
+                                            .background(BallastTheme.seafoam(for: scheme).opacity(0.14), in: Capsule())
                                     }
-                                    Text(item.name).font(.headline)
+                                    Text(item.summary(library))
+                                        .font(.subheadline)
+                                        .foregroundStyle(.secondary)
+                                    Spacer(minLength: 4)
+                                    if editable {
+                                        Image(systemName: "chevron.right")
+                                            .font(.caption2.bold())
+                                            .foregroundStyle(.tertiary)
+                                    }
                                 }
-                                Text(item.summary(library)).font(.subheadline).foregroundStyle(.secondary)
+                                .frame(minHeight: 32)
+                                .contentShape(Rectangle())
                             }
-                            Spacer(minLength: 0)
-                            if editable { Image(systemName: "chevron.right").font(.caption.bold()).foregroundStyle(.tertiary) }
-                        }.frame(minHeight: 44).contentShape(Rectangle())
+                            .buttonStyle(.plain)
+                            .disabled(!editable)
+                        }
                     }
-                    .buttonStyle(.plain)
-                    .disabled(!editable)
+                    .padding(.vertical, 4)
                 }
             }
         } else {
@@ -133,64 +204,109 @@ struct TrainSessionDetail: View {
         }
     }
 
-    @ViewBuilder private func liftActions(_ entry: TrainingEntry) -> some View {
-        let revision = state.training.revision
+    // MARK: - Strength Handoff: Hevy Routine + Logged Result
+
+    @ViewBuilder private func hevyExecutionSection(_ entry: TrainingEntry) -> some View {
+        let linkedHevy = state.hevyWorkout(forSessionID: entry.id)
+            ?? entry.workoutID.flatMap { state.hevyWorkout(forHealthID: $0) }
+        let routineURL = state.hevyRoutineURL(for: entry.slot.id)
+
         Section {
-            if let log = entry.lift {
-                Button(log.owner == .phone && log.finishedAt == nil ? "Resume Lift" : "View Log", systemImage: "list.bullet.clipboard") {
-                    state.openActiveLift(id)
+            if let linkedHevy {
+                VStack(alignment: .leading, spacing: 6) {
+                    Label("Logged in Hevy", systemImage: "checkmark.circle.fill")
+                        .font(.subheadline.weight(.semibold))
+                        .foregroundStyle(BallastTheme.seafoam(for: scheme))
+                    Text("\(linkedHevy.workingSetCount) working sets · \(Int(linkedHevy.totalTonnageKg.rounded())) kg tonnage · \(Int((linkedHevy.durationSeconds / 60).rounded())) min")
+                        .font(.caption.monospacedDigit())
+                        .foregroundStyle(.secondary)
                 }
-                if log.owner == .watch && log.finishedAt == nil {
-                    if log.setAside == true {
-                        Text("Set aside. Other lifts can start while this one waits for the original Watch.")
-                    } else {
-                        Button("Set Aside Lost Watch Session") { setAsideRevision = revision }
-                            .confirmationDialog("Keep this lift reserved and allow other lifts to start?",
-                                                isPresented: Binding(get: { setAsideRevision != nil },
-                                                                     set: { if !$0 { setAsideRevision = nil } }),
-                                                titleVisibility: .visible, presenting: setAsideRevision) { held in
-                                Button("Set Aside") {
-                                    Task {
-                                        do { try await state.performLift(.init(sessionID: id, revision: held, action: .setWatchAside)) }
-                                        catch { failure = error.localizedDescription }
-                                    }
-                                }
-                            } message: { _ in
-                                Text("Only the original Watch can finish this lift. Its sets can still sync later.")
-                            }
-                    }
-                    let paired = state.wrist?.active == log.id
-                    Label(paired ? "On Apple Watch" : "Waiting for Apple Watch", systemImage: "applewatch")
-                    Button("Retry Watch Sync", systemImage: "arrow.triangle.2.circlepath") { state.retryWatch() }
-                    Text("Finish or return this session from the same Watch. This phone shows confirmed sets.")
-                        .font(.footnote).foregroundStyle(.secondary)
-                }
-                if log.finishedAt != nil {
-                    ForEach(Array(log.orderedExercises.enumerated()), id: \.offset) { _, exercise in
-                        if let advice = state.training.suggestion(for: exercise) {
-                            VStack(alignment: .leading) {
-                                Text("\(exercise.name) · \(advice.kind == .hold ? "Hold" : "Next")").font(.headline)
-                                if advice.kind != .hold {
-                                    let weight = advice.load.map { exercise.weight($0, state.training.strengthLibrary) + " × " } ?? ""
-                                    Text("\(weight)\(advice.count) \(exercise.seconds == nil ? "reps" : "sec")")
-                                }
-                                Text(advice.reason).font(.subheadline).foregroundStyle(.secondary)
-                            }
+            }
+
+            if state.isHevyConnected {
+                if let routineURL {
+                    Link(destination: routineURL) {
+                        HStack {
+                            Label("Open Routine in Hevy", systemImage: "arrow.up.right.square.fill")
+                                .font(.headline)
+                            Spacer()
+                            Text("Ballast folder")
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
                         }
                     }
+                    .foregroundStyle(BallastTheme.seafoam(for: scheme))
                 }
+
+                Button {
+                    Task { await state.syncHevyNow(syncRoutines: true, syncWorkouts: true) }
+                } label: {
+                    Label(
+                        routineURL == nil ? "Push Routine to Hevy" : "Sync Routine & Sets with Hevy",
+                        systemImage: "arrow.triangle.2.circlepath"
+                    )
+                }
+                .disabled(state.isHevySyncing)
             } else {
-                if let wrist = state.wrist, wrist.active == nil {
-                    Button("Prepare on Apple Watch", systemImage: "applewatch") {
-                        busy = true
-                        Task {
-                            defer { busy = false }
-                            do { try await state.prepareWatch(sessionID: id, revision: revision) }
-                            catch { failure = error.localizedDescription }
+                Button {
+                    state.openSettings()
+                } label: {
+                    Label("Connect Hevy in Settings", systemImage: "link.badge.plus")
+                        .foregroundStyle(BallastTheme.seafoam(for: scheme))
+                }
+            }
+        } header: {
+            Text("Hevy")
+        } footer: {
+            if state.isHevyConnected {
+                Text("Planned strength sessions sync to your \"Ballast\" folder in Hevy. Finish in Hevy and Ballast automatically pulls sets, RPE, and muscle volume via Apple Health wake.")
+            } else {
+                Text("Connect your Hevy Pro API key in Settings to sync routines and automatically import completed sets.")
+            }
+        }
+    }
+
+    // MARK: - Cardio Handoff: Native Apple Watch WorkoutKit
+
+    @ViewBuilder private func workoutKitSection(_ entry: TrainingEntry) -> some View {
+        let plan = state.workoutPlan(for: entry.slot)
+        let isScheduled = state.scheduledWatchPlans.contains { $0.id == entry.id }
+
+        if let plan {
+            Section {
+                Button {
+                    previewPlan = plan
+                    showingWorkoutPreview = true
+                } label: {
+                    Label("Preview & Send to Apple Watch", systemImage: "applewatch.radiowaves.left.and.right")
+                        .font(.headline)
+                        .foregroundStyle(BallastTheme.seafoam(for: scheme))
+                }
+
+                if state.watchAuthState == .notDetermined {
+                    Button {
+                        Task { await state.requestWatchSchedulingAccess() }
+                    } label: {
+                        Label("Enable Automatic Watch Sync", systemImage: "checkmark.shield")
+                    }
+                } else {
+                    HStack {
+                        Label(
+                            isScheduled ? "Scheduled in Apple Workout" : "Ready for Apple Workout",
+                            systemImage: isScheduled ? "checkmark.circle.fill" : "applewatch"
+                        )
+                        .foregroundStyle(isScheduled ? BallastTheme.seafoam(for: scheme) : .secondary)
+                        Spacer()
+                        Button("Sync") {
+                            Task { await state.refreshTraining() }
                         }
+                        .font(.caption.weight(.semibold))
                     }
                 }
-                LiftStartButton(state: state, plannedID: id) { startedID in state.openActiveLift(startedID) }
+            } header: {
+                Text("Apple Watch Workout")
+            } footer: {
+                Text("Syncs directly into Apple’s native Watch Workout app (7-day window) with full GPS, heart rate zones, and interval alerts.")
             }
         }
     }
@@ -201,48 +317,6 @@ struct TrainSessionDetail: View {
                            value: count > 1 ? "\(count) × \(step.trainLabel)" : step.trainLabel)
             if let alert = step.trainAlert {
                 Text(alert).font(.caption).foregroundStyle(.secondary)
-            }
-        }
-    }
-
-    @ViewBuilder private func watchSection(_ entry: TrainingEntry) -> some View {
-        let supported = LiftHealthRecorder.supportedCardioActivity(from: entry.slot.activity) != nil
-        if supported {
-            let syncedToWatch = WatchRunPlan.upcoming(in: state.training).contains(where: { $0.id == entry.id })
-            Section {
-                if state.isWatchAppAvailable {
-                    Button("Start on Apple Watch", systemImage: "applewatch.radiowaves.left.and.right") {
-                        busy = true
-                        Task {
-                            defer { busy = false }
-                            do {
-                                try await state.launchCardioOnWatch(
-                                    entry: entry,
-                                    activity: entry.slot.activity,
-                                    title: entry.slot.title,
-                                    indoor: entry.slot.indoor
-                                )
-                            } catch {
-                                failure = error.localizedDescription
-                            }
-                        }
-                    }
-                } else {
-                    Label("Install Ballast on Apple Watch to start this session", systemImage: "applewatch")
-                        .foregroundStyle(.secondary)
-                }
-            } header: {
-                Text("Apple Watch")
-            } footer: {
-                if !state.isWatchAppAvailable {
-                    Text("Install Ballast on your paired Apple Watch to start and track cardio workouts from your wrist.")
-                } else if syncedToWatch {
-                    Text("Synced to Ballast on Apple Watch for phone-free starts. Finished workouts save directly to Apple Health.")
-                } else if entry.isLate {
-                    Text("Tap Start on Apple Watch now, or move this session into the next seven days for phone-free wrist starts.")
-                } else {
-                    Text("Syncs to Ballast on Apple Watch within seven days of this session. Finished workouts save directly to Apple Health.")
-                }
             }
         }
     }
@@ -299,7 +373,6 @@ struct TrainSessionDetail: View {
                 }
                 Button("Use as Template", systemImage: "doc.on.doc") {
                     var slot = entry.slot
-                    if slot.isStrength, let log = entry.lift { slot.exercises = log.orderedExercises }
                     slot.id = UUID()
                     slot.seriesID = nil
                     slot.programID = nil
@@ -330,7 +403,10 @@ struct TrainSessionDetail: View {
 
 extension TrainingSlot {
     var trainSummary: String {
-        if isStrength { return exercises.count == 1 ? "1 exercise" : "\(exercises.count) exercises" }
+        if isStrength {
+            let count = MergedStrengthExercise.group(exercises).count
+            return count == 1 ? "1 exercise" : "\(count) exercises"
+        }
         switch kind {
         case .custom:
             guard let first = blocks.first else { return "Intervals" }
@@ -355,15 +431,33 @@ extension TrainingEntry {
 
     var trainStatus: String? {
         if let lift, workoutID == nil {
-            if lift.setAside == true && lift.finishedAt == nil { return "Waiting for Watch" }
             return lift.finishedAt == nil ? "In progress" : "Logged"
         }
         switch status {
-        case .completed: return workoutID == nil ? "Completed on Watch" : "Workout linked"
+        case .completed: return workoutID == nil ? "Completed" : "Workout linked"
         case .cancelled: return "Cancelled"
         case .skipped: return "Skipped"
         case .planned: break
         }
         return isLate ? "Overdue" : nil
+    }
+}
+
+struct OptionalWorkoutPreviewModifier: ViewModifier {
+    let plan: WorkoutPlan?
+    @Binding var isPresented: Bool
+
+    func body(content: Content) -> some View {
+        if let plan {
+            content.workoutPreview(plan, isPresented: $isPresented)
+        } else {
+            content
+        }
+    }
+}
+
+extension View {
+    func optionalWorkoutPreview(_ plan: WorkoutPlan?, isPresented: Binding<Bool>) -> some View {
+        modifier(OptionalWorkoutPreviewModifier(plan: plan, isPresented: isPresented))
     }
 }

@@ -31,7 +31,7 @@ extension ToolSchemas {
             entry("explain_recovery", "Explain the day's recovery against preceding baselines.", ["date": day]),
             entry("get_trends", "Read up to a year of daily scores, trends and permitted measurements.", ["days": days]),
             entry("get_body_trends", "Read five body measurement trends, including coverage and freshness, optionally through a past day.", ["days": days, "through_day": day]),
-            entry("get_workouts", "Read Apple Health workout history across all recorded activities with optional laps, sport telemetry, and Ballast workout supplements. Use execution_id to match a workout.finished event.",
+            entry("get_workouts", "Read Apple Health workout history across all recorded activities with optional laps, sport telemetry, Ballast supplements, and linked Hevy set logs (when strength sharing is enabled). Use execution_id to match a workout.finished event.",
                   ["days": days, "offset": offset, "execution_id": uuid, "activity_type": string, "limit": integer(1, 250),
                    "include_segments": bool, "include_supplements": bool]),
             entry("annotate_workout", "Attach or update Ballast-owned training notes, title, tags, or perceived difficulty on any recorded Apple Health workout without modifying Apple Health samples.",

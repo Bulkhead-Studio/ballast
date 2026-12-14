@@ -10,46 +10,48 @@ import BulkheadHealth
 
 enum BallastInk {
     static func amber(for scheme: ColorScheme) -> Color {
-        scheme == .dark ? BulkheadPalette.marineBrass : Color(red: 0.56, green: 0.37, blue: 0.05)
+        BallastTheme.brass(for: scheme)
     }
 
     static func emerald(for scheme: ColorScheme) -> Color {
-        scheme == .dark ? BulkheadPalette.gaugeEmerald : Color(red: 0.04, green: 0.45, blue: 0.30)
+        BallastTheme.seafoam(for: scheme)
+    }
+
+    static func coral(for scheme: ColorScheme) -> Color {
+        BallastTheme.coral(for: scheme)
+    }
+
+    static func steelBlue(for scheme: ColorScheme) -> Color {
+        BallastTheme.steelBlue(for: scheme)
     }
 }
 
 // MARK: - Adaptive Card Surface (Crisp in Both Light & Dark Mode)
 
 struct BallastCardSurface: ViewModifier {
-    @Environment(\.colorScheme) private var scheme
     var cornerRadius: CGFloat = BulkheadMetrics.cardCornerRadius
     var padding: CGFloat = 16
 
     func body(content: Content) -> some View {
-        let dark = scheme == .dark
-        content
-            .padding(padding)
-            .background(
-                dark ? Color(red: 0.125, green: 0.133, blue: 0.152) : Color(uiColor: .secondarySystemGroupedBackground),
-                in: RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
-            )
-            .overlay(
-                RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
-                    .strokeBorder(
-                        dark ? Color.white.opacity(0.08) : Color.black.opacity(0.06),
-                        lineWidth: 0.8
-                    )
-            )
-            .shadow(
-                color: dark ? .clear : Color.black.opacity(0.045),
-                radius: 10, x: 0, y: 4
-            )
+        content.ballastInstrumentCard(cornerRadius: cornerRadius, padding: padding)
+    }
+}
+
+struct BallastDeckBackground: ViewModifier {
+    @Environment(\.colorScheme) private var scheme
+
+    func body(content: Content) -> some View {
+        content.background(BallastTheme.canvas(for: scheme).ignoresSafeArea())
     }
 }
 
 extension View {
     func ballastCard(cornerRadius: CGFloat = BulkheadMetrics.cardCornerRadius, padding: CGFloat = 16) -> some View {
         modifier(BallastCardSurface(cornerRadius: cornerRadius, padding: padding))
+    }
+
+    func ballastDeckBackground() -> some View {
+        modifier(BallastDeckBackground())
     }
 }
 
@@ -154,71 +156,6 @@ struct SyncStatusPill: View {
         .padding(.vertical, 6)
         .glassEffect(.regular.tint(BulkheadPalette.gaugeEmerald.opacity(0.10)), in: .capsule)
         .transition(.move(edge: .top).combined(with: .opacity))
-    }
-}
-
-// MARK: - Floating Active Workout Resume Bubble (Persistent Across All Tabs)
-
-struct ActiveLiftBubble: View {
-    let state: BallastAppState
-    @Environment(\.colorScheme) private var scheme
-
-    var body: some View {
-        if let entry = state.activeLiftEntry,
-           let lift = entry.lift,
-           state.presentedLift == nil {
-            let logged = lift.rows.count { $0.performance != nil }
-            let remaining = lift.remaining.count
-            let total = logged + remaining
-            let recorder = LiftHealthRecorder.shared
-            let pillFill = scheme == .dark ? Color(red: 0.07, green: 0.48, blue: 0.33) : Color(red: 0.04, green: 0.43, blue: 0.29)
-
-            HStack {
-                Spacer(minLength: 0)
-                Button {
-                    state.openActiveLift(entry.id)
-                } label: {
-                    HStack(spacing: 8) {
-                        Circle()
-                            .fill(Color.white)
-                            .frame(width: 7, height: 7)
-                        Image(systemName: lift.owner == .watch ? "applewatch" : "play.fill")
-                            .font(.caption.weight(.bold))
-                        Text(lift.startedAt, style: .timer)
-                            .font(.system(.subheadline, design: .rounded, weight: .bold))
-                            .monospacedDigit()
-                        if let bpm = recorder.liveHeartRateBPM, recorder.isWatchConnected(execution: lift.id) {
-                            Text("·").opacity(0.8)
-                            HStack(spacing: 3) {
-                                Image(systemName: "heart.fill")
-                                    .font(.caption2)
-                                Text("\(Int(bpm.rounded()))")
-                                    .font(.system(.caption, design: .rounded, weight: .bold))
-                                    .monospacedDigit()
-                            }
-                        } else if total > 0 {
-                            Text("·").opacity(0.8)
-                            Text("\(logged)/\(total)")
-                                .font(.system(.caption, design: .rounded, weight: .bold))
-                                .monospacedDigit()
-                        }
-                    }
-                    .foregroundStyle(.white)
-                    .padding(.horizontal, 16)
-                    .padding(.vertical, 12)
-                    .frame(minHeight: 48)
-                    .background(pillFill, in: Capsule())
-                    .glassEffect(.regular.tint(pillFill.opacity(0.45)).interactive(), in: .capsule)
-                    .shadow(color: pillFill.opacity(0.32), radius: 10, x: 0, y: 4)
-                }
-                .buttonStyle(.plain)
-                .accessibilityLabel("Resume \(entry.slot.title)")
-                .accessibilityHint("Reopens your active workout session")
-            }
-            .padding(.horizontal, 18)
-            .padding(.top, 6)
-            .padding(.bottom, 10)
-        }
     }
 }
 

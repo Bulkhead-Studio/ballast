@@ -103,6 +103,8 @@ struct TrainProgrammeView: View {
             if state.features.strength {
                 let muscleReport = MuscleVolumeEngine.weeklyVolume(
                     calendar: state.training,
+                    hevyWorkouts: state.hevyWorkouts,
+                    hevyTemplates: state.hevyState.templatesByID,
                     fromDay: current.start,
                     throughDay: TrainWeek.shift(current.start, by: 6),
                     programID: program.id

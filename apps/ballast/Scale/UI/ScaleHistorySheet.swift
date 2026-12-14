@@ -16,8 +16,10 @@ struct ScaleHistorySheet: View {
 
     @Environment(ScaleEngine.self) private var engine
     @Environment(\.dismiss) private var dismiss
+    @Environment(\.colorScheme) private var colorScheme
 
     let isEmbeddedTab: Bool
+    let hideNavigationChrome: Bool
     var onOpenSettings: (() -> Void)?
     var close: (() -> Void)?
 
@@ -30,8 +32,9 @@ struct ScaleHistorySheet: View {
     @State private var approvingIDs: Set<UUID> = []
     @State private var heldSyncError: String?
 
-    init(isEmbeddedTab: Bool = false, onOpenSettings: (() -> Void)? = nil, close: (() -> Void)? = nil) {
+    init(isEmbeddedTab: Bool = false, hideNavigationChrome: Bool = false, onOpenSettings: (() -> Void)? = nil, close: (() -> Void)? = nil) {
         self.isEmbeddedTab = isEmbeddedTab
+        self.hideNavigationChrome = hideNavigationChrome
         self.onOpenSettings = onOpenSettings
         self.close = close
     }
@@ -72,9 +75,50 @@ struct ScaleHistorySheet: View {
     }
 
     var body: some View {
+        if hideNavigationChrome {
+            historyList
+        } else {
+            NavigationStack {
+                historyList
+                    .navigationTitle("History")
+                    .navigationBarTitleDisplayMode(.inline)
+                    .toolbar {
+                        if isEmbeddedTab {
+                            if let close {
+                                ToolbarItem(placement: .topBarLeading) {
+                                    Button("Close scale", systemImage: "xmark", action: close)
+                                }
+                            }
+                            ToolbarItemGroup(placement: .topBarTrailing) {
+                                Button {
+                                    showLogSheet = true
+                                } label: {
+                                    Image(systemName: "plus")
+                                }
+                                .accessibilityLabel("Log Measurement")
+
+                                if let onOpenSettings {
+                                    Button(action: onOpenSettings) {
+                                        Image(systemName: "slider.horizontal.3")
+                                    }
+                                    .accessibilityLabel("Settings")
+                                }
+                            }
+                        } else {
+                            ToolbarItem(placement: .confirmationAction) {
+                                Button { dismiss() } label: {
+                                    Image(systemName: "checkmark")
+                                }
+                            }
+                        }
+                    }
+            }
+        }
+    }
+
+    private var historyList: some View {
         let rows = displayedWeighIns
-        return NavigationStack {
-            List {
+        return List {
                 if !engine.heldWeighIns.isEmpty {
                     Section {
                         ForEach(engine.heldWeighIns) { held in
@@ -324,43 +368,13 @@ struct ScaleHistorySheet: View {
                     }
                 }
             }
+            .scrollContentBackground(.hidden)
+            .background(BallastTheme.canvas(for: colorScheme))
             .onAppear { refreshFilteredWeighIns() }
             .onChange(of: engine.archiveVersion) { _, _ in refreshFilteredWeighIns() }
             .onChange(of: selectedFilter) { _, _ in refreshFilteredWeighIns() }
-            .navigationTitle("History")
-            .navigationBarTitleDisplayMode(.inline)
             .refreshable {
                 await engine.reloadFromHealth()
-            }
-            .toolbar {
-                if isEmbeddedTab {
-                    if let close {
-                        ToolbarItem(placement: .topBarLeading) {
-                            Button("Close scale", systemImage: "xmark", action: close)
-                        }
-                    }
-                    ToolbarItemGroup(placement: .topBarTrailing) {
-                        Button {
-                            showLogSheet = true
-                        } label: {
-                            Image(systemName: "plus")
-                        }
-                        .accessibilityLabel("Log Measurement")
-
-                        if let onOpenSettings {
-                            Button(action: onOpenSettings) {
-                                Image(systemName: "slider.horizontal.3")
-                            }
-                            .accessibilityLabel("Settings")
-                        }
-                    }
-                } else {
-                    ToolbarItem(placement: .confirmationAction) {
-                        Button { dismiss() } label: {
-                            Image(systemName: "checkmark")
-                        }
-                    }
-                }
             }
             .sheet(isPresented: $showLogSheet) {
                 LogMeasurementSheet()
@@ -386,7 +400,6 @@ struct ScaleHistorySheet: View {
             } message: {
                 Text(heldSyncError ?? "")
             }
-        }
     }
 
     private func approveHeld(_ held: HeldWeighIn) {

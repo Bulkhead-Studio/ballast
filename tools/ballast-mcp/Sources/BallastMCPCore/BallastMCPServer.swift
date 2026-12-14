@@ -176,7 +176,7 @@ public actor BallastMCPServer {
                 payloadJSON = try encodePretty(router.store.loadBodyTrends()?.selecting(
                     enabled: enabled, days: days ?? 30, through: args["through_day"]?.stringValue))
             case "get_workouts":
-                payloadJSON = try toolGetWorkouts(args: args)
+                payloadJSON = try toolGetWorkouts(args: args, grant: grant)
             case "annotate_workout":
                 payloadJSON = try toolAnnotateWorkout(args: args, grant: grant)
             case "get_daily_summary":
@@ -333,14 +333,15 @@ public actor BallastMCPServer {
         return records.filter { features.includes($0) }
     }
 
-    private func toolGetWorkouts(args: [String: JSONValue]) throws -> String {
+    private func toolGetWorkouts(args: [String: JSONValue], grant: AgentGrant) throws -> String {
         let offset = args["offset"]?.intValue ?? 0
         let pageLimit = args["limit"]?.intValue ?? 25
         let days = args["days"]?.intValue
         let activityType = args["activity_type"]?.stringValue
         let includeSegments = args["include_segments"]?.boolValue ?? true
         let includeSupplements = args["include_supplements"]?.boolValue ?? true
-        let features = try router.getConfig().features
+        let config = try router.getConfig()
+        let features = config.features
 
         let matches: [WorkoutDeltaRecord]
         if let execution = args["execution_id"]?.stringValue.flatMap(UUID.init(uuidString:)) {
@@ -387,7 +388,17 @@ public actor BallastMCPServer {
                 supplements[record.externalUUID] = sup
             }
         }
-        guard !supplements.isEmpty else { return try encodePretty(matches) }
+        let shareStrength = grant.allows(.strengthRead) && config.scopes.strength && (features?.strength ?? true)
+        var hevyByWorkoutID: [UUID: HevyWorkoutRecord] = [:]
+        if shareStrength {
+            let allHevy = (try? router.hevyWorkouts(since: nil, limit: nil)) ?? []
+            for workout in allHevy {
+                if let hid = workout.linkedHealthWorkoutID {
+                    hevyByWorkoutID[hid] = workout
+                }
+            }
+        }
+        guard !supplements.isEmpty || !hevyByWorkoutID.isEmpty else { return try encodePretty(matches) }
         let encoder = BulkheadHealthCodec.makeEncoder()
         let decoder = JSONDecoder()
         let enriched: [JSONValue] = try matches.map { record in
@@ -396,6 +407,10 @@ public actor BallastMCPServer {
             if let sup = supplements[record.externalUUID] {
                 let supRaw = try encoder.encode(sup)
                 obj["supplement"] = try decoder.decode(JSONValue.self, from: supRaw)
+            }
+            if let hevy = hevyByWorkoutID[record.externalUUID] {
+                let hevyRaw = try encoder.encode(hevy)
+                obj["hevy_workout"] = try decoder.decode(JSONValue.self, from: hevyRaw)
             }
             return .object(obj)
         }
@@ -416,9 +431,11 @@ public actor BallastMCPServer {
         let knownLift: Bool
         if !isPermittedWorkout && allowSetsOnlyLift {
             let calendar = try router.trainingCalendar()
-            knownLift = calendar.entries.contains {
+            let hasCalendarLift = calendar.entries.contains {
                 features.allows($0.slot) && ($0.lift?.id == workoutID || $0.workoutID == workoutID)
             }
+            let hasHevyLift = (try? router.hevyWorkout(linkedHealthWorkoutID: workoutID)) != nil
+            knownLift = hasCalendarLift || hasHevyLift
         } else {
             knownLift = false
         }

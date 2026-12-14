@@ -56,7 +56,6 @@ final class BallastAppDelegate: NSObject, UIApplicationDelegate {
         didFinishLaunchingWithOptions launchOptions: [UIApplication.LaunchOptionsKey: Any]? = nil
     ) -> Bool {
         ScaleRuntime.restore()
-        RunMirror.shared.activate()
         UNUserNotificationCenter.current().setNotificationCategories(
             ScaleNotifications.categories.union([NutritionNotifications.reminderCategory])
         )
@@ -202,11 +201,7 @@ struct BallastRootView: View {
                         }
                     }
                 }
-                .tabBarMinimizeBehavior(.onScrollDown)
             }
-        }
-        .sheet(item: $state.presentedLift) { target in
-            LiftLogger(state: state, sessionID: target.id)
         }
         .sheet(item: $state.sheet, onDismiss: {
             guard connectAfterWelcome else { return }
@@ -246,12 +241,6 @@ struct BallastRootView: View {
 
     @ViewBuilder private func tabContent(_ tab: BallastTab) -> some View {
         screen(tab)
-            .safeAreaInset(edge: .bottom, spacing: 0) {
-                VStack(spacing: 6) {
-                    if state.features.running { RunMirrorView() }
-                    ActiveLiftBubble(state: state)
-                }
-            }
     }
 
     @ViewBuilder private func screen(_ tab: BallastTab) -> some View {

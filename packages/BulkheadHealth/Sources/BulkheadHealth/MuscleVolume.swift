@@ -169,18 +169,38 @@ public enum MuscleVolumeEngine: Sendable {
         return accumulator.sortedEntries()
     }
 
+    /// Computes primary (1.0) and secondary (0.5) working set volume for one Hevy logged workout.
+    public static func workoutVolume(
+        hevy: HevyWorkoutRecord,
+        templates: [String: HevyExerciseTemplate] = [:],
+        library: StrengthLibrary = .default
+    ) -> [MuscleVolumeEntry] {
+        var accumulator = Accumulator()
+        addHevyWorkout(hevy, templates: templates, library: library, to: &accumulator)
+        return accumulator.sortedEntries()
+    }
+
     /// Computes planned and performed muscle-group set volume across civil days `[fromDay, throughDay]`.
+    /// Merges native legacy lifts and synced Hevy workouts without double-counting linked sessions.
     public static func weeklyVolume(
         calendar: TrainingCalendar,
+        hevyWorkouts: [HevyWorkoutRecord] = [],
+        hevyTemplates: [String: HevyExerciseTemplate] = [:],
         fromDay: String,
         throughDay: String,
-        programID: UUID? = nil
+        programID: UUID? = nil,
+        timeZone: TimeZone = .current
     ) -> WeeklyMuscleVolumeReport {
         let library = calendar.strengthLibrary
         var performed = Accumulator()
         var planned = Accumulator()
         var performedCount = 0
         var plannedCount = 0
+        var countedSessionIDs = Set<UUID>()
+        var countedHealthIDs = Set<UUID>()
+        let programSessionIDs: Set<UUID>? = programID.map { pid in
+            Set(calendar.entries.filter { $0.slot.programID == pid }.map(\.id))
+        }
 
         for entry in calendar.entries where entry.status != .cancelled && entry.slot.isStrength {
             guard entry.slot.day >= fromDay, entry.slot.day <= throughDay else { continue }
@@ -197,8 +217,10 @@ public enum MuscleVolumeEngine: Sendable {
             }
 
             if let lift = entry.lift {
+                var addedAny = false
                 for row in lift.rows where !row.isWarmup {
                     guard let perf = row.performance, perf.segments.contains(where: { $0.count > 0 }) else { continue }
+                    addedAny = true
                     performedCount += 1
                     guard let variant = library.variant(row.exercise.variantID) else { continue }
                     let hard = isHardEffort(perf.effort, setKind: perf.setKind)
@@ -206,7 +228,22 @@ public enum MuscleVolumeEngine: Sendable {
                     performed.add(primary: variant.primaryMuscles, secondary: variant.secondaryMuscles,
                                   sets: 1, hard: hard, tonnageKg: tonnage)
                 }
+                if addedAny {
+                    countedSessionIDs.insert(entry.id)
+                    if let wid = entry.workoutID { countedHealthIDs.insert(wid) }
+                }
             }
+        }
+
+        for workout in hevyWorkouts {
+            let day = BulkheadHealthCodec.dayString(from: workout.startTime, timeZone: timeZone)
+            guard day >= fromDay, day <= throughDay else { continue }
+            if let sid = workout.linkedSessionID, countedSessionIDs.contains(sid) { continue }
+            if let hid = workout.linkedHealthWorkoutID, countedHealthIDs.contains(hid) { continue }
+            if let programSessionIDs {
+                guard let sid = workout.linkedSessionID, programSessionIDs.contains(sid) else { continue }
+            }
+            performedCount += addHevyWorkout(workout, templates: hevyTemplates, library: library, to: &performed)
         }
 
         return WeeklyMuscleVolumeReport(
@@ -217,6 +254,57 @@ public enum MuscleVolumeEngine: Sendable {
             totalPerformedSets: performedCount,
             totalPlannedSets: plannedCount
         )
+    }
+
+    @discardableResult
+    private static func addHevyWorkout(
+        _ workout: HevyWorkoutRecord,
+        templates: [String: HevyExerciseTemplate],
+        library: StrengthLibrary,
+        to accumulator: inout Accumulator
+    ) -> Int {
+        var addedSets = 0
+        for exercise in workout.exercises {
+            let workingSets = exercise.sets.filter { set in
+                guard set.type.isWorking else { return false }
+                return (set.reps ?? 0) > 0 || (set.durationSeconds ?? 0) > 0 || (set.distanceMeters ?? 0) > 0
+            }
+            guard !workingSets.isEmpty else { continue }
+            addedSets += workingSets.count
+
+            let (primary, secondary) = resolveMuscles(for: exercise, templates: templates, library: library)
+            guard !primary.isEmpty || !secondary.isEmpty else { continue }
+
+            for set in workingSets {
+                let hard = set.type == .failure || (set.rpe ?? 0) >= 7.0
+                accumulator.add(
+                    primary: primary,
+                    secondary: secondary,
+                    sets: 1,
+                    hard: hard,
+                    tonnageKg: set.tonnageKg
+                )
+            }
+        }
+        return addedSets
+    }
+
+    private static func resolveMuscles(
+        for exercise: HevyLoggedExercise,
+        templates: [String: HevyExerciseTemplate],
+        library: StrengthLibrary
+    ) -> (primary: [MuscleGroup], secondary: [MuscleGroup]) {
+        if let variant = HevyExerciseMatcher.matchVariant(title: exercise.title, library: library) {
+            return (variant.primaryMuscles, variant.secondaryMuscles)
+        }
+        if let template = templates[exercise.exerciseTemplateId] {
+            let primary = HevyExerciseMatcher.muscleGroups(fromHevySlug: template.primaryMuscleGroup)
+            let secondary = template.secondaryMuscleGroups.flatMap { HevyExerciseMatcher.muscleGroups(fromHevySlug: $0) }
+            if !primary.isEmpty || !secondary.isEmpty {
+                return (primary, secondary)
+            }
+        }
+        return ([], [])
     }
 
     private static func isHardEffort(_ effort: SetEffort?, setKind: LiftSetKind = .normal) -> Bool {

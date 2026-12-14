@@ -1,13 +1,14 @@
 // BallastAppState — Scoped MainActor observable state coordinating BallastCommandRouter,
-// HealthDeltaSyncEngine, Ballast Watch sync, Ballast MCP and workout completion.
-// INVARIANT: All heavy HealthKit, NSFileCoordinator, AI, and network work executes off-main;
-// raw webhook secrets stay exclusively in KeychainStore and are never mirrored into UserDefaults.
-// WHY: Keeps UI updates at 120Hz with zero secret leakage and deterministic background/unlock handoffs.
+// HealthDeltaSyncEngine, Hevy API v1 sync, Apple WorkoutKit, Ballast MCP, and workout webhooks.
+// INVARIANT: All heavy HealthKit, NSFileCoordinator, Hevy HTTP, and network work executes off-main;
+// raw API keys and webhook secrets stay exclusively in KeychainStore and are never mirrored into UserDefaults or iCloud.
+// WHY: Keeps UI updates at 120Hz with zero secret leakage and deterministic OS-native background handoffs.
 
 import Foundation
 import Observation
 import Synchronization
 import UIKit
+import WorkoutKit
 import BulkheadCore
 import BulkheadHealth
 
@@ -15,33 +16,13 @@ import BulkheadHealth
 @Observable
 final class BallastAppState {
     private static let webhookConfigDefaultsKey = "ballast.webhook.config.v1"
-
-    struct PresentedLift: Identifiable, Hashable {
-        let id: UUID
-    }
+    private static let hevyAPIKeyAccount = "ballast.hevy.apiKey.v1"
 
     // Navigation & Scoped State
     var selectedTab: BallastTab = .today
     var sheet: BallastSheet?
-    var presentedLift: PresentedLift?
-    var activeLiftEntry: TrainingEntry? {
-        training.entries.first { $0.lift?.active == true }
-    }
-    func openActiveLift(_ sessionID: UUID) {
-        presentedLift = PresentedLift(id: sessionID)
-    }
-    private static let endedCompanionsDefaultsKey = "ballast.lift.endedCompanions.v1"
-    private var endedCompanionHistory: [CompanionOutcome] = {
-        guard let data = UserDefaults.standard.data(forKey: "ballast.lift.endedCompanions.v1"),
-              let decoded = try? JSONDecoder().decode([CompanionOutcome].self, from: data) else {
-            return []
-        }
-        return Array(decoded.suffix(8))
-    }()
-    private var pendingCardioLaunch: WatchCardioLaunch?
     private var configMutationTask: Task<Void, Never>?
     private var hasLoadedTraining = false
-    private var pendingRecorderRestore = false
     var config = BallastConfig() {
         didSet {
             if !tabs.contains(selectedTab) { selectedTab = tabs.first ?? .today }
@@ -113,11 +94,19 @@ final class BallastAppState {
     let isICloudContainer: Bool
     var cloudKitResult: CloudKitPushResult = CloudKitPushResult(state: .disabled, detail: "Checking iCloud...")
 
-    // Watch plans
-    private let liftLink = LiftLink()
-    private var watchPacketTask: Task<Void, Never>?
-    private(set) var wrist: WatchReport?
-    private(set) var isWatchAppAvailable = false
+    // Apple Watch WorkoutKit plans (native cardio/running/circuits)
+    private(set) var watchAuthState: WatchSchedulerAuthState = .notDetermined
+    private(set) var scheduledWatchPlans: [ScheduledWatchPlanSummary] = []
+
+    // Hevy Integration (strength routines push + post-workout set-by-set delta pull)
+    private(set) var isHevyConnected = false
+    private(set) var hevyState = HevySyncState()
+    private(set) var hevyWorkouts: [HevyWorkoutRecord] = []
+    var isHevySyncing = false
+    var hevyStatusMessage: String?
+    var hevyError: String?
+    private var hevySyncInFlight: Task<Void, Never>?
+
     var training = TrainingCalendar()
     var trainingFocus: TrainingSlot?
     var trainingRequests: [TrainingRequest] = []
@@ -127,7 +116,7 @@ final class BallastAppState {
     let trainingDeviceID: UUID
     var trainingError: String?
     var trainingSchedule: [TrainingSession] {
-        TrainingSession.upcomingSchedule(entries: training.entries, watch: [], features: features)
+        TrainingSession.upcomingSchedule(entries: training.entries, watch: scheduledWatchPlans, features: features)
     }
 
     // Webhook settings (non-secret fields only)
@@ -157,7 +146,8 @@ final class BallastAppState {
     private let anchorStore: FileAnchorStore
     private let keychain: SecurityKeychainStore
     let webhookDispatcher: WebhookDispatcher
-    private let watchScheduler: BallastWatchOwnedScheduler
+    private let watchScheduler: LiveWorkoutKitScheduler
+    private let hevyClient: HevyClient
     private let inboxProcessor: WorkoutInboxProcessor
     private let cloudKitCoordinator: LiveCloudKitPushCoordinator
     private let syncEngine: HealthDeltaSyncEngine
@@ -209,7 +199,9 @@ final class BallastAppState {
             queueFileURL: localDir.appendingPathComponent("webhook-queue.json"),
             permissions: containerStore
         )
-        self.watchScheduler = BallastWatchOwnedScheduler()
+        self.watchScheduler = LiveWorkoutKitScheduler()
+        self.hevyClient = HevyClient()
+        self.isHevyConnected = keychain.hasValue(forAccount: Self.hevyAPIKeyAccount)
         let key = "ballast.training.device"
         let device = UserDefaults.standard.string(forKey: key).flatMap(UUID.init(uuidString:)) ?? UUID()
         UserDefaults.standard.set(device.uuidString, forKey: key)
@@ -255,9 +247,6 @@ final class BallastAppState {
                 }
             }
         } else {
-            if !LiftHealthRecorder.shared.hasPendingRecoveryMarker {
-                LiftHealthRecorder.shared.markRestoredWithoutActiveLift()
-            }
             ready = true
         }
     }
@@ -321,29 +310,8 @@ final class BallastAppState {
         if !features.usesHealthSummary { BallastAppDelegate.cancelBackgroundRefresh() }
         NutritionRuntime.setEnabled(features.nutrition == .points, agentsEnabled: config.aiEnabled)
         ScaleRuntime.setEnabled(features.scale)
-        liftLink.activate(
-            { [weak self] data in Task { await self?.receiveWatch(data) } },
-            livePacket: { [weak self] packet in self?.enqueueWatchCompanionPacket(packet) },
-            watchStateChange: { [weak self] in
-                guard let self else { return }
-                let available = self.liftLink.isWatchAppAvailable
-                if self.isWatchAppAvailable != available { self.isWatchAppAvailable = available }
-                if available && self.hasLoadedTraining { try? self.publishWatch() }
-            },
-            reachable: { [weak self] in
-                guard let self, let launch = self.pendingCardioLaunch,
-                      abs(launch.createdAt.timeIntervalSinceNow) <= 120 else { return }
-                self.liftLink.sendPacket(.cardioLaunch(launch))
-            }
-        )
-        isWatchAppAvailable = liftLink.isWatchAppAvailable
-        LiftHealthRecorder.shared.onWatchCommand = { [weak self] packet in
-            self?.enqueueWatchCompanionPacket(packet)
-        }
-        LiftHealthRecorder.shared.onNeedCompanionEnd = { [weak self] exec, finishedAt, discarded in
-            self?.notifyCompanionLiftEnded(execution: exec, finishedAt: finishedAt, discarded: discarded)
-        }
-        try? publishWatch()
+        isHevyConnected = keychain.hasValue(forAccount: Self.hevyAPIKeyAccount)
+        await refreshWatchStatus()
         if !inAppAgentEnabled || !features.training { await setReviewEnabled(false) }
         await webhookDispatcher.selectFeatures(features)
         await webhookDispatcher.setReviewSince(reviewSince)
@@ -351,26 +319,10 @@ final class BallastAppState {
             await webhookDispatcher.updateConfiguration(.init())
         } else { await webhookDispatcher.updateConfiguration(Self.loadWebhookConfiguration(keychain)) }
         async let health: Void = restoreSelectedHealth()
-        if features.training || config.aiEnabled || LiftHealthRecorder.shared.hasPendingRecoveryMarker {
+        if features.training || config.aiEnabled {
             await refreshTraining()
         }
-        if features.strength || LiftHealthRecorder.shared.hasPendingRecoveryMarker {
-            if hasLoadedTraining {
-                pendingRecorderRestore = false
-                await LiftHealthRecorder.shared.restore(in: training)
-            } else {
-                // Keep pendingMirroredSession buffered until a real calendar snapshot loads (never discard on empty default).
-                pendingRecorderRestore = true
-            }
-            if features.strength, let active = activeLiftEntry {
-                selectedTab = .train
-                if active.lift?.owner == .phone, presentedLift == nil {
-                    presentedLift = PresentedLift(id: active.id)
-                }
-            }
-        } else {
-            LiftHealthRecorder.shared.markRestoredWithoutActiveLift()
-        }
+        await loadCachedHevyData()
         await health
         if !deferCloudKit && config.aiEnabled && isICloudContainer {
             cloudKitResult = await cloudKitCoordinator.ensurePrivateSubscription()
@@ -422,6 +374,13 @@ final class BallastAppState {
 
     private func refreshAfterObserver(_ result: SyncRunOutcome) async {
         recordHealthResult(result)
+        // Zero-server Hevy post-workout sync: Apple Health observer wake triggers delta pull even while backgrounded.
+        if isHevyConnected && features.strength {
+            let newStrength = result.syncedWorkouts.filter { WorkoutActivityCatalog.isStrength($0.activityType) }
+            if !newStrength.isEmpty {
+                await syncHevyNow(syncRoutines: false, syncWorkouts: true, triggeredByHealthWorkouts: newStrength)
+            }
+        }
         guard UIApplication.shared.applicationState == .active else { return }
         await refreshAfterSync()
     }
@@ -464,8 +423,11 @@ final class BallastAppState {
         }
         drainReviews()
         guard features.usesHealthSummary else {
-            if features.training || config.aiEnabled || pendingRecorderRestore || LiftHealthRecorder.shared.hasPendingRecoveryMarker {
+            if features.training || config.aiEnabled {
                 await refreshTraining()
+            }
+            if isHevyConnected && features.strength {
+                await syncHevyNow(syncRoutines: true, syncWorkouts: true)
             }
             return
         }
@@ -478,6 +440,11 @@ final class BallastAppState {
             async let display: Void = refreshLocalSnapshot()
             await refreshTraining()
             await display
+        }
+        if isHevyConnected && features.strength {
+            Task { @MainActor [weak self] in
+                await self?.syncHevyNow(syncRoutines: false, syncWorkouts: true)
+            }
         }
         pendingWebhookCount = await webhookDispatcher.pendingDeliveries().count
     }
@@ -494,7 +461,12 @@ final class BallastAppState {
 
     func performBackgroundRefresh() async {
         guard ready, features.usesHealthSummary, UserDefaults.standard.bool(forKey: "ballast.hasSeenWelcome") else { return }
-        recordHealthResult(await syncEngine.syncNow(dailyLookbackDays: nil, preferBackgroundWebhook: true))
+        let outcome = await syncEngine.syncNow(dailyLookbackDays: nil, preferBackgroundWebhook: true)
+        recordHealthResult(outcome)
+        if isHevyConnected && features.strength {
+            let newStrength = outcome.syncedWorkouts.filter { WorkoutActivityCatalog.isStrength($0.activityType) }
+            await syncHevyNow(syncRoutines: false, syncWorkouts: true, triggeredByHealthWorkouts: newStrength)
+        }
         if UIApplication.shared.applicationState == .active { await refreshAfterSync() }
     }
 
@@ -565,6 +537,10 @@ final class BallastAppState {
             statusMessage = "Synced \(outcome.syncedWorkouts.count) new workouts\(deletedNote) · \(outcome.syncedDailySummaries.count) days"
         }
         await refreshAfterSync()
+        if isHevyConnected && features.strength {
+            let newStrength = outcome.syncedWorkouts.filter { WorkoutActivityCatalog.isStrength($0.activityType) }
+            await syncHevyNow(syncRoutines: true, syncWorkouts: true, triggeredByHealthWorkouts: newStrength)
+        }
         if features.recovery && !hasDailyData && !outcome.deferredUntilUnlock && outcome.status.lastError == nil {
             statusMessage = "No data available yet. Check Ballast’s access in the Health app."
         }
@@ -647,7 +623,6 @@ final class BallastAppState {
             if patch.healthspanScope != nil || patch.bodyOutlierDiscovery != nil || patch.vitalsOutlierDiscovery != nil ||
                 patch.sleepGoalHours != nil || patch.maxHeartRateBPM != nil || patch.journalScope != nil {
                 await refreshLocalSnapshot(forceRevisionBump: true)
-                if patch.maxHeartRateBPM != nil { try? publishWatch() }
             } else if config.aiEnabled { await readTraining() }
             statusMessage = "Ballast configuration saved"
         } catch {
@@ -757,13 +732,19 @@ final class BallastAppState {
     }
 
     func refreshTraining() async {
-        guard features.training || config.aiEnabled || pendingRecorderRestore || LiftHealthRecorder.shared.hasPendingRecoveryMarker else { return }
+        guard features.training || config.aiEnabled else { return }
         do {
             let report = try await inboxProcessor.processInbox()
             if let message = report.failedIDs.values.first { trainingError = message }
         } catch is CancellationError { return }
         catch { trainingError = error.localizedDescription }
         await readTraining()
+        await refreshWatchStatus()
+        if isHevyConnected && features.strength {
+            Task { @MainActor [weak self] in
+                await self?.syncHevyNow(syncRoutines: true, syncWorkouts: false)
+            }
+        }
     }
 
     func saveTraining(_ actions: [TrainingAction], baseRevision: Int, library: StrengthLibrary? = nil) async throws {
@@ -774,207 +755,322 @@ final class BallastAppState {
             throw error
         }
         await readTraining()
-    }
-
-    func prepareWatch(sessionID: UUID, revision: Int) async throws {
-        guard let wrist, wrist.active == nil else { throw CocoaError(.featureUnsupported) }
-        try await performLift(.init(sessionID: sessionID, revision: revision, action: .prepareWatch(wrist.device)))
-        try publishWatch()
-    }
-
-    func awaitWatchActivation() async {
-        await liftLink.awaitActivation()
-        let available = liftLink.isWatchAppAvailable
-        if isWatchAppAvailable != available { isWatchAppAvailable = available }
-    }
-
-    func retryWatch() {
-        liftLink.refresh()
-    }
-
-    private func publishWatch() throws {
-        guard ownsCalendar else { return }
-        let current = wrist.flatMap { report in
-            training.entries.first { $0.lift?.watchID == report.device && $0.lift?.finishedAt == nil }
+        await refreshWatchStatus()
+        if isHevyConnected && features.strength {
+            Task { @MainActor [weak self] in
+                await self?.syncHevyNow(syncRoutines: true, syncWorkouts: false)
+            }
         }
-        let offer = current.flatMap { WatchOffer($0, library: training.strengthLibrary) }
-        let released = wrist?.active.flatMap { id in
-            training.entries.contains { $0.lift?.id == id && $0.lift?.finishedAt != nil } ? id : nil
-        }
-        let liveLift = activeLiftEntry.flatMap { PhoneLiveLift.make(from: $0, library: training.strengthLibrary) }
-        let activeLaunch = pendingCardioLaunch.flatMap { abs($0.createdAt.timeIntervalSinceNow) <= 120 ? $0 : nil }
-        try liftLink.publish(PhoneReport(
-            offer: (features.strength || wrist?.active == offer?.execution) ? offer : nil,
-            released: released,
-            features: features,
-            training: training,
-            liveLift: liveLift,
-            endedCompanions: endedCompanionHistory,
-            cardioLaunch: activeLaunch,
-            maxHeartRateBPM: resolvedWatchMaxHeartRateBPM,
-            restingHeartRateBPM: resolvedWatchRestingHeartRateBPM
-        ))
     }
 
-    func launchCardioOnWatch(entry: TrainingEntry?, activity: String, title: String, indoor: Bool) async throws {
-        let plan = entry.flatMap { WatchRunPlan.plan(for: $0.slot) }
-        let launch = WatchCardioLaunch(
-            plannedSlotID: entry?.id,
-            activity: activity,
-            title: title,
-            indoor: indoor,
-            plan: plan
-        )
-        pendingCardioLaunch = launch
-        try? publishWatch()
-        liftLink.sendPacket(.cardioLaunch(launch))
-        try await LiftHealthRecorder.shared.startCardioOnWatch(activity: activity, indoor: indoor)
-        liftLink.sendPacket(.cardioLaunch(launch))
+    // MARK: - Apple Watch WorkoutKit (Native Cardio Scheduling & Preview)
+
+    func refreshWatchStatus() async {
+        watchAuthState = await watchScheduler.authorizationState()
+        scheduledWatchPlans = await watchScheduler.scheduledPlans()
     }
 
-    func notifyCompanionLiftEnded(execution: UUID, finishedAt: Date?, discarded: Bool) {
-        let outcome = CompanionOutcome(execution: execution, finishedAt: finishedAt, endedAt: Date(), discarded: discarded)
-        endedCompanionHistory.removeAll { $0.execution == execution }
-        endedCompanionHistory.append(outcome)
-        if endedCompanionHistory.count > 8 {
-            endedCompanionHistory = Array(endedCompanionHistory.suffix(8))
-        }
-        if let encoded = try? JSONEncoder().encode(endedCompanionHistory) {
-            UserDefaults.standard.set(encoded, forKey: Self.endedCompanionsDefaultsKey)
-        }
-        if discarded {
-            liftLink.sendPacket(.discard(execution: execution))
+    func requestWatchSchedulingAccess() async {
+        watchAuthState = await watchScheduler.requestAuthorization()
+        if watchAuthState == .authorized {
+            await refreshTraining()
         } else {
-            liftLink.sendPacket(.finish(execution: execution, at: finishedAt ?? .now))
-        }
-        try? publishWatch()
-    }
-
-    private func syncActiveCompanionSnapshot() {
-        if let entry = activeLiftEntry,
-           let snapshot = PhoneLiveLift.make(from: entry, library: training.strengthLibrary) {
-            let packet = LiftMirrorPacket.snapshot(snapshot)
-            LiftHealthRecorder.shared.sendToWatch(packet)
-            liftLink.sendPacket(packet)
-        }
-        try? publishWatch()
-    }
-
-    @discardableResult
-    func enqueueWatchCompanionPacket(_ packet: LiftMirrorPacket) -> Task<Void, Never> {
-        let previous = watchPacketTask
-        let next = Task { @MainActor [weak self] in
-            await previous?.value
-            await self?.handleWatchCompanionPacket(packet)
-        }
-        watchPacketTask = next
-        return next
-    }
-
-    private func handleWatchCompanionPacket(_ packet: LiftMirrorPacket) async {
-        switch packet {
-        case .logCurrentSet(let execution, let targetID, let commandID):
-            guard let entry = training.entries.first(where: { $0.lift?.id == execution && $0.lift?.owner == .phone && $0.lift?.active == true }),
-                  let log = entry.lift,
-                  let target = log.remaining.first(where: { $0.id == targetID }) else { return }
-            let library = training.strengthLibrary
-            let sides: [SetSegment.Side?] = library.variant(target.exercise.variantID)?.measure == .eachSide ? [.left, .right] : [nil]
-            let segments = sides.map { SetSegment(load: target.exercise.load, count: target.exercise.seconds ?? target.exercise.minReps, side: $0) }
-            let result = SetPerformance(segments: segments, kind: log.pendingSetKind(for: target))
-            try? await performLift(.init(id: commandID, sessionID: entry.id, revision: training.revision, action: .recordSet(target.id, result)))
-        case .logEditedSet(let execution, let targetID, let editedLoad, let editedCount, let commandID):
-            guard let entry = training.entries.first(where: { $0.lift?.id == execution && $0.lift?.owner == .phone && $0.lift?.active == true }),
-                  let log = entry.lift,
-                  let target = log.remaining.first(where: { $0.id == targetID }) else { return }
-            let library = training.strengthLibrary
-            let variant = library.variant(target.exercise.variantID)
-            let isTimed = target.exercise.seconds != nil
-            let clampedCount = max(1, min(isTimed ? 86_400 : 1_000, editedCount))
-            let resolvedLoad: Double?
-            if variant?.kind == .bodyweight {
-                resolvedLoad = nil
-            } else if let editedLoad, editedLoad.isFinite, editedLoad >= 0, editedLoad <= 2_500 {
-                resolvedLoad = editedLoad
-            } else {
-                resolvedLoad = target.exercise.load
-            }
-            let sides: [SetSegment.Side?] = variant?.measure == .eachSide ? [.left, .right] : [nil]
-            let segments = sides.map { SetSegment(load: resolvedLoad, count: clampedCount, side: $0) }
-            let result = SetPerformance(segments: segments, kind: log.pendingSetKind(for: target))
-            try? await performLift(.init(id: commandID, sessionID: entry.id, revision: training.revision, action: .recordSet(target.id, result)))
-        case .skipCurrentSet(let execution, let targetID, let commandID):
-            guard let entry = training.entries.first(where: { $0.lift?.id == execution && $0.lift?.owner == .phone && $0.lift?.active == true }),
-                  let log = entry.lift,
-                  log.remaining.contains(where: { $0.id == targetID }) else { return }
-            try? await performLift(.init(id: commandID, sessionID: entry.id, revision: training.revision, action: .skipSet(targetID)))
-        case .endRest(let execution, let commandID, let expectedRestUntil):
-            guard let entry = training.entries.first(where: { $0.lift?.id == execution && $0.lift?.owner == .phone && $0.lift?.active == true }),
-                  let log = entry.lift,
-                  expectedRestUntil == nil || log.restUntil == expectedRestUntil else { return }
-            try? await performLift(.init(id: commandID, sessionID: entry.id, revision: training.revision, action: .endRest))
-        case .skipRest(let execution, let targetID, let commandID):
-            guard let entry = training.entries.first(where: { $0.lift?.id == execution && $0.lift?.owner == .phone && $0.lift?.active == true }),
-                  let log = entry.lift,
-                  log.restUntil != nil,
-                  targetID == nil || log.remaining.first?.id == targetID else { return }
-            try? await performLift(.init(id: commandID, sessionID: entry.id, revision: training.revision, action: .endRest))
-        case .adjustRest(let execution, let targetID, let deltaSeconds, let commandID):
-            guard let entry = training.entries.first(where: { $0.lift?.id == execution && $0.lift?.owner == .phone && $0.lift?.active == true }),
-                  let log = entry.lift,
-                  log.restUntil != nil,
-                  targetID == nil || log.remaining.first?.id == targetID else { return }
-            try? await performLift(.init(id: commandID, sessionID: entry.id, revision: training.revision, action: .adjustRest(seconds: deltaSeconds)))
-        case .healthUnavailable(let execution):
-            await LiftHealthRecorder.shared.handleWatchHealthUnavailable(execution: execution)
-        case .watchEndedLocally(let execution):
-            LiftHealthRecorder.shared.handleWatchEndedLocally(execution: execution)
-        case .metrics, .snapshot, .finish, .discard, .cardioLaunch:
-            break
+            scheduledWatchPlans = await watchScheduler.scheduledPlans()
         }
     }
 
-    private func receiveWatch(_ data: Data?) async {
-        guard let data, data.count < 64_000, let report = try? JSONDecoder().decode(WatchReport.self, from: data)
-        else { wrist = nil; return }
-        wrist = report
-        if let unavailableExec = report.companionUnavailable {
-            await LiftHealthRecorder.shared.handleWatchHealthUnavailable(execution: unavailableExec)
+    func workoutPlan(for slot: TrainingSlot) -> WorkoutPlan? {
+        guard let planned = slot.watchPlan else { return nil }
+        return try? WorkoutPlanBuilder.buildWorkoutPlan(from: planned)
+    }
+
+    // MARK: - Hevy Integration (Direct HTTPS api.hevyapp.com/v1 + Zero-Server HealthKit Wake)
+
+    func hevyRoutineURL(for slotID: UUID) -> URL? {
+        hevyState.routineID(for: slotID).flatMap(HevyClient.routineWebURL(for:))
+    }
+
+    func hevyWorkout(forHealthID healthID: UUID) -> HevyWorkoutRecord? {
+        if let direct = hevyWorkouts.first(where: { $0.linkedHealthWorkoutID == healthID }) {
+            return direct
         }
-        if let endedLocalExec = report.watchEndedLocally {
-            LiftHealthRecorder.shared.handleWatchEndedLocally(execution: endedLocalExec)
+        if let id = hevyState.hevyWorkoutID(forHealthID: healthID) {
+            return hevyWorkouts.first(where: { $0.id == id })
         }
-        do {
-            // Existing reservations must drain even when new lifts are disabled.
-            // receive validates both the Watch and execution before persisting a batch.
-            if let batch = report.batch {
-                do { try await inboxProcessor.receive(batch) }
-                catch {
-                    // An empty cancellation may already be durable even though its reply was lost.
-                    let router = commandRouter
-                    let snapshot = try await Task.detached { try router.trainingCalendar() }.value
-                    guard batch.isCancellation, snapshot.ownerID == trainingDeviceID,
-                          !snapshot.entries.contains(where: { $0.lift?.id == batch.execution }) else { throw error }
+        return nil
+    }
+
+    func hevyWorkout(forSessionID sessionID: UUID) -> HevyWorkoutRecord? {
+        hevyWorkouts.first(where: { $0.linkedSessionID == sessionID })
+    }
+
+    func weeklyMuscleVolume(days: Int = 7) -> WeeklyMuscleVolumeReport {
+        let now = Date()
+        let through = BulkheadHealthCodec.dayString(from: now)
+        let fromDate = Calendar.current.date(byAdding: .day, value: -(max(1, days) - 1), to: now) ?? now
+        let from = BulkheadHealthCodec.dayString(from: fromDate)
+        return MuscleVolumeEngine.weeklyVolume(
+            calendar: training,
+            hevyWorkouts: hevyWorkouts,
+            hevyTemplates: hevyState.templatesByID,
+            fromDay: from,
+            throughDay: through
+        )
+    }
+
+    func connectHevy(apiKey: String) async throws {
+        let trimmed = apiKey.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { throw HevyError.emptyAPIKey }
+        hevyError = nil
+        let workoutCount = try await hevyClient.validateAPIKey(trimmed)
+        try keychain.setData(Data(trimmed.utf8), forAccount: Self.hevyAPIKeyAccount)
+        isHevyConnected = true
+        hevyStatusMessage = "Connected · \(workoutCount) workouts on Hevy"
+        await syncHevyNow(syncRoutines: true, syncWorkouts: true)
+    }
+
+    func disconnectHevy(clearCachedWorkouts: Bool = false) async {
+        try? keychain.deleteValue(forAccount: Self.hevyAPIKeyAccount)
+        isHevyConnected = false
+        hevyError = nil
+        hevyStatusMessage = "Hevy disconnected"
+        if clearCachedWorkouts {
+            let store = containerStore
+            await Task.detached(priority: .utility) {
+                try? store.clearHevyData()
+            }.value
+            hevyState = HevySyncState()
+            hevyWorkouts = []
+        }
+    }
+
+    func loadCachedHevyData() async {
+        let store = containerStore
+        let loaded = await Task.detached(priority: .userInitiated) {
+            let state = (try? store.loadHevyState()) ?? HevySyncState()
+            let workouts = (try? store.loadHevyWorkouts(since: nil, limit: 120)) ?? []
+            return (state, workouts)
+        }.value
+        hevyState = loaded.0
+        hevyWorkouts = loaded.1
+    }
+
+    func syncHevyNow(
+        syncRoutines: Bool = true,
+        syncWorkouts: Bool = true,
+        triggeredByHealthWorkouts: [WorkoutDeltaRecord] = []
+    ) async {
+        guard isHevyConnected, features.strength else { return }
+        guard let keyData = try? keychain.data(forAccount: Self.hevyAPIKeyAccount),
+              let apiKey = String(data: keyData, encoding: .utf8)?.trimmingCharacters(in: .whitespacesAndNewlines),
+              !apiKey.isEmpty else {
+            isHevyConnected = false
+            return
+        }
+
+        if let prior = hevySyncInFlight {
+            await prior.value
+        }
+
+        let work = Task { @MainActor [weak self] in
+            guard let self else { return }
+            self.isHevySyncing = true
+            self.hevyError = nil
+            defer { self.isHevySyncing = false }
+
+            let store = self.containerStore
+            let client = self.hevyClient
+            let entriesSnapshot = self.training.entries
+            let librarySnapshot = self.training.strengthLibrary
+            let priorWorkoutIDs = Set(self.hevyWorkouts.map(\.id))
+
+            do {
+                var state = await Task.detached(priority: .utility) {
+                    (try? store.loadHevyState()) ?? HevySyncState()
+                }.value
+
+                var routineSummary: String?
+                if syncRoutines {
+                    let report = try await client.syncPlannedRoutines(
+                        apiKey: apiKey,
+                        entries: entriesSnapshot,
+                        library: librarySnapshot,
+                        state: &state
+                    )
+                    let touched = report.createdCount + report.updatedCount
+                    if touched > 0 {
+                        routineSummary = "\(touched) routines synced"
+                    }
                 }
+
+                var newlyUpserted: [HevyWorkoutRecord] = []
+                let hadPriorCursor = !(state.lastEventCursor?.isEmpty ?? true)
+                if syncWorkouts {
+                    let firstDelta = try await client.syncWorkouts(apiKey: apiKey, state: &state)
+                    var upsertedMap = Dictionary(firstDelta.upserted.map { ($0.id, $0) }, uniquingKeysWith: { _, b in b })
+                    var deletedSet = Set(firstDelta.deletedIDs)
+
+                    // If Apple Health woke us for a brand-new strength workout not yet visible in Hevy Cloud, retry once after 4s.
+                    if !triggeredByHealthWorkouts.isEmpty {
+                        let matchedFirst = HevyClient.matchToHealthWorkouts(
+                            hevyWorkouts: Array(upsertedMap.values),
+                            healthWorkouts: triggeredByHealthWorkouts
+                        )
+                        if matchedFirst.isEmpty {
+                            try? await Task.sleep(for: .seconds(4))
+                            if let retryDelta = try? await client.syncWorkouts(apiKey: apiKey, state: &state) {
+                                for w in retryDelta.upserted { upsertedMap[w.id] = w }
+                                for id in retryDelta.deletedIDs { deletedSet.insert(id) }
+                            }
+                        }
+                    }
+
+                    let upsertedList = Array(upsertedMap.values)
+                    let deletedList = Array(deletedSet)
+                    // Never backfill historical workouts into post-workout webhooks on initial Hevy connect.
+                    let recentCutoff = Date().addingTimeInterval(-3 * 3600)
+                    newlyUpserted = upsertedList.filter { workout in
+                        !priorWorkoutIDs.contains(workout.id) && (hadPriorCursor || workout.endTime >= recentCutoff)
+                    }
+
+                    // Persist Hevy deltas and perform 1:1 Apple Health + planned-session matching off-main.
+                    let allHealth = await Task.detached(priority: .utility) {
+                        (try? store.loadWorkouts(since: Calendar.current.date(byAdding: .day, value: -180, to: Date()), activityType: nil, limit: nil)) ?? []
+                    }.value
+                    let existingCached = await Task.detached(priority: .utility) {
+                        (try? store.loadHevyWorkouts(since: nil, limit: 200)) ?? []
+                    }.value
+
+                    var mergedByID = Dictionary(existingCached.map { ($0.id, $0) }, uniquingKeysWith: { _, b in b })
+                    for id in deletedList { mergedByID.removeValue(forKey: id) }
+                    for w in upsertedList { mergedByID[w.id] = w }
+
+                    let allCandidates = Array(mergedByID.values)
+                    let healthMatches = HevyClient.matchToHealthWorkouts(hevyWorkouts: allCandidates, healthWorkouts: allHealth)
+                    var healthIDByHevyID: [String: UUID] = [:]
+                    for (hid, hw) in healthMatches { healthIDByHevyID[hw.id] = hid }
+
+                    var autoLinkActions: [TrainingAction] = []
+                    var usedEntryIDs = Set<UUID>()
+                    var enrichedFinishes: [WorkoutFinish] = []
+                    let healthByID = Dictionary(allHealth.map { ($0.externalUUID, $0) }, uniquingKeysWith: { a, _ in a })
+
+                    for id in deletedList {
+                        try? await Task.detached(priority: .utility) { try store.deleteHevyWorkout(id: id) }.value
+                        if let oldHealth = state.healthLinkByHevyID.removeValue(forKey: id) {
+                            state.workoutLinkByHealthID.removeValue(forKey: oldHealth)
+                        }
+                    }
+
+                    for var record in allCandidates {
+                        let beforeHealth = record.linkedHealthWorkoutID
+                        let beforeSession = record.linkedSessionID
+                        if let hid = healthIDByHevyID[record.id] {
+                            record.linkedHealthWorkoutID = hid
+                            state.workoutLinkByHealthID[hid.uuidString] = record.id
+                            state.healthLinkByHevyID[record.id] = hid.uuidString
+                        }
+                        if record.linkedSessionID == nil {
+                            let workoutDay = BulkheadHealthCodec.dayString(from: record.startTime)
+                            if let matchingEntry = entriesSnapshot.first(where: {
+                                $0.slot.isStrength && $0.slot.day == workoutDay && $0.status == .planned && !usedEntryIDs.contains($0.id)
+                            }) {
+                                record.linkedSessionID = matchingEntry.id
+                                usedEntryIDs.insert(matchingEntry.id)
+                                if let hid = record.linkedHealthWorkoutID {
+                                    autoLinkActions.append(.link(matchingEntry.id, workoutID: hid))
+                                }
+                            }
+                        }
+                        let shouldSave = upsertedMap[record.id] != nil
+                            || record.linkedHealthWorkoutID != beforeHealth
+                            || record.linkedSessionID != beforeSession
+                        if shouldSave {
+                            let toPersist = record
+                            try? await Task.detached(priority: .utility) { try store.saveHevyWorkout(toPersist) }.value
+                        }
+                        if newlyUpserted.contains(where: { $0.id == record.id }) {
+                            if let hid = record.linkedHealthWorkoutID, let hk = healthByID[hid], let finish = WorkoutFinish(hk, hevy: record) {
+                                enrichedFinishes.append(finish)
+                            } else if let finish = WorkoutFinish.from(hevy: record) {
+                                enrichedFinishes.append(finish)
+                            }
+                        }
+                    }
+
+                    state.totalWorkoutsSynced = allCandidates.count
+                    let stateToSave = state
+                    try? await Task.detached(priority: .utility) { try store.saveHevyState(stateToSave) }.value
+
+                    self.hevyState = state
+                    await self.loadCachedHevyData()
+
+                    if !autoLinkActions.isEmpty {
+                        try? await self.inboxProcessor.save(autoLinkActions, baseRevision: self.training.revision, library: nil, pinNew: false)
+                        await self.readTraining()
+                    }
+                    if !enrichedFinishes.isEmpty {
+                        await self.emitWorkoutFinishes(enrichedFinishes)
+                    }
+                } else {
+                    let stateToSave = state
+                    try? await Task.detached(priority: .utility) { try store.saveHevyState(stateToSave) }.value
+                    self.hevyState = state
+                }
+
+                let workoutNote = newlyUpserted.isEmpty ? nil : "\(newlyUpserted.count) new workouts"
+                let parts = [routineSummary, workoutNote].compactMap { $0 }
+                self.hevyStatusMessage = parts.isEmpty ? "Up to date with Hevy" : "Hevy: " + parts.joined(separator: " · ")
+                self.syncFeedbackTick += 1
+            } catch {
+                self.hevyError = error.localizedDescription
             }
-            await readTraining()
-            if let batch = report.batch, batch.isCancellation {
-                let liveLift = activeLiftEntry.flatMap { PhoneLiveLift.make(from: $0, library: training.strengthLibrary) }
-                let activeLaunch = pendingCardioLaunch.flatMap { abs($0.createdAt.timeIntervalSinceNow) <= 120 ? $0 : nil }
-                try liftLink.publish(PhoneReport(
-                    offer: nil,
-                    released: batch.execution,
-                    features: features,
-                    training: training,
-                    liveLift: liveLift,
-                    endedCompanions: endedCompanionHistory,
-                    cardioLaunch: activeLaunch,
-                    maxHeartRateBPM: resolvedWatchMaxHeartRateBPM,
-                    restingHeartRateBPM: resolvedWatchRestingHeartRateBPM
-                ))
-            } else {
-                try publishWatch()
+        }
+        hevySyncInFlight = work
+        await work.value
+    }
+
+    /// Removes a workout from Ballast's local history cache, deletes its Ballast supplement/Hevy cache,
+    /// and unlinks any planned TrainingEntry cleanly. (External Apple Health records can be removed in the Health app.)
+    func deleteWorkoutFromBallast(healthWorkoutID: UUID? = nil, hevyWorkoutID: String? = nil) async {
+        let store = containerStore
+        let resolvedHevyID = hevyWorkoutID ?? healthWorkoutID.flatMap { hevyWorkout(forHealthID: $0)?.id }
+        await Task.detached(priority: .utility) {
+            if let hid = healthWorkoutID {
+                _ = try? store.deleteWorkouts(matchingIDs: [hid])
+                try? store.deleteWorkoutSupplement(workoutID: hid)
             }
-        } catch { trainingError = error.localizedDescription }
+            if let hevyID = resolvedHevyID {
+                try? store.deleteHevyWorkout(id: hevyID)
+            }
+        }.value
+        if let hid = healthWorkoutID {
+            recentWorkouts.removeAll { $0.externalUUID == hid }
+            workoutSupplements.removeValue(forKey: hid)
+            let linkedEntries = training.entries.filter { $0.workoutID == hid }
+            if !linkedEntries.isEmpty {
+                let actions = linkedEntries.map { TrainingAction.unlink($0.id) }
+                try? await saveTraining(actions, baseRevision: training.revision)
+            }
+        }
+        if let hevyID = resolvedHevyID {
+            hevyWorkouts.removeAll { $0.id == hevyID }
+        }
+        reportRevision += 1
+        statusMessage = "Removed from Ballast history"
+    }
+
+    func emitWorkoutFinishes(_ events: [WorkoutFinish]) async {
+        guard features.training, (webhookEnabled && config.scopes.privateWebhooks) || reviewSince != nil else { return }
+        for event in events where event.sport == .strength ? features.strength : features.running {
+            if !(await webhookDispatcher.receive(event)) {
+                statusMessage = "Could not save the workout trigger. Ballast will retry when it next reads the log."
+                break
+            }
+        }
+        lastFinish = await webhookDispatcher.lastSent()
+        pendingWebhookCount = await webhookDispatcher.pendingDeliveries().count
+        drainReviews()
     }
 
     func performLift(_ operation: LiftOperation) async throws {
@@ -983,7 +1079,6 @@ final class BallastAppState {
             if snapshot.revision >= training.revision {
                 calendarRead += 1
                 training = snapshot
-                syncActiveCompanionSnapshot()
                 if let entry = snapshot.entries.first(where: { $0.id == operation.sessionID }), let finish = WorkoutFinish(entry) {
                     handleFinishes([finish])
                 }
@@ -1003,6 +1098,12 @@ final class BallastAppState {
             throw error
         }
         await readTraining()
+        await refreshWatchStatus()
+        if isHevyConnected && features.strength {
+            Task { @MainActor [weak self] in
+                await self?.syncHevyNow(syncRoutines: true, syncWorkouts: false)
+            }
+        }
     }
 
     func changeStatusAccess(for agent: String, allowed: Bool) async throws {
@@ -1045,11 +1146,6 @@ final class BallastAppState {
             guard generation == calendarRead else { return }
             hasLoadedTraining = true
             if training != snapshot.0 { training = snapshot.0 }
-            if pendingRecorderRestore {
-                pendingRecorderRestore = false
-                await LiftHealthRecorder.shared.restore(in: training)
-            }
-            try? publishWatch()
             if features.strength && (webhookEnabled || reviewSince != nil) {
                 handleFinishes(snapshot.0.entries.compactMap { WorkoutFinish($0) })
             }
@@ -1135,7 +1231,7 @@ final class BallastAppState {
     // The observer has already processed training requests. Do not re-run the inbox.
     private func refreshAfterSync() async {
         async let display: Void = refreshLocalSnapshot()
-        if features.training || config.aiEnabled || pendingRecorderRestore || LiftHealthRecorder.shared.hasPendingRecoveryMarker {
+        if features.training || config.aiEnabled {
             await readTraining()
         }
         await display
@@ -1183,8 +1279,6 @@ final class BallastAppState {
             return (status, loadedConfig, workouts, result, nutrition, supplements, conditionsResult, trainingMetrics)
         }.value
         guard read == snapshotRead, selected == features else { return }
-        let previousWatchMaxHR = resolvedWatchMaxHeartRateBPM
-        let previousWatchRestingHR = resolvedWatchRestingHeartRateBPM
         if syncStatus != snapshot.0 { syncStatus = snapshot.0 }
         if let current = snapshot.1, config == startingConfig {
             let previousMirror = mirrorHealthGate.isEnabled
@@ -1224,10 +1318,6 @@ final class BallastAppState {
             }
         }
         if didChangeDisplay { reportRevision += 1 }
-        if hasLoadedTraining,
-           resolvedWatchMaxHeartRateBPM != previousWatchMaxHR || resolvedWatchRestingHeartRateBPM != previousWatchRestingHR {
-            try? publishWatch()
-        }
     }
 
     private static func loadWebhookConfiguration(_ keychain: any KeychainStore) -> WebhookConfiguration {

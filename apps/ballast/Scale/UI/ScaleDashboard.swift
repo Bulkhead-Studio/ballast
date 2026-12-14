@@ -176,19 +176,21 @@ struct ScaleDashboard: View {
         case .scale: scaleTabView
         case .trends:
             MetricTrendsSheet(initialMetric: navigation.trendsMetric, isEmbeddedTab: true,
+                              hideNavigationChrome: embedded,
                               externalMetricSelection: $navigation.trendsMetric,
                               onOpenSettings: { showSettings = true }, close: close)
         case .history:
-            ScaleHistorySheet(isEmbeddedTab: true, onOpenSettings: { showSettings = true }, close: close)
+            ScaleHistorySheet(isEmbeddedTab: true, hideNavigationChrome: embedded,
+                              onOpenSettings: { showSettings = true }, close: close)
         }
     }
 
     var body: some View {
         Group {
             if embedded {
-                // Full Tare experience embedded inside Ballast's Weight tab.
-                page(navigation.selectedTab)
-                    .safeAreaInset(edge: .top, spacing: 0) {
+                // Unified Ballast Weight tab: single NavigationStack, top-right [+][Gear], segmented bar cleanly below nav bar.
+                NavigationStack {
+                    VStack(spacing: 0) {
                         Picker("Weight view", selection: $navigation.selectedTab) {
                             Text("Scale").tag(ScaleTab.scale)
                             Text("Trends").tag(ScaleTab.trends)
@@ -196,8 +198,34 @@ struct ScaleDashboard: View {
                         }
                         .pickerStyle(.segmented)
                         .padding(.horizontal, 16)
-                        .padding(.vertical, 6)
+                        .padding(.top, 6)
+                        .padding(.bottom, 8)
+                        .background(BallastTheme.canvas(for: colorScheme))
+
+                        page(navigation.selectedTab)
+                            .frame(maxWidth: .infinity, maxHeight: .infinity)
                     }
+                    .background(BallastTheme.canvas(for: colorScheme))
+                    .navigationTitle("Weight")
+                    .navigationBarTitleDisplayMode(.inline)
+                    .toolbar {
+                        ToolbarItemGroup(placement: .topBarTrailing) {
+                            Button("Log Measurement", systemImage: "plus") {
+                                showLogSheet = true
+                            }
+                            .accessibilityLabel("Log Measurement")
+
+                            Button("Settings", systemImage: "gearshape") {
+                                if let openAppSettings {
+                                    openAppSettings()
+                                } else {
+                                    showSettings = true
+                                }
+                            }
+                            .accessibilityLabel("Settings")
+                        }
+                    }
+                }
             } else {
                 TabView(selection: $navigation.selectedTab) {
                     Tab("Scale", systemImage: "scalemass.fill", value: ScaleTab.scale) { page(.scale) }
@@ -268,9 +296,15 @@ struct ScaleDashboard: View {
                 .ignoresSafeArea()
 
             VStack(spacing: 0) {
-                topBar
-                    .padding(.horizontal, 20)
-                    .padding(.top, 8)
+                if embedded {
+                    embeddedStatusBar
+                        .padding(.horizontal, 20)
+                        .padding(.top, 4)
+                } else {
+                    topBar
+                        .padding(.horizontal, 20)
+                        .padding(.top, 8)
+                }
 
                 if let newestHeld = engine.heldWeighIns.first {
                     heldReviewPill(newest: newestHeld, count: engine.heldWeighIns.count)
@@ -321,27 +355,57 @@ struct ScaleDashboard: View {
     // MARK: - Ambient Refraction Backdrop (Zero-Blur RadialGradients for 120 Hz Compositing)
 
     private var ambientCanvas: some View {
-        let topGlow = accentColor.opacity(colorScheme == .dark ? 0.24 : 0.16)
-        let bottomGlow = Color.indigo.opacity(colorScheme == .dark ? 0.18 : 0.11)
+        let topGlow = accentColor.opacity(colorScheme == .dark ? 0.16 : 0.10)
+        let bottomGlow = BallastTheme.steelBlue(for: colorScheme).opacity(colorScheme == .dark ? 0.10 : 0.06)
 
         return ZStack {
-            (colorScheme == .dark ? Color(red: 0.04, green: 0.05, blue: 0.08) : Color(red: 0.95, green: 0.97, blue: 0.99))
+            BallastTheme.canvas(for: colorScheme)
 
             RadialGradient(
-                colors: [topGlow, topGlow.opacity(0.35), .clear],
-                center: UnitPoint(x: 0.26, y: 0.20),
+                colors: [topGlow, topGlow.opacity(0.25), .clear],
+                center: UnitPoint(x: 0.28, y: 0.22),
                 startRadius: 10,
-                endRadius: 270
+                endRadius: 260
             )
 
             RadialGradient(
-                colors: [bottomGlow, bottomGlow.opacity(0.30), .clear],
+                colors: [bottomGlow, bottomGlow.opacity(0.20), .clear],
                 center: UnitPoint(x: 0.78, y: 0.78),
                 startRadius: 10,
-                endRadius: 250
+                endRadius: 240
             )
         }
         .animation(.easeInOut(duration: 0.6), value: accentColor)
+    }
+
+    private var embeddedStatusBar: some View {
+        HStack {
+            Button {
+                showSettings = true
+            } label: {
+                HStack(spacing: 7) {
+                    Image(systemName: statusIcon)
+                        .font(.system(size: 13, weight: .semibold))
+                        .foregroundStyle(accentColor)
+                        .symbolEffect(.pulse, isActive: engine.phase == .measuring || engine.phase == .pairing)
+
+                    Text(statusLabel)
+                        .font(.system(size: 13, weight: .semibold, design: .rounded))
+                        .foregroundStyle(.primary)
+
+                    Image(systemName: "slider.horizontal.3")
+                        .font(.system(size: 11, weight: .semibold))
+                        .foregroundStyle(.secondary)
+                }
+                .padding(.horizontal, 14)
+                .padding(.vertical, 8)
+                .glassEffect(.regular.tint(accentColor.opacity(0.10)), in: .capsule)
+            }
+            .buttonStyle(.plain)
+            .accessibilityLabel("Scale status \(statusLabel), open scale settings")
+
+            Spacer()
+        }
     }
 
     // MARK: - Floating Liquid Glass Chrome

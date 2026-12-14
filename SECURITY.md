@@ -1,6 +1,6 @@
 # Security and privacy
 
-Bulkhead Studio operates no app backend, user accounts, analytics pipeline, or crash collector. Ballast can share data through Apple services, a chosen assistant, a trusted Mac client, or a user-configured webhook; each connection has its own explicit controls.
+Bulkhead Studio operates no app backend, user accounts, analytics pipeline, or crash collector. Ballast can share data through Apple services, an opt-in direct Hevy API connection, a trusted Mac MCP client, or a user-configured webhook; each connection has its own explicit controls.
 
 ## Storage and access
 
@@ -18,11 +18,15 @@ By default, external program changes (including custom exercise definitions) aut
 
 Trust the Mac account, launcher, container and client. A local client can forward results to a remote model. Use local processing on your own Apple devices for personal Health data. Keep real endpoints off the public internet and hosted connectors. Test other clients with isolated synthetic data. To cut off new requests immediately, stop the worker. Phone revocation propagates over iCloud sync and cannot recall results already returned.
 
+## Hevy integration (opt-in)
+
+Connecting [Hevy](packages/BulkheadHealth/Sources/BulkheadHealth/HevyClient.swift) is strictly optional and starts off. Your Hevy Pro API key is stored exclusively in the iPhone Keychain (never in `UserDefaults`, iCloud, logs, or Mac `ballast-mcp`). Ballast communicates directly over HTTPS to `api.hevyapp.com/v1` with zero proxy server, writes planned strength routines only inside a dedicated **Ballast** folder (never modifying routines outside it), and saves synced set-by-set workout history into Ballast’s private iCloud semantic container so Mac `ballast-mcp` can read strength volume without holding a Hevy credential.
+
 ## Webhooks
 
-Configure an HTTPS receiver you control under **Settings → Advanced & Diagnostics**. Ballast stores the endpoint and authentication secret in Keychain. **Test Ping** sends `ballast.ping`. Choose the payload before enabling delivery.
+Configure an HTTPS receiver you control under **Settings → Post-Workout AI Wake**. Ballast stores the endpoint and authentication secret in Keychain. **Test Ping** sends `ballast.ping`. Choose the payload before enabling delivery.
 
-- **Workout finished** sends [`workout.finished`](packages/BulkheadHealth/Sources/BulkheadHealth/WorkoutFinish.swift) for new lifts and runs after opt-in. The event identifies the workout, optional planned session, sport and completion time. It excludes sets, routes and vitals.
+- **Workout finished** sends [`workout.finished`](packages/BulkheadHealth/Sources/BulkheadHealth/WorkoutFinish.swift) for new lifts and runs after opt-in. The event identifies the workout, optional planned session, sport, completion time, and optional Hevy summary counts (working sets, tonnage). It excludes vitals, GPS routes, and raw Health samples.
 - **Full Health deltas** shares workout records and daily summaries through `workout.synced` and `daily.updated`. This mode can disclose sensitive Health fields to the receiver.
 
 The [dispatcher](packages/BulkheadHealth/Sources/BulkheadHealth/WebhookDispatcher.swift) queues failed deliveries locally and retries due events with backoff. The default queue holds 200 deliveries with up to eight attempts each. Receivers should deduplicate `Idempotency-Key` and return a 2xx response. **Flush** retries due items. Changing the endpoint or event mode clears pending deliveries.

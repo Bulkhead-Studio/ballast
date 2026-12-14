@@ -144,11 +144,12 @@ enum ToolSchemas {
 
     static let training: [JSONValue] = [
         tool("get_strength_context",
-             "Read-only. Search variants by query, muscle group or gym. Supply execution_id from workout.finished, session_id or variant_id for actual sets, skips and substitutions, newest first. Supply from_day and through_day for planned vs performed weekly muscle volume (1.0 primary, 0.5 secondary). Each history page has up to 40 rows. Station weights are individual dumbbells or one plate per available pair. Bar or stack starts at base. Use the returned IDs in a preview, seconds for timed work and pair_total only for two dumbbells.",
+             "Read-only. Search variants by query, muscle group or gym. Supply execution_id from workout.finished, session_id or variant_id for actual sets (including synced Hevy logs with weight, reps, RPE, and estimated 1RM), skips and substitutions, newest first. Supply from_day and through_day for planned vs performed weekly muscle volume (1.0 primary, 0.5 secondary). Each history page has up to 40 rows. Station weights are individual dumbbells or one plate per available pair. Bar or stack starts at base. Use the returned IDs in a preview, seconds for timed work and pair_total only for two dumbbells.",
              object(["query": string, "gym": string, "variant_id": string, "session_id": uuid, "execution_id": uuid,
                      "from_day": day, "through_day": day, "program_id": uuid, "offset": integer(0, 1_000_000)]),
              object(["revision": integer(), "variants": array(object([:], open: true)),
                      "stations": array(object([:], open: true)), "history": array(object([:], open: true)),
+                     "hevy_workouts": array(object([:], open: true)),
                      "muscle_volume": object([:], open: true),
                      "next_offset": integer()], ["revision", "variants", "stations", "history"], open: true)),
         tool("get_training_context",

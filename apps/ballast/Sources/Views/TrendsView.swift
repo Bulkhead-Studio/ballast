@@ -49,9 +49,9 @@ struct TrendsView: View {
                                     HStack {
                                         Image(systemName: "bed.double.fill")
                                             .font(.title3)
-                                            .foregroundStyle(.indigo)
+                                            .foregroundStyle(BallastTheme.steelBlue(for: scheme))
                                             .frame(width: 40, height: 40)
-                                            .background(Color.indigo.opacity(0.14), in: .circle)
+                                            .background(BallastTheme.steelBlue(for: scheme).opacity(0.14), in: .circle)
                                         VStack(alignment: .leading, spacing: 2) {
                                             Text("Sleep Regularity")
                                                 .font(.subheadline.weight(.semibold))
@@ -84,11 +84,11 @@ struct TrendsView: View {
                         }
                         .padding(16)
                     }
-                    .background(Color(uiColor: .systemGroupedBackground))
+                    .background(BallastTheme.canvas(for: scheme))
                 } else if state.trendsReport == nil && !state.trendsUnavailable && state.snapshotError == nil {
                     ProgressView()
                         .frame(maxWidth: .infinity, maxHeight: .infinity)
-                        .background(Color(uiColor: .systemGroupedBackground))
+                        .background(BallastTheme.canvas(for: scheme))
                 } else {
                     ScrollView {
                         VStack(spacing: 16) {
@@ -102,12 +102,12 @@ struct TrendsView: View {
                         }
                         .padding(16)
                     }
-                    .background(Color(uiColor: .systemGroupedBackground))
+                    .background(BallastTheme.canvas(for: scheme))
                 }
             }
             .navigationTitle("Biology")
             .toolbar {
-                ToolbarItem(placement: .topBarLeading) {
+                ToolbarItem(placement: .topBarTrailing) {
                     Button("Settings", systemImage: "gearshape") { state.openSettings() }
                 }
             }
@@ -115,61 +115,124 @@ struct TrendsView: View {
         }
     }
 
-    // MARK: - Hero Healthspan Dial + Pillar Rows (IMG_8817 / IMG_8818)
+    // MARK: - Precision Marine 3-Zone Aging Pace Gauge & Pillars
 
     private func healthspanHeroCard(_ healthspan: HealthspanAssessment) -> some View {
+        // paceIndex in [-1, +1]: negative = slower aging (favorable), 0 = chronological 1.0x, positive = faster aging.
+        let paceMultiplier = max(0.50, min(1.50, 1.0 + healthspan.paceIndex * 0.5))
+        let fraction = max(0.04, min(0.96, (paceMultiplier - 0.50) / 1.0))
         let accent = paceColor(healthspan.paceIndex)
-        let normalized = max(0.05, min(0.95, 0.5 - healthspan.paceIndex * 0.45))
+        let seafoam = BallastTheme.seafoam(for: scheme)
+        let brass = BallastTheme.brass(for: scheme)
+        let coral = BallastTheme.coral(for: scheme)
+        let directionLabel: String = if healthspan.paceIndex <= -0.25 {
+            "Slower Aging"
+        } else if healthspan.paceIndex >= 0.25 {
+            "Faster Aging"
+        } else {
+            "Steady Pace"
+        }
 
         return VStack(spacing: 14) {
-            VStack(spacing: 8) {
-                Text("Healthspan Pace")
-                    .font(.subheadline.weight(.semibold))
-                    .foregroundStyle(.secondary)
+            VStack(spacing: 6) {
+                HStack {
+                    Text("AGING PACE")
+                        .font(.caption.weight(.bold))
+                        .tracking(1.0)
+                        .foregroundStyle(.secondary)
+                    Spacer()
+                    Text("\(healthspan.daysAnalyzed)d baseline")
+                        .font(.caption.monospacedDigit())
+                        .foregroundStyle(.secondary)
+                }
 
                 ZStack {
                     Canvas { context, size in
-                        let center = CGPoint(x: size.width / 2, y: size.height * 0.48)
-                        let r = min(size.width, size.height) * 0.44
-                        for i in 0...44 {
-                            let f = Double(i) / 44.0
-                            let deg = 140.0 + f * 260.0
-                            let rad = deg * .pi / 180
+                        let center = CGPoint(x: size.width / 2, y: size.height * 0.66)
+                        let r = min(size.width * 0.42, size.height * 0.58)
+                        let startDeg = 160.0
+                        let spanDeg = 220.0
+
+                        func angle(_ f: Double) -> Angle { .degrees(startDeg + f * spanDeg) }
+
+                        // Graduated marine instrument bezel ticks
+                        for i in 0...40 {
+                            let f = Double(i) / 40.0
+                            let rad = angle(f).radians
+                            let isCenter = i == 20
+                            let isMajor = i.isMultiple(of: 10)
+                            let inner = r - (isCenter ? 13 : (isMajor ? 10 : 7))
                             var tick = Path()
-                            tick.move(to: CGPoint(x: center.x + (r - 8) * cos(rad), y: center.y + (r - 8) * sin(rad)))
+                            tick.move(to: CGPoint(x: center.x + inner * cos(rad), y: center.y + inner * sin(rad)))
                             tick.addLine(to: CGPoint(x: center.x + r * cos(rad), y: center.y + r * sin(rad)))
                             context.stroke(
                                 tick,
-                                with: .color(Color.primary.opacity(i.isMultiple(of: 4) ? 0.30 : 0.12)),
-                                style: StrokeStyle(lineWidth: 1.3, lineCap: .round)
+                                with: .color(isCenter ? Color.primary.opacity(0.65) : Color.primary.opacity(isMajor ? 0.30 : 0.13)),
+                                style: StrokeStyle(lineWidth: isCenter ? 2.2 : 1.2, lineCap: .round)
                             )
                         }
-                        var track = Path()
-                        track.addArc(center: center, radius: r - 18, startAngle: .degrees(140), endAngle: .degrees(400), clockwise: false)
-                        context.stroke(track, with: .color(Color.primary.opacity(0.10)), style: StrokeStyle(lineWidth: 9, lineCap: .round))
 
-                        var activeArc = Path()
-                        activeArc.addArc(center: center, radius: r - 18, startAngle: .degrees(140), endAngle: .degrees(140 + normalized * 260), clockwise: false)
-                        context.stroke(activeArc, with: .color(accent), style: StrokeStyle(lineWidth: 9, lineCap: .round))
+                        // Three semantic calibration bands: Slower (seafoam) · Baseline (brass) · Faster (coral)
+                        let bandRadius = r - 20
+                        let segments: [(Double, Double, Color)] = [
+                            (0.00, 0.38, seafoam),
+                            (0.41, 0.59, brass),
+                            (0.62, 1.00, coral)
+                        ]
+                        for (a, b, col) in segments {
+                            var arc = Path()
+                            arc.addArc(center: center, radius: bandRadius, startAngle: angle(a), endAngle: angle(b), clockwise: false)
+                            context.stroke(arc, with: .color(col.opacity(scheme == .dark ? 0.85 : 0.80)), style: StrokeStyle(lineWidth: 9, lineCap: .round))
+                        }
+
+                        // Live pointer jewel with outer halo
+                        let pRad = angle(fraction).radians
+                        let pt = CGPoint(x: center.x + bandRadius * cos(pRad), y: center.y + bandRadius * sin(pRad))
+                        context.fill(Path(ellipseIn: CGRect(x: pt.x - 10, y: pt.y - 10, width: 20, height: 20)), with: .color(accent.opacity(0.32)))
+                        context.fill(Path(ellipseIn: CGRect(x: pt.x - 6, y: pt.y - 6, width: 12, height: 12)), with: .color(BallastTheme.card(for: scheme)))
+                        context.fill(Path(ellipseIn: CGRect(x: pt.x - 4.2, y: pt.y - 4.2, width: 8.4, height: 8.4)), with: .color(accent))
                     }
-                    .frame(width: 196, height: 170)
+                    .frame(height: 162)
 
-                    VStack(spacing: 3) {
-                        Text(String(format: "%+.2f", healthspan.paceIndex))
-                            .font(.system(size: 36, weight: .bold, design: .rounded))
+                    VStack(spacing: 4) {
+                        Text(String(format: "%.2f×", paceMultiplier))
+                            .font(.system(size: 38, weight: .bold, design: .rounded))
                             .monospacedDigit()
-                        Text(healthspan.paceLabel)
-                            .font(.subheadline.weight(.semibold))
+                            .foregroundStyle(.primary)
+
+                        Text(directionLabel)
+                            .font(.caption.weight(.bold))
                             .foregroundStyle(accent)
-                        Text("\(healthspan.daysAnalyzed)d baseline")
-                            .font(.caption2)
+                            .padding(.horizontal, 10)
+                            .padding(.vertical, 3)
+                            .background(accent.opacity(0.14), in: Capsule())
+
+                        Text(String(format: "Index %+.2f · 1.00× is baseline", healthspan.paceIndex))
+                            .font(.caption2.monospacedDigit())
                             .foregroundStyle(.secondary)
                     }
-                    .offset(y: -4)
+                    .offset(y: 22)
                 }
+
+                HStack {
+                    Label("SLOWER", systemImage: "arrow.down.right")
+                        .foregroundStyle(seafoam)
+                    Spacer()
+                    Text("1.0×")
+                        .foregroundStyle(.secondary)
+                    Spacer()
+                    Label("FASTER", systemImage: "arrow.up.right")
+                        .foregroundStyle(coral)
+                }
+                .font(.caption2.weight(.bold).monospacedDigit())
+                .padding(.horizontal, 14)
+                .padding(.top, 2)
             }
             .frame(maxWidth: .infinity)
             .ballastCard(cornerRadius: 22, padding: 16)
+            .accessibilityElement(children: .ignore)
+            .accessibilityLabel("Aging Pace")
+            .accessibilityValue(String(format: "%.2f times chronological baseline, %@, %d day baseline", paceMultiplier, directionLabel, healthspan.daysAnalyzed))
 
             if !healthspan.pillars.isEmpty {
                 VStack(alignment: .leading, spacing: 8) {
@@ -380,11 +443,11 @@ struct TrendsView: View {
 
     private func bodyMetricColor(_ id: String) -> Color {
         switch id {
-        case "weight": BulkheadPalette.gaugeEmerald
-        case "leanMass": .teal
-        case "bodyFat": .blue
-        case "waist": .indigo
-        default: .cyan
+        case "weight": BallastTheme.seafoam(for: scheme)
+        case "leanMass": BallastTheme.steelBlue(for: scheme)
+        case "bodyFat": BallastTheme.brass(for: scheme)
+        case "waist": BallastTheme.coral(for: scheme)
+        default: BallastTheme.seafoam(for: scheme)
         }
     }
 
@@ -524,9 +587,9 @@ struct TrendsView: View {
     }
 
     private func paceColor(_ pace: Double) -> Color {
-        if pace <= -0.25 { return BallastInk.emerald(for: scheme) }
-        if pace >= 0.25 { return BallastInk.amber(for: scheme) }
-        return .secondary
+        if pace <= -0.25 { return BallastTheme.seafoam(for: scheme) }
+        if pace >= 0.25 { return BallastTheme.coral(for: scheme) }
+        return BallastTheme.brass(for: scheme)
     }
 
     private func pillarDisplayName(_ raw: String) -> String {

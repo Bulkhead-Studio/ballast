@@ -36,6 +36,7 @@ struct MetricTrendsSheet: View {
 
     let initialMetric: ChartMetric
     let isEmbeddedTab: Bool
+    let hideNavigationChrome: Bool
     var externalMetricSelection: Binding<ChartMetric>?
     var onOpenSettings: (() -> Void)?
     var close: (() -> Void)?
@@ -97,12 +98,14 @@ struct MetricTrendsSheet: View {
     init(
         initialMetric: ChartMetric = .weight,
         isEmbeddedTab: Bool = false,
+        hideNavigationChrome: Bool = false,
         externalMetricSelection: Binding<ChartMetric>? = nil,
         onOpenSettings: (() -> Void)? = nil,
         close: (() -> Void)? = nil
     ) {
         self.initialMetric = initialMetric
         self.isEmbeddedTab = isEmbeddedTab
+        self.hideNavigationChrome = hideNavigationChrome
         self.externalMetricSelection = externalMetricSelection
         self.onOpenSettings = onOpenSettings
         self.close = close
@@ -461,22 +464,14 @@ struct MetricTrendsSheet: View {
     // MARK: - Ambient Backdrop (Zero-Blur RadialGradients for 120 Hz Scroll Compositing)
 
     private var ambientCanvas: some View {
-        let topGlow = trendTint.opacity(colorScheme == .dark ? 0.16 : 0.11)
-        let bottomGlow = Color.indigo.opacity(colorScheme == .dark ? 0.12 : 0.07)
+        let topGlow = trendTint.opacity(colorScheme == .dark ? 0.12 : 0.08)
 
         return ZStack {
-            canvasBackground
+            BallastTheme.canvas(for: colorScheme)
 
             RadialGradient(
-                colors: [topGlow, topGlow.opacity(0.32), .clear],
+                colors: [topGlow, topGlow.opacity(0.22), .clear],
                 center: UnitPoint(x: 0.72, y: 0.16),
-                startRadius: 10,
-                endRadius: 260
-            )
-
-            RadialGradient(
-                colors: [bottomGlow, bottomGlow.opacity(0.28), .clear],
-                center: UnitPoint(x: 0.22, y: 0.78),
                 startRadius: 10,
                 endRadius: 240
             )
@@ -521,26 +516,28 @@ struct MetricTrendsSheet: View {
                     .glassEffectID("trends-goal", in: glassNS)
                     .accessibilityLabel(engine.weightGoal.isEnabled ? "Edit Weight Goal" : "Set Weight Goal")
 
-                    Button {
-                        showLogSheet = true
-                    } label: {
-                        Image(systemName: "plus")
-                            .font(.system(size: 15, weight: .semibold))
-                            .frame(width: 36, height: 36)
-                    }
-                    .buttonStyle(.glass)
-                    .glassEffectID("trends-add", in: glassNS)
-                    .accessibilityLabel("Log \(selectedMetric.fullTitle)")
-
-                    if let onOpenSettings {
-                        Button(action: onOpenSettings) {
-                            Image(systemName: "slider.horizontal.3")
-                                .font(.system(size: 14.5, weight: .semibold))
+                    if !hideNavigationChrome {
+                        Button {
+                            showLogSheet = true
+                        } label: {
+                            Image(systemName: "plus")
+                                .font(.system(size: 15, weight: .semibold))
                                 .frame(width: 36, height: 36)
                         }
                         .buttonStyle(.glass)
-                        .glassEffectID("trends-settings", in: glassNS)
-                        .accessibilityLabel("Settings")
+                        .glassEffectID("trends-add", in: glassNS)
+                        .accessibilityLabel("Log \(selectedMetric.fullTitle)")
+
+                        if let onOpenSettings {
+                            Button(action: onOpenSettings) {
+                                Image(systemName: "slider.horizontal.3")
+                                    .font(.system(size: 14.5, weight: .semibold))
+                                    .frame(width: 36, height: 36)
+                            }
+                            .buttonStyle(.glass)
+                            .glassEffectID("trends-settings", in: glassNS)
+                            .accessibilityLabel("Settings")
+                        }
                     }
                 } else {
                     Button {

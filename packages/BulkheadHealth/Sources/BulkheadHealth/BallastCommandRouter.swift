@@ -526,13 +526,38 @@ public struct BallastCommandRouter: Sendable {
         return UnifiedWorkout(health: health, entry: entry, supplement: supplement, library: resolvedCalendar.strengthLibrary)
     }
 
+    public func hevyState() throws -> HevySyncState? {
+        try store.loadHevyState()
+    }
+
+    public func hevyWorkouts(since: Date? = nil, limit: Int? = nil) throws -> [HevyWorkoutRecord] {
+        try store.loadHevyWorkouts(since: since, limit: limit)
+    }
+
+    public func hevyWorkout(id: String) throws -> HevyWorkoutRecord? {
+        try store.loadHevyWorkout(id: id)
+    }
+
+    public func hevyWorkout(linkedHealthWorkoutID: UUID) throws -> HevyWorkoutRecord? {
+        try store.loadHevyWorkout(linkedHealthWorkoutID: linkedHealthWorkoutID)
+    }
+
     public func weeklyMuscleVolume(
         fromDay: String,
         throughDay: String,
         programID: UUID? = nil
     ) throws -> WeeklyMuscleVolumeReport {
         let calendar = try trainingCalendar()
-        return MuscleVolumeEngine.weeklyVolume(calendar: calendar, fromDay: fromDay, throughDay: throughDay, programID: programID)
+        let hevyWorkouts = (try? store.loadHevyWorkouts(since: nil, limit: nil)) ?? []
+        let hevyTemplates = (try? store.loadHevyState())?.templatesByID ?? [:]
+        return MuscleVolumeEngine.weeklyVolume(
+            calendar: calendar,
+            hevyWorkouts: hevyWorkouts,
+            hevyTemplates: hevyTemplates,
+            fromDay: fromDay,
+            throughDay: throughDay,
+            programID: programID
+        )
     }
 
     public func dailySummaries(days: Int? = 7, exactDay: String? = nil) throws -> [DailyHealthSummary] {

@@ -237,3 +237,72 @@ private func callTool(_ server: BallastMCPServer, name: String, args: ToolFields
     let restrictedObj = try #require(restrictedStatus.result?.objectValue?["structuredContent"]?.objectValue)
     #expect(restrictedObj["workoutsOnDisk"] == .int(strengthOnly.count))
 }
+
+@Test func mcpExposesSyncedHevySetsAndMuscleVolumeUnderStrengthGrant() async throws {
+    let dir = FileManager.default.temporaryDirectory.appendingPathComponent("ballast-mcp-hevy-\(UUID().uuidString)")
+    defer { try? FileManager.default.removeItem(at: dir) }
+
+    let store = CoordinatedContainerFileStore(rootURL: dir)
+    let router = BallastCommandRouter(store: store)
+    _ = try router.updateConfig(.init(strengthScope: true, features: .init(recovery: true, strength: true, running: true)))
+
+    let hkID = UUID()
+    let start = BulkheadHealthCodec.parseISO8601("2026-12-14T13:00:00Z")!
+    let end = BulkheadHealthCodec.parseISO8601("2026-12-14T13:50:00Z")!
+    try store.saveWorkout(WorkoutDeltaRecord(
+        externalUUID: hkID,
+        activityType: "strength_training",
+        start: start,
+        end: end,
+        durationSeconds: 3000,
+        sourceName: "Hevy"
+    ))
+    try store.saveHevyWorkout(HevyWorkoutRecord(
+        id: "hevy-1",
+        title: "Upper Bench",
+        startTime: start,
+        endTime: end,
+        exercises: [
+            HevyLoggedExercise(
+                index: 0,
+                title: "Bench Press (Barbell)",
+                exerciseTemplateId: "tpl-bench",
+                sets: [
+                    HevyLoggedSet(index: 0, type: .warmup, weightKg: 40, reps: 8),
+                    HevyLoggedSet(index: 1, type: .normal, weightKg: 90, reps: 6, rpe: 8.0),
+                    HevyLoggedSet(index: 2, type: .normal, weightKg: 90, reps: 6, rpe: 8.5)
+                ]
+            )
+        ],
+        linkedHealthWorkoutID: hkID
+    ))
+
+    // Coach with strengthRead sees hevy_workout on get_workouts and Hevy sets + muscle_volume on get_strength_context.
+    _ = try await grantAccess(store, agentID: "coach", capabilities: [.workoutsRead, .strengthRead, .trainingRead])
+    let coach = BallastMCPServer(store: store, agentID: "coach")
+
+    let workoutResp = try await callTool(coach, name: "get_workouts", args: ["execution_id": .string(hkID.uuidString)])
+    let workoutItems = try #require(workoutResp.result?.objectValue?["structuredContent"]?.objectValue?["items"]?.arrayValue)
+    let firstWorkout = try #require(workoutItems.first?.objectValue)
+    let attachedHevy = try #require(firstWorkout["hevy_workout"]?.objectValue)
+    #expect(attachedHevy["id"] == .string("hevy-1"))
+
+    let strengthResp = try await callTool(coach, name: "get_strength_context", args: [
+        "execution_id": .string(hkID.uuidString),
+        "from_day": .string("2026-12-14"),
+        "through_day": .string("2026-12-14")
+    ])
+    let strengthObj = try #require(strengthResp.result?.objectValue?["structuredContent"]?.objectValue)
+    let history = try #require(strengthObj["history"]?.arrayValue)
+    #expect(history.count == 3)
+    #expect(history.first?.objectValue?["source"] == .string("hevy"))
+    let volume = try #require(strengthObj["muscle_volume"]?.objectValue)
+    #expect(volume["total_performed_sets"] == .int(2))
+
+    // Agent WITHOUT strengthRead must NOT receive hevy_workout on get_workouts.
+    _ = try await grantAccess(store, agentID: "cardio-only", capabilities: [.workoutsRead])
+    let cardioAgent = BallastMCPServer(store: store, agentID: "cardio-only")
+    let restrictedResp = try await callTool(cardioAgent, name: "get_workouts", args: ["execution_id": .string(hkID.uuidString)])
+    let restrictedItems = try #require(restrictedResp.result?.objectValue?["structuredContent"]?.objectValue?["items"]?.arrayValue)
+    #expect(restrictedItems.first?.objectValue?["hevy_workout"] == nil)
+}

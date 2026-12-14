@@ -21,7 +21,6 @@ struct NutritionDialView: View {
     @Environment(\.scenePhase) private var scenePhase
     @Environment(\.colorScheme) private var colorScheme
     @Environment(HealthKitService.self) private var healthKit
-    @Namespace private var chromeNS
 
     @Query private var allLogs: [DailyLog]
     @Query private var goalsArray: [UserGoals]
@@ -132,56 +131,103 @@ struct NutritionDialView: View {
     }
 
     var body: some View {
-        ZStack {
-            ambientCanvas
-                .ignoresSafeArea()
+        NavigationStack {
+            ZStack {
+                ambientCanvas
+                    .ignoresSafeArea()
 
-            VStack(spacing: 0) {
-                topChrome
-                    .padding(.horizontal, 18)
-                    .padding(.top, 8)
+                VStack(spacing: 0) {
+                    if NutritionRuntime.shared.syncIssue {
+                        Button("Couldn’t update nutrition. Retry") { NutritionRuntime.reconcile() }
+                            .font(.footnote)
+                            .padding(.top, 4)
+                    }
 
-                if NutritionRuntime.shared.syncIssue {
-                    Button("Couldn’t update nutrition. Retry") { NutritionRuntime.reconcile() }
-                        .font(.footnote)
-                }
+                    Spacer(minLength: 14)
 
-                Spacer(minLength: 16)
-
-                HeroTelemetryDial(
-                    currentCalories: currentCalories,
-                    targetCalories: targetCalories,
-                    metrics: ringMetrics,
-                    statusTint: statusTint
-                )
-
-                macroTelemetryRow
-                    .padding(.top, 22)
-                    .padding(.horizontal, 18)
-
-                if hasExtrasOrBanner {
-                    extrasAndStatusRibbon
-                        .padding(.top, 14)
-                        .padding(.horizontal, 20)
-                }
-
-                Spacer(minLength: 20)
-
-                latestEntryBar
-                    .padding(.horizontal, 18)
-                    .padding(.bottom, 14)
-
-                if canTrackSelectedDate {
-                    TodayActionDockView(
-                        increment: increment,
-                        proteinCurrent: currentLog?.proteinPoints ?? 0,
-                        carbCurrent: currentLog?.carbPoints ?? 0,
-                        fatCurrent: currentLog?.fatPoints ?? 0,
-                        onAddMacro: { category, delta in
-                            addPoints(delta, to: category)
-                        },
-                        onCustom: { showCustomDial = true }
+                    HeroTelemetryDial(
+                        currentCalories: currentCalories,
+                        targetCalories: targetCalories,
+                        metrics: ringMetrics,
+                        statusTint: statusTint
                     )
+
+                    macroTelemetryRow
+                        .padding(.top, 22)
+                        .padding(.horizontal, 18)
+
+                    if hasExtrasOrBanner {
+                        extrasAndStatusRibbon
+                            .padding(.top, 14)
+                            .padding(.horizontal, 20)
+                    }
+
+                    Spacer(minLength: 18)
+
+                    latestEntryBar
+                        .padding(.horizontal, 18)
+                        .padding(.bottom, 14)
+
+                    if canTrackSelectedDate {
+                        TodayActionDockView(
+                            increment: increment,
+                            proteinCurrent: currentLog?.proteinPoints ?? 0,
+                            carbCurrent: currentLog?.carbPoints ?? 0,
+                            fatCurrent: currentLog?.fatPoints ?? 0,
+                            onAddMacro: { category, delta in
+                                addPoints(delta, to: category)
+                            },
+                            onCustom: { showCustomDial = true }
+                        )
+                    }
+                }
+            }
+            .navigationTitle("Nutrition")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .principal) {
+                    Button {
+                        showDatePicker = true
+                    } label: {
+                        HStack(spacing: 6) {
+                            Circle()
+                                .fill(healthKit.nutritionPermissionStatus == .authorized ? BallastTheme.seafoam(for: colorScheme) : statusTint)
+                                .frame(width: 7, height: 7)
+                            Text("Nutrition · \(formattedDateLabel)")
+                                .font(.subheadline.weight(.semibold))
+                                .foregroundStyle(.primary)
+                            if let badge = dayTypeBadge {
+                                Text(badge).font(.caption)
+                            }
+                            Image(systemName: "chevron.down")
+                                .font(.caption2.bold())
+                                .foregroundStyle(.secondary)
+                        }
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityLabel("Nutrition date \(formattedDateLabel)")
+                }
+
+                ToolbarItemGroup(placement: .topBarTrailing) {
+                    Button("History", systemImage: "clock.arrow.circlepath") {
+                        showHistory = true
+                    }
+                    .accessibilityLabel("Nutrition History")
+
+                    Menu("Nutrition Options", systemImage: "ellipsis.circle") {
+                        Button("Trends", systemImage: "chart.line.uptrend.xyaxis") { showTrends = true }
+                        Button("Portion Guide & Meals", systemImage: "book.pages") { showGuide = true }
+                        Button("Nutrition Targets", systemImage: "slider.horizontal.3") { showSettings = true }
+                    }
+
+                    Button("Settings", systemImage: "gearshape") {
+                        if let openAppSettings {
+                            openAppSettings()
+                        } else {
+                            showSettings = true
+                        }
+                    }
+                    .accessibilityLabel("Settings")
                 }
             }
         }
@@ -304,108 +350,27 @@ struct NutritionDialView: View {
         .sensoryFeedback(.selection, trigger: macroUnitTick)
     }
 
-    // MARK: - Ambient Naval Metal Refraction Backdrop
+    // MARK: - Precision Marine Instrument Backdrop
 
     private var ambientCanvas: some View {
         ZStack {
-            (colorScheme == .dark
-                ? Color(red: 0.04, green: 0.05, blue: 0.08)
-                : Color(red: 0.95, green: 0.97, blue: 0.99))
+            BallastTheme.canvas(for: colorScheme)
 
-            Circle()
-                .fill(statusTint.opacity(colorScheme == .dark ? 0.26 : 0.18))
-                .frame(width: 340, height: 340)
-                .blur(radius: 96)
-                .offset(x: -95, y: -200)
+            RadialGradient(
+                colors: [statusTint.opacity(colorScheme == .dark ? 0.14 : 0.08), .clear],
+                center: UnitPoint(x: 0.25, y: 0.18),
+                startRadius: 10,
+                endRadius: 260
+            )
 
-            Circle()
-                .fill(PointCategory.protein.color.opacity(colorScheme == .dark ? 0.18 : 0.12))
-                .frame(width: 300, height: 300)
-                .blur(radius: 104)
-                .offset(x: 115, y: 195)
+            RadialGradient(
+                colors: [BallastTheme.steelBlue(for: colorScheme).opacity(colorScheme == .dark ? 0.10 : 0.06), .clear],
+                center: UnitPoint(x: 0.80, y: 0.80),
+                startRadius: 10,
+                endRadius: 240
+            )
         }
-        .animation(.easeInOut(duration: 0.75), value: statusTint)
-    }
-
-    // MARK: - Top Floating Liquid Glass Chrome
-
-    private var topChrome: some View {
-        GlassEffectContainer(spacing: 10) {
-            HStack(spacing: 10) {
-                Button {
-                    showDatePicker = true
-                } label: {
-                    HStack(spacing: 7) {
-                        Circle()
-                            .fill(healthKit.nutritionPermissionStatus == .authorized ? BulkheadPalette.gaugeEmerald : statusTint)
-                            .frame(width: 7, height: 7)
-
-                        Text(formattedDateLabel)
-                            .font(.system(size: 13.5, weight: .semibold, design: .rounded))
-                            .foregroundStyle(.primary)
-
-                        if let badge = dayTypeBadge {
-                            Text(badge)
-                                .font(.caption)
-                        }
-
-                        Image(systemName: "chevron.down")
-                            .font(.system(size: 10, weight: .bold))
-                            .foregroundStyle(.secondary)
-                    }
-                    .padding(.horizontal, 14)
-                    .padding(.vertical, 9)
-                    .glassEffect(.regular.tint(statusTint.opacity(0.10)).interactive(), in: .capsule)
-                }
-                .buttonStyle(.plain)
-                .glassEffectID("datePill", in: chromeNS)
-
-                Spacer()
-
-                Button {
-                    showTrends = true
-                } label: {
-                    Image(systemName: "chart.line.uptrend.xyaxis")
-                        .font(.system(size: 15, weight: .semibold))
-                        .frame(width: 24, height: 24)
-                }
-                .buttonStyle(.glass)
-                .buttonBorderShape(.circle)
-                .glassEffectID("trends", in: chromeNS)
-                .accessibilityLabel("Trends")
-
-                Button {
-                    showGuide = true
-                } label: {
-                    Image(systemName: "book.pages")
-                        .font(.system(size: 15, weight: .semibold))
-                        .frame(width: 24, height: 24)
-                }
-                .buttonStyle(.glass)
-                .buttonBorderShape(.circle)
-                .glassEffectID("guide", in: chromeNS)
-                .accessibilityLabel("Portion Guide & Meals")
-
-                Button {
-                    showSettings = true
-                } label: {
-                    Image(systemName: "slider.horizontal.3")
-                        .font(.system(size: 15, weight: .semibold))
-                        .frame(width: 24, height: 24)
-                }
-                .buttonStyle(.glass)
-                .buttonBorderShape(.circle)
-                .glassEffectID("settings", in: chromeNS)
-                .accessibilityLabel("Nutrition settings")
-
-                if let openAppSettings {
-                    Button("Ballast settings", systemImage: "gearshape", action: openAppSettings)
-                        .labelStyle(.iconOnly)
-                        .buttonStyle(.glass)
-                        .buttonBorderShape(.circle)
-                }
-            }
-        }
+        .animation(.easeInOut(duration: 0.6), value: statusTint)
     }
 
     // MARK: - Shared BulkheadUI Liquid Glass Macro Telemetry Deck

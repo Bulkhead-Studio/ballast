@@ -35,7 +35,7 @@ struct TodayCockpitView: View {
                 }
             }
             .navigationTitle("Today")
-            .background(Color(uiColor: .systemGroupedBackground))
+            .background(BallastTheme.canvas(for: scheme))
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
                 ToolbarItem(placement: .principal) {
@@ -45,15 +45,14 @@ struct TodayCockpitView: View {
                             .font(.caption).foregroundStyle(.secondary)
                     }
                 }
-                ToolbarItem(placement: .topBarLeading) {
+                ToolbarItemGroup(placement: .topBarTrailing) {
                     Button("Sync Apple Health", systemImage: "arrow.clockwise") {
                         Task { await state.retryHealth() }
                     }
                     .symbolEffect(.rotate, isActive: state.isSyncing)
                     .disabled(state.isSyncing || state.healthSetup == nil)
-                }
-                ToolbarItem(placement: .topBarTrailing) {
-                    Button("Settings", systemImage: "gearshape") { state.sheet = .settings }
+
+                    Button("Settings", systemImage: "gearshape") { state.openSettings() }
                 }
             }
             .sensoryFeedback(.success, trigger: state.syncFeedbackTick)
@@ -115,8 +114,8 @@ struct TodayCockpitView: View {
 
                     if (state.hrvHistory.last ?? nil) != nil || (state.restingHistory.last ?? nil) != nil {
                         adaptiveRow {
-                            vitalTile("Resting HRV", unit: "ms", values: state.hrvHistory, color: .teal, icon: "waveform.path.ecg")
-                            vitalTile("Resting HR", unit: "bpm", values: state.restingHistory, color: .pink, icon: "heart.fill")
+                            vitalTile("Resting HRV", unit: "ms", values: state.hrvHistory, color: BallastTheme.seafoam(for: scheme), icon: "waveform.path.ecg")
+                            vitalTile("Resting HR", unit: "bpm", values: state.restingHistory, color: BallastTheme.coral(for: scheme), icon: "heart.fill")
                         }
                     }
 
@@ -150,12 +149,12 @@ struct TodayCockpitView: View {
         let minutes = Int(((sleep?.totalHours ?? 0) * 60).rounded())
         return adaptiveRow {
             score(.sleep, "Sleep", icon: "moon.fill", sleep == nil ? "—" : "\(minutes / 60)h \(minutes % 60)m",
-                  cue: sleep.map { "\($0.score)% score" } ?? "No reading", color: .indigo)
+                  cue: sleep.map { "\($0.score)% score" } ?? "No reading", color: BallastTheme.steelBlue(for: scheme))
             score(.strain, "Strain", icon: "flame.fill", String(format: "%.1f", strain.whoopScale),
                   cue: String(format: "Aim %.1f–%.1f", strain.targetRange.minWhoopScale, strain.targetRange.maxWhoopScale),
-                  color: .orange)
+                  color: BallastTheme.brass(for: scheme))
             score(.strain, "Energy", icon: "bolt.fill", "\(energy.currentLevel)%",
-                  cue: cockpit.recovery == nil && sleep == nil ? "Estimated" : energy.stateLabel, color: BulkheadPalette.gaugeEmerald)
+                  cue: cockpit.recovery == nil && sleep == nil ? "Estimated" : energy.stateLabel, color: BallastTheme.seafoam(for: scheme))
         }
     }
 
@@ -182,37 +181,62 @@ struct TodayCockpitView: View {
 
     private var upNextCard: some View {
         let nextSession = state.trainingSchedule.first { $0.isUpcoming(at: .now) }
-        return Button {
-            state.trainingFocus = nextSession?.slot
-            state.selectedTab = .train
-        } label: {
-            HStack(spacing: 12) {
-                if let next = nextSession, let date = next.id.minute {
-                    Image(systemName: trainingIcon(for: next.activity))
-                        .font(.title3.weight(.semibold))
-                        .foregroundStyle(BulkheadPalette.gaugeEmerald)
-                        .frame(width: 44, height: 44)
-                        .background(BulkheadPalette.gaugeEmerald.opacity(0.14), in: .circle)
-                    VStack(alignment: .leading, spacing: 2) {
-                        Text(next.title).font(.headline).foregroundStyle(.primary)
-                        Text("Up next · \(date.formatted(date: .abbreviated, time: next.slot?.time == nil ? .omitted : .shortened))")
-                            .font(.caption).foregroundStyle(.secondary)
+        let seafoam = BallastTheme.seafoam(for: scheme)
+        let hevyURL = nextSession?.slot.flatMap { $0.isStrength ? state.hevyRoutineURL(for: $0.id) : nil }
+        return HStack(spacing: 12) {
+            Button {
+                state.trainingFocus = nextSession?.slot
+                state.selectedTab = .train
+            } label: {
+                HStack(spacing: 12) {
+                    if let next = nextSession, let date = next.id.minute {
+                        Image(systemName: trainingIcon(for: next.activity))
+                            .font(.title3.weight(.semibold))
+                            .foregroundStyle(seafoam)
+                            .frame(width: 44, height: 44)
+                            .background(seafoam.opacity(0.14), in: .circle)
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text(next.title).font(.headline).foregroundStyle(.primary).lineLimit(1)
+                            let timeLabel = date.formatted(date: .abbreviated, time: next.slot?.time == nil ? .omitted : .shortened)
+                            let targetBadge: String = if next.slot?.isStrength == true {
+                                hevyURL != nil ? " · Hevy Ready" : ""
+                            } else if next.scheduledOnWatch {
+                                " · On Watch"
+                            } else {
+                                ""
+                            }
+                            Text("Up next · \(timeLabel)\(targetBadge)")
+                                .font(.caption).foregroundStyle(.secondary).lineLimit(1)
+                        }
+                    } else {
+                        Image(systemName: "figure.strengthtraining.traditional")
+                            .font(.title3.weight(.semibold))
+                            .foregroundStyle(seafoam)
+                            .frame(width: 44, height: 44)
+                            .background(seafoam.opacity(0.14), in: .circle)
+                        Text("Open Train").font(.headline).foregroundStyle(.primary)
                     }
-                } else {
-                    Image(systemName: "figure.strengthtraining.traditional")
-                        .font(.title3.weight(.semibold))
-                        .foregroundStyle(BulkheadPalette.gaugeEmerald)
-                        .frame(width: 44, height: 44)
-                        .background(BulkheadPalette.gaugeEmerald.opacity(0.14), in: .circle)
-                    Text("Open Train").font(.headline).foregroundStyle(.primary)
+                    Spacer(minLength: 4)
                 }
-                Spacer()
+                .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+
+            if let hevyURL {
+                Link(destination: hevyURL) {
+                    Label("Hevy", systemImage: "arrow.up.right")
+                        .font(.caption.weight(.bold))
+                        .foregroundStyle(.white)
+                        .padding(.horizontal, 12)
+                        .padding(.vertical, 7)
+                        .background(seafoam, in: Capsule())
+                }
+                .accessibilityLabel("Open routine in Hevy")
+            } else {
                 chevron
             }
-            .contentShape(Rectangle())
-            .ballastCard(cornerRadius: 20, padding: 14)
         }
-        .buttonStyle(.plain)
+        .ballastCard(cornerRadius: 20, padding: 14)
         .accessibilityHint("Opens your schedule and workout history in Train")
     }
 
@@ -494,10 +518,10 @@ struct TodayCockpitView: View {
 
     private func timelineColor(_ kind: TimelineEntry.Kind) -> Color {
         switch kind {
-        case .sleep: .indigo
-        case .workout: BulkheadPalette.marineBrass
-        case .weighIn: BulkheadPalette.gaugeEmerald
-        case .nutrition: .orange
+        case .sleep: BallastTheme.steelBlue(for: scheme)
+        case .workout: BallastTheme.brass(for: scheme)
+        case .weighIn: BallastTheme.seafoam(for: scheme)
+        case .nutrition: BallastTheme.coral(for: scheme)
         case .journal: .secondary
         }
     }

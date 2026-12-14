@@ -436,7 +436,7 @@ def check_feature_closure(root: Path) -> tuple[str, str]:
         if project["packages"] != packages:
             raise ValueError("Use only local Ballast packages")
         targets = project["targets"]
-        if set(targets) != {"Ballast", "BallastWatch", "BallastTests", "BallastUITests", "NutritionWidget"}:
+        if set(targets) != {"Ballast", "BallastTests", "BallastUITests", "NutritionWidget"}:
             raise ValueError("Unexpected Ballast target")
         expected = [
             {"package": "BulkheadCore", "product": "BulkheadCore"},
@@ -444,7 +444,7 @@ def check_feature_closure(root: Path) -> tuple[str, str]:
             {"package": "BulkheadUI", "product": "BulkheadUI"},
             {"package": "BulkheadHealth", "product": "BulkheadHealth"},
             {"package": "BallastMCP", "product": "BallastMCPCore"},
-            {"target": "NutritionWidget", "embed": True}, {"target": "BallastWatch", "embed": True}
+            {"target": "NutritionWidget", "embed": True}
         ]
         deps = targets["Ballast"]["dependencies"]
         if len(deps) != len(expected) or any(dep not in deps for dep in expected):
@@ -455,7 +455,7 @@ def check_feature_closure(root: Path) -> tuple[str, str]:
             raise ValueError("Unexpected linking or scripts")
         if targets["Ballast"]["settings"]["base"]["CODE_SIGN_ENTITLEMENTS"] != "Ballast.entitlements":
             raise ValueError("Unexpected project entitlements")
-        for name in ("Nutrition", "Scale", "Shared", "Sources"):
+        for name in ("Nutrition", "Scale", "Sources"):
             if {"path": name} not in targets["Ballast"]["sources"]:
                 raise ValueError(f"Missing {name} source root")
         if any((app / "Resources").rglob("*.swift")):

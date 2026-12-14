@@ -182,159 +182,88 @@ import BulkheadHealth
     #expect(state.trendsReport?.daysRequested == 60)
 }
 
-@MainActor @Test func liftTableKeepsSlotStableIdentityAndRenumbersWorkingSetsAroundWarmups() async throws {
+@MainActor @Test func trainSessionMergesBackoffPrescriptionAndBuildsCardioWorkoutKitPlan() async throws {
     let directory = FileManager.default.temporaryDirectory.appending(path: UUID().uuidString)
     defer { try? FileManager.default.removeItem(at: directory) }
     let state = BallastAppState(resolved: (directory, false))
-    var squat = try #require(StrengthLibrary().variant("squat.back")?.prescription())
-    squat.sets = 3
-    squat.load = 100
-    let slot = TrainingSlot(day: "2026-12-13", title: "Legs", activity: "strength_training", exercises: [squat])
-    try await state.saveTraining([.put(slot)], baseRevision: state.training.revision)
-    try await state.performLift(.init(sessionID: slot.id, revision: state.training.revision, action: .start))
-    let firstTarget = try #require(state.training.entries.first(where: { $0.id == slot.id })?.lift?.remaining.first)
-    try await state.performLift(.init(sessionID: slot.id, revision: state.training.revision, action: .setKind(firstTarget.id, .warmup)))
 
-    let beforeLog = try #require(state.training.entries.first(where: { $0.id == slot.id })?.lift)
-    let blocksBefore = LiftBlock.make(beforeLog, remaining: beforeLog.remaining)
-    let linesBefore = try #require(blocksBefore.first?.lines)
-    #expect(linesBefore.map(\.setKind) == [.warmup, .normal, .normal])
-    #expect(linesBefore[1].displayNumber == 1)
-    #expect(linesBefore[2].displayNumber == 2)
-    let firstAnchorBefore = linesBefore[0].id
+    var benchTop = try #require(StrengthLibrary().variant("bench.bar")?.prescription())
+    benchTop.sets = 3
+    benchTop.load = 90
+    benchTop.warmups = [StrengthWarmup(count: 8, load: 20), StrengthWarmup(count: 5, load: 60)]
+    var benchBackoff = try #require(StrengthLibrary().variant("bench.bar")?.prescription())
+    benchBackoff.sets = 1
+    benchBackoff.minReps = 10
+    benchBackoff.maxReps = 10
+    benchBackoff.load = 60
 
-    // Logging the warmup set keeps the exact same SwiftUI slot identity (zero row teardown/flash).
-    try await state.performLift(.init(sessionID: slot.id, revision: state.training.revision, action: .recordSet(firstTarget.id, .init(segments: [.init(load: 60, count: 8)], kind: .warmup))))
-    let afterLog = try #require(state.training.entries.first(where: { $0.id == slot.id })?.lift)
-    let blocksAfter = LiftBlock.make(afterLog, remaining: afterLog.remaining)
-    let linesAfter = try #require(blocksAfter.first?.lines)
-    #expect(linesAfter[0].id == firstAnchorBefore)
-    #expect(linesAfter[0].title == "Warm-up 1")
-    #expect(linesAfter[1].displayNumber == 1)
-    #expect(linesAfter[2].displayNumber == 2)
+    let strengthSlot = TrainingSlot(
+        day: "2026-12-14",
+        title: "U2 — Bench",
+        activity: "strength_training",
+        exercises: [benchTop, benchBackoff]
+    )
+    let merged = MergedStrengthExercise.group(strengthSlot.exercises)
+    #expect(merged.count == 1)
+    #expect(merged[0].totalWorkingSets == 4)
+    #expect(merged[0].blocks.count == 2)
+    #expect(merged[0].blocks[1].isBackoff == true)
+    #expect(strengthSlot.trainSummary == "1 exercise")
 
-    // Marking a second set as warm-up produces sequential warm-up ordinals ("Warm-up 2") matching display(for:).
-    let secondTarget = try #require(afterLog.remaining.first)
-    try await state.performLift(.init(sessionID: slot.id, revision: state.training.revision, action: .setKind(secondTarget.id, .warmup)))
-    let twoWarmups = try #require(state.training.entries.first(where: { $0.id == slot.id })?.lift)
-    let linesTwo = try #require(LiftBlock.make(twoWarmups, remaining: twoWarmups.remaining).first?.lines)
-    #expect(linesTwo[0].title == "Warm-up 1")
-    #expect(linesTwo[1].title == "Warm-up 2")
-    #expect(linesTwo[2].title == "Set 1")
+    let runSlot = TrainingSlot(
+        day: "2026-12-14",
+        time: "07:30",
+        title: "Zone 2 Run",
+        activity: "running",
+        kind: .singleGoal,
+        goal: PlannedWorkoutStep(goalKind: .timeSeconds, goalValue: 2400)
+    )
+    #expect(state.workoutPlan(for: runSlot) != nil)
+    #expect(state.workoutPlan(for: strengthSlot) == nil)
 }
 
-@MainActor @Test func phoneLiveLiftAndMirrorPacketRoundTripForWatchCompanion() async throws {
+@MainActor @Test func hevyCachedWorkoutsFeedWeeklyMuscleVolumeAndCleanHistoryDelete() async throws {
     let directory = FileManager.default.temporaryDirectory.appending(path: UUID().uuidString)
     defer { try? FileManager.default.removeItem(at: directory) }
+    let store = CoordinatedContainerFileStore(rootURL: directory)
+
+    let now = Date()
+    let hkID = UUID()
+    try store.saveWorkout(WorkoutDeltaRecord(
+        externalUUID: hkID,
+        activityType: "strength_training",
+        start: now.addingTimeInterval(-3600),
+        end: now.addingTimeInterval(-600),
+        durationSeconds: 3000,
+        sourceName: "Hevy"
+    ))
+    try store.saveHevyWorkout(HevyWorkoutRecord(
+        id: "hevy-ui-1",
+        title: "Upper Bench",
+        startTime: now.addingTimeInterval(-3600),
+        endTime: now.addingTimeInterval(-600),
+        exercises: [
+            HevyLoggedExercise(
+                index: 0,
+                title: "Bench Press (Barbell)",
+                exerciseTemplateId: "tpl-bench",
+                sets: [
+                    HevyLoggedSet(index: 0, type: .warmup, weightKg: 40, reps: 8),
+                    HevyLoggedSet(index: 1, type: .normal, weightKg: 90, reps: 6, rpe: 8.0),
+                    HevyLoggedSet(index: 2, type: .normal, weightKg: 90, reps: 6, rpe: 8.5)
+                ]
+            )
+        ],
+        linkedHealthWorkoutID: hkID
+    ))
+
     let state = BallastAppState(resolved: (directory, false))
-    var deadlift = try #require(StrengthLibrary().variant("hinge.deadlift")?.prescription())
-    deadlift.sets = 2
-    deadlift.load = 120
-    deadlift.restSeconds = 90
-    let slot = TrainingSlot(day: "2026-12-13", title: "L1 — Deadlift", activity: "strength_training", exercises: [deadlift])
-    try await state.saveTraining([.put(slot)], baseRevision: state.training.revision)
-    try await state.performLift(.init(sessionID: slot.id, revision: state.training.revision, action: .startWithHealth))
-    let nextTarget = try #require(state.training.entries.first(where: { $0.id == slot.id })?.lift?.remaining.first)
-    try await state.performLift(.init(sessionID: slot.id, revision: state.training.revision, action: .setKind(nextTarget.id, .failure)))
+    await state.loadCachedHevyData()
+    #expect(state.hevyWorkouts.count == 1)
+    #expect(state.hevyWorkout(forHealthID: hkID)?.id == "hevy-ui-1")
+    #expect(state.weeklyMuscleVolume(days: 7).totalPerformedSets == 2)
 
-    let entry = try #require(state.training.entries.first(where: { $0.id == slot.id }))
-    let live = try #require(PhoneLiveLift.make(from: entry, library: state.training.strengthLibrary))
-    #expect(live.title == "L1 — Deadlift")
-    #expect(live.recordsHealth)
-    #expect(live.loggedSets == 0 && live.totalSets == 2)
-    #expect(live.setKind == .failure)
-    #expect(live.targetID == nextTarget.id)
-    #expect(live.load == 120)
-    #expect(live.isBarbell == true)
-    #expect(live.isLoaded == true)
-    #expect(live.exerciseSetIndex == 1 && live.exerciseSetTotal == 2)
-
-    let encoded = try JSONEncoder().encode(LiftMirrorPacket.snapshot(live))
-    let decoded = try JSONDecoder().decode(LiftMirrorPacket.self, from: encoded)
-    #expect(decoded == .snapshot(live))
-
-    // Idempotent Watch command packets and bounded endedCompanions round-trip cleanly.
-    let commandID = UUID()
-    let logPacket = LiftMirrorPacket.logCurrentSet(execution: live.execution, targetID: nextTarget.id, commandID: commandID)
-    #expect(try JSONDecoder().decode(LiftMirrorPacket.self, from: JSONEncoder().encode(logPacket)) == logPacket)
-    let editedPacket = LiftMirrorPacket.logEditedSet(
-        execution: live.execution, targetID: nextTarget.id, load: 122.5, count: 6, commandID: UUID()
-    )
-    #expect(try JSONDecoder().decode(LiftMirrorPacket.self, from: JSONEncoder().encode(editedPacket)) == editedPacket)
-    let nudgePacket = LiftMirrorPacket.adjustRest(
-        execution: live.execution, targetID: nextTarget.id, deltaSeconds: 15, commandID: UUID()
-    )
-    #expect(try JSONDecoder().decode(LiftMirrorPacket.self, from: JSONEncoder().encode(nudgePacket)) == nudgePacket)
-    let skipRestPacket = LiftMirrorPacket.skipRest(
-        execution: live.execution, targetID: nextTarget.id, commandID: UUID()
-    )
-    #expect(try JSONDecoder().decode(LiftMirrorPacket.self, from: JSONEncoder().encode(skipRestPacket)) == skipRestPacket)
-
-    let ended = (0..<12).map { i in
-        CompanionOutcome(execution: UUID(), finishedAt: Date(timeIntervalSince1970: Double(1_800_000_000 + i)), discarded: i.isMultiple(of: 2))
-    }
-    let cardioLaunch = WatchCardioLaunch(
-        plannedSlotID: UUID(),
-        activity: "cycling",
-        title: "Zone 2 Ride",
-        indoor: false,
-        plan: nil
-    )
-    let cardioPacket = LiftMirrorPacket.cardioLaunch(cardioLaunch)
-    #expect(try JSONDecoder().decode(LiftMirrorPacket.self, from: JSONEncoder().encode(cardioPacket)) == cardioPacket)
-    let report = PhoneReport(
-        offer: nil, released: nil, liveLift: live, endedCompanions: ended, cardioLaunch: cardioLaunch,
-        maxHeartRateBPM: 188, restingHeartRateBPM: 51
-    )
-    #expect(report.endedCompanions?.count == 8)
-    let roundTripped = try JSONDecoder().decode(PhoneReport.self, from: JSONEncoder().encode(report))
-    #expect(roundTripped.endedCompanions == Array(ended.suffix(8)))
-    #expect(roundTripped.cardioLaunch == cardioLaunch)
-    #expect(roundTripped.maxHeartRateBPM == 188 && roundTripped.restingHeartRateBPM == 51)
-
-    // Legacy RunMetrics JSON without extended dynamics fields decodes cleanly and formats hour+ clocks.
-    let legacyRunJSON = #"{"metres":5000,"seconds":1500,"bpm":148,"speed":3.333,"paused":false}"#
-    let decodedMetrics = try JSONDecoder().decode(RunMetrics.self, from: Data(legacyRunJSON.utf8))
-    #expect(decodedMetrics.distance == "5.00" && decodedMetrics.hrZone == nil)
-    #expect(RunMetrics.durationClock(1500) == "25:00")
-    #expect(RunMetrics.durationClock(3852) == "1:04:12")
-
-    // Legacy CompanionOutcome JSON without endedAt decodes cleanly.
-    let legacyJSON = #"{"execution":"00000000-0000-4000-8000-000000000001","discarded":true}"#
-    let legacyOutcome = try JSONDecoder().decode(CompanionOutcome.self, from: Data(legacyJSON.utf8))
-    #expect(legacyOutcome.discarded && legacyOutcome.endedAt == .distantPast)
-
-    // Back-to-back Watch commands enqueued synchronously serialize cleanly without stale revision conflicts.
-    let secondTarget = try #require(state.training.entries.first(where: { $0.id == slot.id })?.lift?.remaining.dropFirst().first)
-    let log1Task = state.enqueueWatchCompanionPacket(.logEditedSet(
-        execution: live.execution, targetID: nextTarget.id, load: 122.5, count: 5, commandID: UUID()
-    ))
-    await log1Task.value
-    let initialRest = try #require(state.training.entries.first(where: { $0.id == slot.id })?.lift?.restUntil)
-
-    state.enqueueWatchCompanionPacket(.adjustRest(
-        execution: live.execution, targetID: secondTarget.id, deltaSeconds: 15, commandID: UUID()
-    ))
-    let secondNudge = state.enqueueWatchCompanionPacket(.adjustRest(
-        execution: live.execution, targetID: secondTarget.id, deltaSeconds: 15, commandID: UUID()
-    ))
-    await secondNudge.value
-    let nudgedRest = try #require(state.training.entries.first(where: { $0.id == slot.id })?.lift?.restUntil)
-    #expect(abs(nudgedRest.timeIntervalSince(initialRest) - 30.0) < 0.01)
-
-    state.enqueueWatchCompanionPacket(.skipRest(
-        execution: live.execution, targetID: secondTarget.id, commandID: UUID()
-    ))
-    let lastTask = state.enqueueWatchCompanionPacket(.logEditedSet(
-        execution: live.execution, targetID: secondTarget.id, load: 125, count: 6, commandID: UUID()
-    ))
-    await lastTask.value
-
-    let finalLog = try #require(state.training.entries.first(where: { $0.id == slot.id })?.lift)
-    #expect(finalLog.rows.count == 2)
-    #expect(finalLog.rows[0].performance?.segments.first?.load == 122.5)
-    #expect(finalLog.rows[0].performance?.segments.first?.count == 5)
-    #expect(finalLog.rows[1].performance?.segments.first?.load == 125)
-    #expect(finalLog.rows[1].performance?.segments.first?.count == 6)
-    #expect(finalLog.restUntil == nil)
+    await state.deleteWorkoutFromBallast(healthWorkoutID: hkID, hevyWorkoutID: "hevy-ui-1")
+    #expect(state.hevyWorkouts.isEmpty)
+    #expect(try store.loadHevyWorkout(id: "hevy-ui-1") == nil)
 }

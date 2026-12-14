@@ -87,11 +87,10 @@ struct TrainingReviewSheet: View {
                     }
                 }
                 if state.features.running {
-                    let upcomingWatch = WatchRunPlan.upcoming(in: state.training)
-                    Section("Ballast Watch") {
-                        LabeledContent("Watch App", value: state.isWatchAppAvailable ? "Ready" : "Not paired")
-                        LabeledContent("Synced Workouts", value: "\(upcomingWatch.count)")
-                        Text("Planned runs, rides, walks, and swims for the next seven days sync automatically to Ballast on Apple Watch for phone-free starts.")
+                    Section("Apple Watch Workout") {
+                        LabeledContent("WorkoutKit", value: state.watchAuthState.rawValue.capitalized)
+                        LabeledContent("Scheduled Workouts", value: "\(state.scheduledWatchPlans.count)")
+                        Text("Planned runs, rides, walks, and swims for the next seven days sync to Apple’s native Watch Workout app via WorkoutKit.")
                             .font(.footnote).foregroundStyle(.secondary)
                     }
                 }
