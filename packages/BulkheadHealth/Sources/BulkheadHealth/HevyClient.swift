@@ -334,7 +334,7 @@ public struct HevyClient: Sendable {
     public func syncWorkouts(
         apiKey: String,
         state: inout HevySyncState,
-        maxPages: Int = 5,
+        maxPages: Int = 25,
         now: Date = Date()
     ) async throws -> HevyWorkoutSyncDelta {
         // 30s overlap cursor guarantees clock skew or eventual consistency never drops an event; upserts/deletes are idempotent.

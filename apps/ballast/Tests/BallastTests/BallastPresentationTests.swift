@@ -267,3 +267,76 @@ import BulkheadHealth
     #expect(state.hevyWorkouts.isEmpty)
     #expect(try store.loadHevyWorkout(id: "hevy-ui-1") == nil)
 }
+
+@MainActor @Test func hevyReconcilePreservesLinkedSessionAcrossOverlapResyncAndPrioritizesRoutineMatch() async throws {
+    let directory = FileManager.default.temporaryDirectory.appending(path: UUID().uuidString)
+    defer { try? FileManager.default.removeItem(at: directory) }
+    let state = BallastAppState(resolved: (directory, false))
+
+    let completedSlotID = UUID()
+    let plannedSlotA = UUID()
+    let plannedSlotB = UUID()
+    let oldHKID = UUID()
+    let startOld = BulkheadHealthCodec.parseISO8601("2026-01-10T10:00:00Z")!
+    let startDay = BulkheadHealthCodec.parseISO8601("2026-12-14T10:00:00Z")!
+
+    let oldSlot = TrainingSlot(id: completedSlotID, day: "2026-01-10", title: "Old Bench", activity: "strength_training")
+    let slotA = TrainingSlot(id: plannedSlotA, day: "2026-12-14", title: "Session A", order: 0, activity: "strength_training")
+    let slotB = TrainingSlot(id: plannedSlotB, day: "2026-12-14", title: "Session B", order: 1, activity: "strength_training")
+    try await state.saveTraining([
+        .put(oldSlot),
+        .link(completedSlotID, workoutID: oldHKID),
+        .put(slotA),
+        .put(slotB)
+    ], baseRevision: state.training.revision)
+    let entries = state.training.entries
+
+    // Cached workout (>180d old) already linked to completedSlotID & oldHKID; Hevy API re-sends it with nil links.
+    let cachedOld = HevyWorkoutRecord(
+        id: "hevy-old",
+        title: "Old Bench",
+        startTime: startOld,
+        endTime: startOld.addingTimeInterval(2400),
+        exercises: [],
+        linkedHealthWorkoutID: oldHKID,
+        linkedSessionID: completedSlotID
+    )
+    let incomingOverlap = HevyWorkoutRecord(
+        id: "hevy-old",
+        title: "Old Bench (Edited)",
+        startTime: startOld,
+        endTime: startOld.addingTimeInterval(2400),
+        exercises: []
+    )
+    // Two same-day workouts: earlier one has NO routineId, later one matches plannedSlotB via routineId.
+    let noRoutine = HevyWorkoutRecord(
+        id: "hevy-a",
+        title: "Ad-hoc Lift",
+        startTime: startDay,
+        endTime: startDay.addingTimeInterval(1800),
+        exercises: []
+    )
+    let exactRoutine = HevyWorkoutRecord(
+        id: "hevy-b",
+        title: "Session B",
+        startTime: startDay.addingTimeInterval(3600),
+        endTime: startDay.addingTimeInterval(5400),
+        routineId: "rtn-b",
+        exercises: []
+    )
+
+    let merged = BallastAppState.reconcileHevyWorkouts(
+        existing: [cachedOld],
+        upserted: [incomingOverlap, noRoutine, exactRoutine],
+        deletedIDs: [],
+        healthWorkouts: [],
+        entries: entries,
+        routineIDBySlot: [plannedSlotB.uuidString: "rtn-b"]
+    )
+    let byID = Dictionary(uniqueKeysWithValues: merged.records.map { ($0.id, $0) })
+    #expect(byID["hevy-old"]?.linkedSessionID == completedSlotID)
+    #expect(byID["hevy-old"]?.linkedHealthWorkoutID == oldHKID)
+    #expect(byID["hevy-old"]?.title == "Old Bench (Edited)")
+    #expect(byID["hevy-b"]?.linkedSessionID == plannedSlotB)
+    #expect(byID["hevy-a"]?.linkedSessionID == plannedSlotA)
+}

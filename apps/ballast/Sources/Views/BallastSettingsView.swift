@@ -4,6 +4,7 @@
 // all secrets live exclusively in KeychainStore and are never written to UserDefaults or iCloud.
 // WHY: Eliminates competing per-tab settings icons and keeps every integration one tap away from top-right Gear.
 
+import SwiftData
 import SwiftUI
 import BulkheadUI
 import BulkheadHealth

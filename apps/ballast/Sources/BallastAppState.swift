@@ -850,10 +850,10 @@ final class BallastAppState {
     func disconnectHevy(clearCachedWorkouts: Bool = false) async {
         try? keychain.delete(account: Self.hevyAPIKeyAccount)
         isHevyConnected = false
-        hevyError = nil
         let pending = hevySyncInFlight
         pending?.cancel()
         await pending?.value
+        hevyError = nil
         hevyStatusMessage = "Hevy disconnected"
         if clearCachedWorkouts {
             let store = containerStore
@@ -937,8 +937,17 @@ final class BallastAppState {
 
         let store = containerStore
         let client = hevyClient
-        let entriesSnapshot = training.entries
-        let librarySnapshot = training.strengthLibrary
+        let router = commandRouter
+        let calendarSnapshot: TrainingCalendar
+        if hasLoadedTraining {
+            calendarSnapshot = training
+        } else {
+            calendarSnapshot = await Task.detached(priority: .userInitiated) {
+                (try? router.trainingCalendar()) ?? TrainingCalendar()
+            }.value
+        }
+        let entriesSnapshot = calendarSnapshot.entries
+        let librarySnapshot = calendarSnapshot.strengthLibrary
 
         let initialState = await Task.detached(priority: .utility) {
             (try? store.loadHevyState()) ?? HevySyncState()
@@ -1002,28 +1011,17 @@ final class BallastAppState {
                     !diskPriorIDs.contains(workout.id) && hadPriorCursor
                 }
 
-                var mergedByID = Dictionary(existingCached.map { ($0.id, $0) }, uniquingKeysWith: { _, b in b })
-                for id in deletedList { mergedByID.removeValue(forKey: id) }
-                for w in upsertedList { mergedByID[w.id] = w }
+                let merged = Self.reconcileHevyWorkouts(
+                    existing: existingCached,
+                    upserted: upsertedList,
+                    deletedIDs: deletedList,
+                    healthWorkouts: allHealth,
+                    entries: entriesSnapshot,
+                    routineIDBySlot: state.routineIDBySlot
+                )
 
-                let allCandidates = Array(mergedByID.values)
-                let healthMatches = HevyClient.matchToHealthWorkouts(hevyWorkouts: allCandidates, healthWorkouts: allHealth)
-                var healthIDByHevyID: [String: UUID] = [:]
-                for (hid, hw) in healthMatches { healthIDByHevyID[hw.id] = hid }
-
-                // Reverse map Hevy routineId -> Ballast slot UUID for exact routine-based session linking.
-                var slotIDByRoutineID: [String: UUID] = [:]
-                for (slotStr, routineID) in state.routineIDBySlot {
-                    if let slotUUID = UUID(uuidString: slotStr) {
-                        slotIDByRoutineID[routineID] = slotUUID
-                    }
-                }
-
-                var autoLinkActions: [TrainingAction] = []
-                var usedEntryIDs = Set<UUID>()
                 var enrichedFinishes: [WorkoutFinish] = []
                 let healthByID = Dictionary(allHealth.map { ($0.externalUUID, $0) }, uniquingKeysWith: { a, _ in a })
-                let entriesByID = Dictionary(entriesSnapshot.map { ($0.id, $0) }, uniquingKeysWith: { a, _ in a })
 
                 for id in deletedList {
                     try? await Task.detached(priority: .utility) { try store.deleteHevyWorkout(id: id) }.value
@@ -1032,47 +1030,12 @@ final class BallastAppState {
                     }
                 }
 
-                for var record in allCandidates {
-                    let beforeHealth = record.linkedHealthWorkoutID
-                    let beforeSession = record.linkedSessionID
-                    if let hid = healthIDByHevyID[record.id] {
-                        record.linkedHealthWorkoutID = hid
+                for record in merged.records {
+                    if let hid = record.linkedHealthWorkoutID {
                         state.workoutLinkByHealthID[hid.uuidString] = record.id
                         state.healthLinkByHevyID[record.id] = hid.uuidString
                     }
-                    if record.linkedSessionID == nil {
-                        // 1. Prefer exact routineId -> planned Ballast slot match (works even when lifted on another day).
-                        if let rid = record.routineId,
-                           let targetSlotID = slotIDByRoutineID[rid],
-                           let matchingEntry = entriesByID[targetSlotID],
-                           matchingEntry.status == .planned,
-                           !usedEntryIDs.contains(matchingEntry.id) {
-                            record.linkedSessionID = matchingEntry.id
-                            usedEntryIDs.insert(matchingEntry.id)
-                        } else {
-                            // 2. Fallback to same-day planned strength slot.
-                            let workoutDay = BulkheadHealthCodec.dayString(from: record.startTime)
-                            if let matchingEntry = entriesSnapshot.first(where: {
-                                $0.slot.isStrength && $0.slot.day == workoutDay && $0.status == .planned && !usedEntryIDs.contains($0.id)
-                            }) {
-                                record.linkedSessionID = matchingEntry.id
-                                usedEntryIDs.insert(matchingEntry.id)
-                            }
-                        }
-                    }
-                    // Link planned TrainingEntry whenever both sessionID and Apple Health workoutID exist and entry isn't linked yet.
-                    if let sid = record.linkedSessionID,
-                       let hid = record.linkedHealthWorkoutID,
-                       let entry = entriesByID[sid],
-                       entry.status == .planned,
-                       entry.workoutID == nil {
-                        autoLinkActions.append(.link(sid, workoutID: hid))
-                    }
-
-                    let shouldSave = upsertedMap[record.id] != nil
-                        || record.linkedHealthWorkoutID != beforeHealth
-                        || record.linkedSessionID != beforeSession
-                    if shouldSave {
+                    if merged.dirtyIDs.contains(record.id) {
                         let toPersist = record
                         try? await Task.detached(priority: .utility) { try store.saveHevyWorkout(toPersist) }.value
                     }
@@ -1086,7 +1049,8 @@ final class BallastAppState {
                     }
                 }
 
-                state.totalWorkoutsSynced = allCandidates.count
+                let autoLinkActions = merged.autoLinkActions
+                state.totalWorkoutsSynced = merged.records.count
                 let stateToSave = state
                 try? await Task.detached(priority: .utility) { try store.saveHevyState(stateToSave) }.value
 
@@ -1122,8 +1086,124 @@ final class BallastAppState {
                 try? await Task.detached(priority: .utility) { try store.saveHevyState(partialState) }.value
                 hevyState = partialState
             }
-            hevyError = error.localizedDescription
+            if isHevyConnected && !(error is CancellationError) {
+                hevyError = error.localizedDescription
+            }
         }
+    }
+
+    struct HevyReconcileResult: Equatable, Sendable {
+        let records: [HevyWorkoutRecord]
+        let dirtyIDs: Set<String>
+        let autoLinkActions: [TrainingAction]
+    }
+
+    /// Deterministically merges Hevy API upserts over cached workouts while preserving Ballast-owned
+    /// `linkedSessionID` / `linkedHealthWorkoutID` links across 30s overlap re-syncs and edits.
+    nonisolated static func reconcileHevyWorkouts(
+        existing: [HevyWorkoutRecord],
+        upserted: [HevyWorkoutRecord],
+        deletedIDs: [String],
+        healthWorkouts: [WorkoutDeltaRecord],
+        entries: [TrainingEntry],
+        routineIDBySlot: [String: String]
+    ) -> HevyReconcileResult {
+        var mergedByID = Dictionary(existing.map { ($0.id, $0) }, uniquingKeysWith: { _, b in b })
+        let deletedSet = Set(deletedIDs)
+        for id in deletedSet { mergedByID.removeValue(forKey: id) }
+
+        let upsertedIDs = Set(upserted.map(\.id))
+        for var incoming in upserted where !deletedSet.contains(incoming.id) {
+            if let prior = mergedByID[incoming.id] {
+                if incoming.linkedSessionID == nil { incoming.linkedSessionID = prior.linkedSessionID }
+                if incoming.linkedHealthWorkoutID == nil { incoming.linkedHealthWorkoutID = prior.linkedHealthWorkoutID }
+            }
+            mergedByID[incoming.id] = incoming
+        }
+
+        var records = mergedByID.values.sorted { ($0.startTime, $0.id) < ($1.startTime, $1.id) }
+        let priorHealthByID = Dictionary(existing.map { ($0.id, $0.linkedHealthWorkoutID) }, uniquingKeysWith: { _, b in b })
+        let priorSessionByID = Dictionary(existing.map { ($0.id, $0.linkedSessionID) }, uniquingKeysWith: { _, b in b })
+
+        let healthMatches = HevyClient.matchToHealthWorkouts(hevyWorkouts: records, healthWorkouts: healthWorkouts)
+        var healthIDByHevyID: [String: UUID] = [:]
+        for (hid, hw) in healthMatches { healthIDByHevyID[hw.id] = hid }
+
+        let entriesByID = Dictionary(entries.map { ($0.id, $0) }, uniquingKeysWith: { a, _ in a })
+        let entryByWorkoutID = Dictionary(
+            entries.compactMap { entry -> (UUID, TrainingEntry)? in
+                guard entry.status != .cancelled, let wid = entry.workoutID else { return nil }
+                return (wid, entry)
+            },
+            uniquingKeysWith: { a, _ in a }
+        )
+
+        var slotIDByRoutineID: [String: UUID] = [:]
+        for (slotStr, routineID) in routineIDBySlot {
+            if let slotUUID = UUID(uuidString: slotStr) {
+                slotIDByRoutineID[routineID] = slotUUID
+            }
+        }
+
+        // First attach Health matches and backstop linkedSessionID from already-linked calendar entries.
+        for idx in records.indices {
+            if let hid = healthIDByHevyID[records[idx].id] {
+                records[idx].linkedHealthWorkoutID = hid
+            }
+            if records[idx].linkedSessionID == nil,
+               let hid = records[idx].linkedHealthWorkoutID,
+               let linkedEntry = entryByWorkoutID[hid] {
+                records[idx].linkedSessionID = linkedEntry.id
+            }
+        }
+
+        // Pre-seed usedEntryIDs with every already-linked session so two workouts never claim the same slot.
+        var usedEntryIDs = Set(records.compactMap(\.linkedSessionID))
+
+        // Pass 1: Exact routineId -> planned Ballast slot matching (takes priority over same-day fallback).
+        for idx in records.indices where records[idx].linkedSessionID == nil {
+            if let rid = records[idx].routineId,
+               let targetSlotID = slotIDByRoutineID[rid],
+               let matchingEntry = entriesByID[targetSlotID],
+               matchingEntry.status == .planned,
+               !usedEntryIDs.contains(matchingEntry.id) {
+                records[idx].linkedSessionID = matchingEntry.id
+                usedEntryIDs.insert(matchingEntry.id)
+            }
+        }
+
+        // Pass 2: Deterministic same-day planned strength slot fallback.
+        let orderedPlannedEntries = entries
+            .filter { $0.slot.isStrength && $0.status == .planned }
+            .sorted { ($0.slot.day, $0.slot.order, $0.id.uuidString) < ($1.slot.day, $1.slot.order, $1.id.uuidString) }
+        for idx in records.indices where records[idx].linkedSessionID == nil {
+            let workoutDay = BulkheadHealthCodec.dayString(from: records[idx].startTime)
+            if let matchingEntry = orderedPlannedEntries.first(where: {
+                $0.slot.day == workoutDay && !usedEntryIDs.contains($0.id)
+            }) {
+                records[idx].linkedSessionID = matchingEntry.id
+                usedEntryIDs.insert(matchingEntry.id)
+            }
+        }
+
+        var dirtyIDs = Set<String>()
+        var autoLinkActions: [TrainingAction] = []
+        for record in records {
+            if let sid = record.linkedSessionID,
+               let hid = record.linkedHealthWorkoutID,
+               let entry = entriesByID[sid],
+               entry.status == .planned,
+               entry.workoutID == nil {
+                autoLinkActions.append(.link(sid, workoutID: hid))
+            }
+            let healthChanged = record.linkedHealthWorkoutID != (priorHealthByID[record.id] ?? nil)
+            let sessionChanged = record.linkedSessionID != (priorSessionByID[record.id] ?? nil)
+            if upsertedIDs.contains(record.id) || healthChanged || sessionChanged {
+                dirtyIDs.insert(record.id)
+            }
+        }
+
+        return HevyReconcileResult(records: records, dirtyIDs: dirtyIDs, autoLinkActions: autoLinkActions)
     }
 
     /// Removes a workout from Ballast's local history cache, deletes its Ballast supplement/Hevy cache,
