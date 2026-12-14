@@ -259,9 +259,9 @@ private struct HevySettingsView: View {
                 }
 
                 if state.isHevyConnected {
-                    LabeledContent("Routine Folder", value: HevyClient.ballastFolderTitle)
+                    LabeledContent("Routine Folder", value: state.hevyState.folderID != nil ? HevyClient.ballastFolderTitle : "Pending")
                     LabeledContent("Synced Routines", value: "\(state.hevyState.routineIDBySlot.count)")
-                    LabeledContent("Synced Workouts", value: "\(state.hevyWorkouts.count)")
+                    LabeledContent("Synced Workouts", value: "\(max(state.hevyWorkouts.count, state.hevyState.totalWorkoutsSynced))")
                     if let lastSync = state.hevyState.lastSyncedAt {
                         LabeledContent("Last Sync", value: lastSync.formatted(date: .abbreviated, time: .shortened))
                     }

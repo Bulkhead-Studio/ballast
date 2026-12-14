@@ -954,9 +954,10 @@ final class BallastAppState {
         }.value
         var state = initialState
 
-        do {
-            var routineSummary: String?
-            if syncRoutines {
+        var errors: [String] = []
+        var routineSummary: String?
+        if syncRoutines {
+            do {
                 let report = try await client.syncPlannedRoutines(
                     apiKey: apiKey,
                     entries: entriesSnapshot,
@@ -967,11 +968,25 @@ final class BallastAppState {
                 if touched > 0 {
                     routineSummary = "\(touched) routines synced"
                 }
+            } catch {
+                if !(error is CancellationError) {
+                    errors.append(error.localizedDescription)
+                }
             }
+            // Persist routine/folder/template mutations immediately so retries never duplicate them and workout sync can proceed independently.
+            if state != initialState, isHevyConnected {
+                let checkpoint = state
+                try? await Task.detached(priority: .utility) { try store.saveHevyState(checkpoint) }.value
+                hevyState = checkpoint
+            }
+        }
 
-            var newlyUpserted: [HevyWorkoutRecord] = []
-            let hadPriorCursor = !(state.lastEventCursor?.isEmpty ?? true)
-            if syncWorkouts {
+        guard !Task.isCancelled, isHevyConnected else { return }
+
+        var newlyUpserted: [HevyWorkoutRecord] = []
+        let hadPriorCursor = !(state.lastEventCursor?.isEmpty ?? true)
+        if syncWorkouts {
+            do {
                 let firstDelta = try await client.syncWorkouts(apiKey: apiKey, state: &state)
                 var upsertedMap = Dictionary(firstDelta.upserted.map { ($0.id, $0) }, uniquingKeysWith: { _, b in b })
                 var deletedSet = Set(firstDelta.deletedIDs)
@@ -1069,26 +1084,27 @@ final class BallastAppState {
                 if !enrichedFinishes.isEmpty {
                     await emitWorkoutFinishes(enrichedFinishes)
                 }
-            } else {
-                let stateToSave = state
-                try? await Task.detached(priority: .utility) { try store.saveHevyState(stateToSave) }.value
-                hevyState = state
+            } catch {
+                if !(error is CancellationError) {
+                    errors.append(error.localizedDescription)
+                }
+                if state != initialState, isHevyConnected {
+                    let partialState = state
+                    try? await Task.detached(priority: .utility) { try store.saveHevyState(partialState) }.value
+                    hevyState = partialState
+                }
             }
+        }
 
+        guard isHevyConnected else { return }
+        if !errors.isEmpty {
+            hevyError = errors.joined(separator: "\n")
+        } else {
+            hevyError = nil
             let workoutNote = newlyUpserted.isEmpty ? nil : "\(newlyUpserted.count) new workouts"
             let parts = [routineSummary, workoutNote].compactMap { $0 }
             hevyStatusMessage = parts.isEmpty ? "Up to date with Hevy" : "Hevy: " + parts.joined(separator: " · ")
             syncFeedbackTick += 1
-        } catch {
-            // Persist any partial state mutations (e.g., created Ballast folder or earlier routines) so retries never duplicate them.
-            if state != initialState, isHevyConnected {
-                let partialState = state
-                try? await Task.detached(priority: .utility) { try store.saveHevyState(partialState) }.value
-                hevyState = partialState
-            }
-            if isHevyConnected && !(error is CancellationError) {
-                hevyError = error.localizedDescription
-            }
         }
     }
 
@@ -1219,6 +1235,10 @@ final class BallastAppState {
         if let hevyID = resolvedHevyID {
             if let mappedHealth = updatedState.healthLinkByHevyID.removeValue(forKey: hevyID) {
                 updatedState.workoutLinkByHealthID.removeValue(forKey: mappedHealth)
+                stateChanged = true
+            }
+            if updatedState.totalWorkoutsSynced > 0 {
+                updatedState.totalWorkoutsSynced -= 1
                 stateChanged = true
             }
         }

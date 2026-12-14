@@ -156,14 +156,20 @@ public struct HevyLoggedSet: Codable, Equatable, Sendable {
         self.rpe = rpe
     }
 
+    private static func decodeFlexibleInt(_ c: KeyedDecodingContainer<CodingKeys>, key: CodingKeys) throws -> Int? {
+        if let n = try? c.decodeIfPresent(Int.self, forKey: key) { return n }
+        if let d = try? c.decodeIfPresent(Double.self, forKey: key), d.isFinite { return Int(d.rounded()) }
+        return nil
+    }
+
     public init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
-        index = try c.decodeIfPresent(Int.self, forKey: .index) ?? 0
+        index = (try Self.decodeFlexibleInt(c, key: .index)) ?? 0
         type = try c.decodeIfPresent(HevySetType.self, forKey: .type) ?? .normal
         weightKg = try c.decodeIfPresent(Double.self, forKey: .weightKg)
-        reps = try c.decodeIfPresent(Int.self, forKey: .reps)
+        reps = try Self.decodeFlexibleInt(c, key: .reps)
         distanceMeters = try c.decodeIfPresent(Double.self, forKey: .distanceMeters)
-        durationSeconds = try c.decodeIfPresent(Int.self, forKey: .durationSeconds)
+        durationSeconds = try Self.decodeFlexibleInt(c, key: .durationSeconds)
         rpe = try c.decodeIfPresent(Double.self, forKey: .rpe)
     }
 
@@ -209,13 +215,19 @@ public struct HevyLoggedExercise: Codable, Equatable, Sendable {
         self.sets = sets
     }
 
+    private static func decodeFlexibleInt(_ c: KeyedDecodingContainer<CodingKeys>, key: CodingKeys) -> Int? {
+        if let n = try? c.decodeIfPresent(Int.self, forKey: key) { return n }
+        if let d = try? c.decodeIfPresent(Double.self, forKey: key), d.isFinite { return Int(d.rounded()) }
+        return nil
+    }
+
     public init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
-        index = try c.decodeIfPresent(Int.self, forKey: .index) ?? 0
+        index = Self.decodeFlexibleInt(c, key: .index) ?? 0
         title = try c.decodeIfPresent(String.self, forKey: .title) ?? "Exercise"
         notes = try c.decodeIfPresent(String.self, forKey: .notes)
         exerciseTemplateId = try c.decodeIfPresent(String.self, forKey: .exerciseTemplateId) ?? ""
-        supersetId = try c.decodeIfPresent(Int.self, forKey: .supersetId)
+        supersetId = Self.decodeFlexibleInt(c, key: .supersetId)
         sets = try c.decodeIfPresent([HevyLoggedSet].self, forKey: .sets) ?? []
     }
 
@@ -340,7 +352,13 @@ public struct HevyRoutineFolderRecord: Codable, Equatable, Identifiable, Sendabl
         let c = try decoder.container(keyedBy: CodingKeys.self)
         id = try c.decode(HevyFolderID.self, forKey: .id)
         title = try c.decode(String.self, forKey: .title)
-        index = try c.decodeIfPresent(Int.self, forKey: .index) ?? 0
+        if let n = try? c.decodeIfPresent(Int.self, forKey: .index) {
+            index = n
+        } else if let d = try? c.decodeIfPresent(Double.self, forKey: .index), d.isFinite {
+            index = Int(d.rounded())
+        } else {
+            index = 0
+        }
     }
 }
 
@@ -572,6 +590,38 @@ public enum HevyExerciseMatcher: Sendable {
         "carry.db": ["Farmers Walk"]
     ]
 
+    /// Expands common strength abbreviations (`DB`, `RDL`, `OHP`) and normalizes plurals/typos for deterministic matching.
+    static func normalizedTokens(_ raw: String) -> [String] {
+        let base = MergedStrengthExercise.normalizeName(raw)
+        var out: [String] = []
+        for token in base.split(separator: " ").map(String.init) {
+            switch token {
+            case "db", "dumbell", "dumbells", "dumbbells": out.append("dumbbell")
+            case "bb", "barbells": out.append("barbell")
+            case "kb", "kettlebells": out.append("kettlebell")
+            case "bw": out.append("bodyweight")
+            case "rdl", "rdls": out.append(contentsOf: ["romanian", "deadlift"])
+            case "ohp": out.append(contentsOf: ["overhead", "press"])
+            case "pullups", "pullup": out.append(contentsOf: ["pull", "up"])
+            case "chinups", "chinup": out.append(contentsOf: ["chin", "up"])
+            case "pushups", "pushup": out.append(contentsOf: ["push", "up"])
+            case "flies", "flys", "flyes": out.append("fly")
+            case "carries": out.append("carry")
+            case "calves": out.append("calf")
+            case "presses": out.append("press")
+            case "crunches": out.append("crunch")
+            default:
+                if token.count > 3, token.hasSuffix("s"), !token.hasSuffix("ss"),
+                   !["triceps", "biceps", "glutes", "lats", "abs", "hips"].contains(token) {
+                    out.append(String(token.dropLast()))
+                } else {
+                    out.append(token)
+                }
+            }
+        }
+        return out
+    }
+
     public static func match(
         exercise: StrengthExercise,
         library: StrengthLibrary,
@@ -596,8 +646,7 @@ public enum HevyExerciseMatcher: Sendable {
             }
         }
 
-        // 3. Weighted token overlap with equipment match preference
-        let queryTokens = Set(normalizedQuery.split(separator: " ").map(String.init))
+        let queryTokens = Set(normalizedTokens(exercise.name))
         guard !queryTokens.isEmpty else { return nil }
         let wantedEquipment: String? = switch variant?.kind {
         case .barbell: "barbell"
@@ -607,19 +656,32 @@ public enum HevyExerciseMatcher: Sendable {
         case nil: nil
         }
 
+        // 3. Order-independent exact token-set match (after abbreviation & plural normalization)
+        let tokenSetMatches = templates.filter { Set(normalizedTokens($0.title)) == queryTokens }
+        if !tokenSetMatches.isEmpty {
+            if let wantedEquipment,
+               let eqHit = tokenSetMatches.first(where: { $0.equipment?.lowercased() == wantedEquipment }) {
+                return eqHit
+            }
+            return tokenSetMatches.first(where: { !$0.isCustom }) ?? tokenSetMatches.first
+        }
+
+        // 4. High-precision token overlap (base Jaccard >= 0.60 prevents cross-exercise false matches; equipment breaks ties)
         var best: (template: HevyExerciseTemplate, score: Double)?
         for tpl in templates {
             let tplNorm = MergedStrengthExercise.normalizeName(tpl.title)
-            let tplTokens = Set(tplNorm.split(separator: " ").map(String.init))
+            let tplTokens = Set(normalizedTokens(tpl.title))
             guard !tplTokens.isEmpty else { continue }
             let intersection = queryTokens.intersection(tplTokens).count
             guard intersection > 0 else { continue }
             let union = queryTokens.union(tplTokens).count
-            var score = Double(intersection) / Double(union)
+            let baseJaccard = Double(intersection) / Double(union)
+            guard baseJaccard >= 0.60 else { continue }
+            var score = baseJaccard
             if let wantedEquipment, tpl.equipment?.lowercased() == wantedEquipment || tplNorm.contains(wantedEquipment) {
                 score += 0.15
             }
-            if score >= 0.55, score > (best?.score ?? 0) {
+            if score > (best?.score ?? 0) {
                 best = (tpl, score)
             }
         }

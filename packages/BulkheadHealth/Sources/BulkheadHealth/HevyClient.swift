@@ -118,7 +118,7 @@ public struct HevyClient: Sendable {
         do {
             return try JSONDecoder().decode(CountResponse.self, from: data).workout_count
         } catch {
-            throw HevyError.decodingFailed(error.localizedDescription)
+            throw HevyError.decodingFailed(Self.describeDecodingError(error, endpoint: "GET /v1/workouts/count"))
         }
     }
 
@@ -143,7 +143,7 @@ public struct HevyClient: Sendable {
             do {
                 decoded = try JSONDecoder().decode(PageResponse.self, from: data)
             } catch {
-                throw HevyError.decodingFailed(error.localizedDescription)
+                throw HevyError.decodingFailed(Self.describeDecodingError(error, endpoint: "GET /v1/exercise_templates"))
             }
             collected.append(contentsOf: decoded.exercise_templates)
             let totalPages = decoded.page_count ?? page
@@ -158,7 +158,8 @@ public struct HevyClient: Sendable {
         title: String,
         exerciseType: String = "weight_reps",
         equipmentCategory: String = "none",
-        muscleGroup: String = "other"
+        muscleGroup: String = "other",
+        otherMuscles: [String] = []
     ) async throws -> String {
         struct Body: Encodable {
             struct Exercise: Encodable {
@@ -166,22 +167,22 @@ public struct HevyClient: Sendable {
                 let exercise_type: String
                 let equipment_category: String
                 let muscle_group: String
+                let other_muscles: [String]?
             }
             let exercise: Exercise
         }
-        struct Response: Decodable { let id: String }
         let payload = try JSONEncoder().encode(Body(exercise: .init(
             title: title,
             exercise_type: exerciseType,
             equipment_category: equipmentCategory,
-            muscle_group: muscleGroup
+            muscle_group: muscleGroup,
+            other_muscles: otherMuscles.isEmpty ? nil : otherMuscles
         )))
         let data = try await send(method: "POST", path: "/exercise_templates", apiKey: apiKey, body: payload)
-        do {
-            return try JSONDecoder().decode(Response.self, from: data).id
-        } catch {
-            throw HevyError.decodingFailed(error.localizedDescription)
+        if let id = Self.parseCreatedExerciseTemplateID(from: data) {
+            return id
         }
+        throw HevyError.decodingFailed("POST /v1/exercise_templates: missing id in response")
     }
 
     // MARK: - Routine Folders & Planned Routine Sync
@@ -205,7 +206,7 @@ public struct HevyClient: Sendable {
             do {
                 decoded = try JSONDecoder().decode(FoldersPage.self, from: data)
             } catch {
-                throw HevyError.decodingFailed(error.localizedDescription)
+                throw HevyError.decodingFailed(Self.describeDecodingError(error, endpoint: "GET /v1/routine_folders"))
             }
             folders.append(contentsOf: decoded.routine_folders)
             if page >= (decoded.page_count ?? page) || decoded.routine_folders.isEmpty { break }
@@ -227,18 +228,54 @@ public struct HevyClient: Sendable {
             let routine_folder: HevyRoutineFolderRecord?
             let id: HevyFolderID?
         }
+        struct CreateFolderArrayResponse: Decodable {
+            let routine_folder: [HevyRoutineFolderRecord]?
+        }
         let body = try JSONEncoder().encode(CreateFolderBody(routine_folder: .init(title: Self.ballastFolderTitle)))
         let data = try await send(method: "POST", path: "/routine_folders", apiKey: apiKey, body: body)
-        do {
-            let resp = try JSONDecoder().decode(CreateFolderResponse.self, from: data)
+        if let resp = try? JSONDecoder().decode(CreateFolderResponse.self, from: data) {
             if let folder = resp.routine_folder { return folder.id }
             if let id = resp.id { return id }
-            throw HevyError.decodingFailed("Missing routine_folder id")
-        } catch let err as HevyError {
-            throw err
-        } catch {
-            throw HevyError.decodingFailed(error.localizedDescription)
         }
+        if let arr = try? JSONDecoder().decode(CreateFolderArrayResponse.self, from: data),
+           let folder = arr.routine_folder?.first {
+            return folder.id
+        }
+        throw HevyError.decodingFailed("POST /v1/routine_folders: missing routine_folder id")
+    }
+
+    private struct RoutineSummary: Decodable {
+        let id: HevyFolderID
+        let title: String
+        let folder_id: HevyFolderID?
+    }
+
+    private func fetchRoutines(apiKey: String, maxPages: Int = 10) async throws -> [RoutineSummary] {
+        struct RoutinesPage: Decodable {
+            let page: Int?
+            let page_count: Int?
+            let routines: [RoutineSummary]
+        }
+        var collected: [RoutineSummary] = []
+        var page = 1
+        while page <= max(1, maxPages) {
+            let data = try await send(
+                method: "GET",
+                path: "/routines",
+                query: [URLQueryItem(name: "page", value: "\(page)"), URLQueryItem(name: "pageSize", value: "10")],
+                apiKey: apiKey
+            )
+            let decoded: RoutinesPage
+            do {
+                decoded = try JSONDecoder().decode(RoutinesPage.self, from: data)
+            } catch {
+                throw HevyError.decodingFailed(Self.describeDecodingError(error, endpoint: "GET /v1/routines"))
+            }
+            collected.append(contentsOf: decoded.routines)
+            if page >= (decoded.page_count ?? page) || decoded.routines.isEmpty { break }
+            page += 1
+        }
+        return collected
     }
 
     public func syncPlannedRoutines(
@@ -273,15 +310,35 @@ public struct HevyClient: Sendable {
         var unchanged = 0
         var syncedIDs: [UUID: String] = [:]
 
+        // Reconcile existing routines inside the Ballast folder for any unmapped slots so reconnects never duplicate routines.
+        let hasUnmappedSlot = upcomingSlots.contains { state.routineIDBySlot[$0.id.uuidString] == nil }
+        var existingBallastByTitle: [String: String] = [:]
+        if hasUnmappedSlot, let existingRoutines = try? await fetchRoutines(apiKey: apiKey) {
+            let claimedIDs = Set(state.routineIDBySlot.values)
+            for routine in existingRoutines where routine.folder_id == folderID {
+                let rid = routine.id.description
+                guard !claimedIDs.contains(rid) else { continue }
+                let norm = MergedStrengthExercise.normalizeName(routine.title)
+                if existingBallastByTitle[norm] == nil {
+                    existingBallastByTitle[norm] = rid
+                }
+            }
+        }
+
         for slot in upcomingSlots {
             let (payload, digest) = try await buildRoutinePayload(
                 slot: slot,
                 folderID: folderID,
                 library: library,
                 apiKey: apiKey,
-                state: &state
+                state: &state,
+                now: now
             )
             let key = slot.id.uuidString
+            if state.routineIDBySlot[key] == nil,
+               let reusedID = existingBallastByTitle.removeValue(forKey: MergedStrengthExercise.normalizeName(slot.title)) {
+                state.routineIDBySlot[key] = reusedID
+            }
             if let existingRoutineID = state.routineIDBySlot[key], state.routineDigestBySlot[key] == digest {
                 unchanged += 1
                 syncedIDs[slot.id] = existingRoutineID
@@ -308,7 +365,19 @@ public struct HevyClient: Sendable {
 
             let postData = try JSONEncoder().encode(payload)
             let responseData = try await send(method: "POST", path: "/routines", apiKey: apiKey, body: postData)
-            let newID = try parseCreatedRoutineID(from: responseData)
+            let newID: String
+            if let parsedID = Self.parseCreatedRoutineID(from: responseData) {
+                newID = parsedID
+            } else if let fetched = try? await fetchRoutines(apiKey: apiKey),
+                      let matched = fetched.first(where: {
+                          $0.folder_id == folderID
+                              && !Set(state.routineIDBySlot.values).contains($0.id.description)
+                              && MergedStrengthExercise.normalizeName($0.title) == MergedStrengthExercise.normalizeName(slot.title)
+                      }) {
+                newID = matched.id.description
+            } else {
+                throw HevyError.decodingFailed("POST /v1/routines: missing routine id")
+            }
             state.routineIDBySlot[key] = newID
             state.routineDigestBySlot[key] = digest
             created += 1
@@ -374,7 +443,7 @@ public struct HevyClient: Sendable {
             do {
                 decoded = try JSONDecoder().decode(WorkoutsPage.self, from: data)
             } catch {
-                throw HevyError.decodingFailed(error.localizedDescription)
+                throw HevyError.decodingFailed(Self.describeDecodingError(error, endpoint: "GET /v1/workouts"))
             }
             collected.append(contentsOf: decoded.workouts)
             if page >= (decoded.page_count ?? page) || decoded.workouts.isEmpty { break }
@@ -418,7 +487,7 @@ public struct HevyClient: Sendable {
             do {
                 decoded = try JSONDecoder().decode(EventsPage.self, from: data)
             } catch {
-                throw HevyError.decodingFailed(error.localizedDescription)
+                throw HevyError.decodingFailed(Self.describeDecodingError(error, endpoint: "GET /v1/workouts/events"))
             }
             // Events arrive newest-first: first seen event for an ID wins.
             for event in decoded.events {
@@ -534,7 +603,8 @@ public struct HevyClient: Sendable {
         folderID: HevyFolderID,
         library: StrengthLibrary,
         apiKey: String,
-        state: inout HevySyncState
+        state: inout HevySyncState,
+        now: Date
     ) async throws -> (PostRoutineBody, String) {
         let merged = MergedStrengthExercise.group(slot.exercises)
         var groupIDMap: [String: Int] = [:]
@@ -548,22 +618,45 @@ public struct HevyClient: Sendable {
                 templateID = hit.id
             } else {
                 let variant = library.variant(ex.variantID)
-                let createdID = try await createCustomExerciseTemplate(
-                    apiKey: apiKey,
-                    title: ex.name,
-                    exerciseType: ex.seconds != nil ? "duration" : (variant?.kind == .bodyweight ? "bodyweight_reps" : "weight_reps"),
-                    equipmentCategory: HevyExerciseMatcher.hevyEquipmentSlug(for: variant?.kind),
-                    muscleGroup: HevyExerciseMatcher.hevyMuscleSlug(for: variant?.primaryMuscles.first)
-                )
-                state.cachedTemplates.append(HevyExerciseTemplate(
-                    id: createdID,
-                    title: ex.name,
-                    type: ex.seconds != nil ? "duration" : "weight_reps",
-                    primaryMuscleGroup: HevyExerciseMatcher.hevyMuscleSlug(for: variant?.primaryMuscles.first),
-                    equipment: HevyExerciseMatcher.hevyEquipmentSlug(for: variant?.kind),
-                    isCustom: true
-                ))
-                templateID = createdID
+                let exType = ex.seconds != nil ? "duration" : (variant?.kind == .bodyweight ? "bodyweight_reps" : "weight_reps")
+                let equip = HevyExerciseMatcher.hevyEquipmentSlug(for: variant?.kind)
+                let primaryMuscle = HevyExerciseMatcher.hevyMuscleSlug(for: variant?.primaryMuscles.first)
+                let otherMuscles = Array(Set((variant?.secondaryMuscles ?? []).map { HevyExerciseMatcher.hevyMuscleSlug(for: $0) }
+                    .filter { $0 != primaryMuscle && $0 != "other" })).sorted()
+                do {
+                    let createdID = try await createCustomExerciseTemplate(
+                        apiKey: apiKey,
+                        title: ex.name,
+                        exerciseType: exType,
+                        equipmentCategory: equip,
+                        muscleGroup: primaryMuscle,
+                        otherMuscles: otherMuscles
+                    )
+                    state.cachedTemplates.append(HevyExerciseTemplate(
+                        id: createdID,
+                        title: ex.name,
+                        type: exType,
+                        primaryMuscleGroup: primaryMuscle,
+                        secondaryMuscleGroups: otherMuscles,
+                        equipment: equip,
+                        isCustom: true
+                    ))
+                    templateID = createdID
+                } catch let err as HevyError {
+                    // Self-heal if Hevy created the custom exercise on an earlier run or returned an empty 200 body.
+                    let canRefreshLookup: Bool = switch err {
+                    case .decodingFailed, .httpError(400, _), .httpError(409, _): true
+                    default: false
+                    }
+                    guard canRefreshLookup else { throw err }
+                    let refreshed = try await fetchExerciseTemplates(apiKey: apiKey)
+                    state.cachedTemplates = refreshed
+                    state.templatesUpdatedAt = now
+                    guard let hit = HevyExerciseMatcher.match(exercise: ex, library: library, templates: refreshed) else {
+                        throw err
+                    }
+                    templateID = hit.id
+                }
             }
 
             let supersetID: Int?
@@ -647,27 +740,88 @@ public struct HevyClient: Sendable {
         return try JSONEncoder().encode(put)
     }
 
-    private func parseCreatedRoutineID(from data: Data) throws -> String {
+    private static func parseCreatedExerciseTemplateID(from data: Data) -> String? {
+        struct FlatID: Decodable {
+            let id: HevyFolderID?
+            let exercise_template_id: HevyFolderID?
+        }
+        struct Wrapped: Decodable {
+            struct Item: Decodable { let id: HevyFolderID }
+            let exercise_template: Item?
+            let exercise: Item?
+        }
         struct WrappedArray: Decodable {
-            struct Item: Decodable { let id: String }
+            struct Item: Decodable { let id: HevyFolderID }
+            let exercise_template: [Item]?
+        }
+        if let flat = try? JSONDecoder().decode(FlatID.self, from: data) {
+            if let id = flat.id?.description, !id.isEmpty { return id }
+            if let id = flat.exercise_template_id?.description, !id.isEmpty { return id }
+        }
+        if let wrapped = try? JSONDecoder().decode(Wrapped.self, from: data) {
+            if let id = wrapped.exercise_template?.id.description, !id.isEmpty { return id }
+            if let id = wrapped.exercise?.id.description, !id.isEmpty { return id }
+        }
+        if let arr = try? JSONDecoder().decode(WrappedArray.self, from: data),
+           let id = arr.exercise_template?.first?.id.description, !id.isEmpty {
+            return id
+        }
+        if let scalar = try? JSONDecoder().decode(HevyFolderID.self, from: data), !scalar.description.isEmpty {
+            return scalar.description
+        }
+        if let raw = String(data: data, encoding: .utf8)?.trimmingCharacters(in: .whitespacesAndNewlines),
+           !raw.isEmpty, !raw.hasPrefix("{"), !raw.hasPrefix("["), !raw.contains(" "), raw.count <= 128 {
+            return raw
+        }
+        return nil
+    }
+
+    private static func parseCreatedRoutineID(from data: Data) -> String? {
+        struct WrappedArray: Decodable {
+            struct Item: Decodable { let id: HevyFolderID }
             let routine: [Item]?
         }
         struct WrappedSingle: Decodable {
-            struct Item: Decodable { let id: String }
+            struct Item: Decodable { let id: HevyFolderID }
             let routine: Item?
         }
-        struct Flat: Decodable { let id: String? }
+        struct Flat: Decodable { let id: HevyFolderID? }
 
-        if let arr = try? JSONDecoder().decode(WrappedArray.self, from: data), let id = arr.routine?.first?.id {
+        if let arr = try? JSONDecoder().decode(WrappedArray.self, from: data),
+           let id = arr.routine?.first?.id.description, !id.isEmpty {
             return id
         }
-        if let single = try? JSONDecoder().decode(WrappedSingle.self, from: data), let id = single.routine?.id {
+        if let single = try? JSONDecoder().decode(WrappedSingle.self, from: data),
+           let id = single.routine?.id.description, !id.isEmpty {
             return id
         }
-        if let flat = try? JSONDecoder().decode(Flat.self, from: data), let id = flat.id {
+        if let flat = try? JSONDecoder().decode(Flat.self, from: data),
+           let id = flat.id?.description, !id.isEmpty {
             return id
         }
-        throw HevyError.decodingFailed("Missing routine id in POST /v1/routines response")
+        return nil
+    }
+
+    private static func describeDecodingError(_ error: Error, endpoint: String) -> String {
+        guard let decodingError = error as? DecodingError else {
+            return "\(endpoint): \(error.localizedDescription)"
+        }
+        func formatPath(_ path: [CodingKey]) -> String {
+            let joined = path.map { $0.intValue.map { "[\($0)]" } ?? $0.stringValue }.joined(separator: ".")
+            return joined.isEmpty ? "<root>" : joined
+        }
+        switch decodingError {
+        case .keyNotFound(let key, let ctx):
+            return "\(endpoint): missing key '\(key.stringValue)' at \(formatPath(ctx.codingPath))"
+        case .typeMismatch(let type, let ctx):
+            return "\(endpoint): expected \(type) at \(formatPath(ctx.codingPath))"
+        case .valueNotFound(let type, let ctx):
+            return "\(endpoint): null \(type) at \(formatPath(ctx.codingPath))"
+        case .dataCorrupted(let ctx):
+            return "\(endpoint): invalid value at \(formatPath(ctx.codingPath))"
+        @unknown default:
+            return "\(endpoint): \(error.localizedDescription)"
+        }
     }
 
     // MARK: - Strict HTTPS Transport

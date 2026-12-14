@@ -104,6 +104,8 @@ private func httpResponse(url: URL, status: Int = 200) -> HTTPURLResponse {
         case ("POST", "/v1/routine_folders"):
             let payload = #"{"routine_folder":{"id":77,"title":"Ballast","index":0}}"#
             return (Data(payload.utf8), httpResponse(url: url))
+        case ("GET", "/v1/routines"):
+            return (Data(#"{"page":1,"page_count":1,"routines":[]}"#.utf8), httpResponse(url: url))
         case ("POST", "/v1/routines"):
             let payload = #"{"routine":[{"id":"rtn-u2"}]}"#
             return (Data(payload.utf8), httpResponse(url: url))
@@ -298,4 +300,163 @@ private func httpResponse(url: URL, status: Int = 200) -> HTTPURLResponse {
     let matchedVariant = try #require(HevyExerciseMatcher.matchVariant(title: "Bench Press (Barbell)", library: StrengthLibrary()))
     #expect(matchedVariant.id == "bench.bar")
     #expect(matchedVariant.primaryMuscles == [.chest])
+}
+
+@Test func hevyCustomTemplateAcceptsIntegerIDAndReusesExistingBallastRoutines() async throws {
+    let recorder = RecordedHevyRequests()
+    let transport: HevyHTTPTransport = { request in
+        recorder.record(request)
+        guard let url = request.url else { throw HevyError.invalidEndpoint }
+        switch (request.httpMethod ?? "GET", url.path) {
+        case ("GET", "/v1/exercise_templates"):
+            let payload = #"""
+            {"page":1,"page_count":1,"exercise_templates":[
+              {"id":"tpl-rdl","title":"Single Leg Romanian Deadlift (Dumbbell)","type":"weight_reps","primary_muscle_group":"hamstrings","equipment":"dumbbell","is_custom":false},
+              {"id":"tpl-pistol","title":"Assisted Pistol Squats","type":"bodyweight_assisted_reps","primary_muscle_group":"quadriceps","equipment":"none","is_custom":false},
+              {"id":"tpl-revcurl","title":"Incline Reverse Curls (Dumbells)","type":"weight_reps","primary_muscle_group":"forearms","equipment":"dumbbell","is_custom":true},
+              {"id":"tpl-trx","title":"TRX Hamstring Curl","type":"reps_only","primary_muscle_group":"hamstrings","equipment":"none","is_custom":true}
+            ]}
+            """#
+            return (Data(payload.utf8), httpResponse(url: url))
+        case ("GET", "/v1/routine_folders"):
+            return (Data(#"{"page":1,"page_count":1,"routine_folders":[{"id":4367326,"title":"Ballast","index":0}]}"#.utf8), httpResponse(url: url))
+        case ("GET", "/v1/routines"):
+            // Routine already exists in Ballast folder (should reuse via PUT) + unrelated routine in another folder (never touched).
+            let payload = #"""
+            {"page":1,"page_count":1,"routines":[
+              {"id":"rtn-other","title":"L1 — Lower","folder_id":999},
+              {"id":"rtn-existing","title":"L1 — Lower","folder_id":4367326}
+            ]}
+            """#
+            return (Data(payload.utf8), httpResponse(url: url))
+        case ("POST", "/v1/exercise_templates"):
+            // Hevy OpenAPI spec returns an integer id on POST /v1/exercise_templates.
+            return (Data(#"{"id":987654}"#.utf8), httpResponse(url: url, status: 200))
+        case ("PUT", "/v1/routines/rtn-existing"):
+            let body = request.httpBody.flatMap { String(data: $0, encoding: .utf8) } ?? ""
+            #expect(body.contains(#""exercise_template_id":"tpl-rdl""#))
+            #expect(body.contains(#""exercise_template_id":"tpl-pistol""#))
+            #expect(body.contains(#""exercise_template_id":"tpl-revcurl""#))
+            #expect(body.contains(#""exercise_template_id":"987654""#))
+            #expect(!body.contains("tpl-trx"))
+            return (Data(#"{"routine":{"id":"rtn-existing"}}"#.utf8), httpResponse(url: url))
+        default:
+            Issue.record("Unexpected Hevy request: \(request.httpMethod ?? "") \(url.path)")
+            return (Data("{}".utf8), httpResponse(url: url, status: 404))
+        }
+    }
+
+    let client = HevyClient(transport: transport)
+    let now = BulkheadHealthCodec.parseISO8601("2026-12-14T10:00:00Z")!
+    let slotID = UUID()
+    let slot = TrainingSlot(
+        id: slotID,
+        day: "2026-12-15",
+        timeZone: "UTC",
+        title: "L1 — Lower",
+        activity: "strength_training",
+        exercises: [
+            StrengthExercise(name: "Single-leg RDL (DB)", sets: 3, minReps: 8, maxReps: 10),
+            StrengthExercise(name: "Assisted pistol squat", sets: 3, minReps: 6, maxReps: 8),
+            StrengthExercise(name: "Incline reverse curl (DB)", sets: 3, minReps: 10, maxReps: 12),
+            StrengthExercise(name: "Nordic hamstring curl", sets: 3, minReps: 5, maxReps: 8)
+        ]
+    )
+    var state = HevySyncState()
+    let report = try await client.syncPlannedRoutines(
+        apiKey: "key",
+        entries: [TrainingEntry(slot: slot)],
+        library: StrengthLibrary(),
+        state: &state,
+        now: now
+    )
+
+    #expect(report.folderID == .int(4367326))
+    #expect(report.createdCount == 0)
+    #expect(report.updatedCount == 1)
+    #expect(state.routineID(for: slotID) == "rtn-existing")
+    // Only Nordic hamstring curl should create a custom exercise; the other 3 matched existing templates.
+    let createdTemplates = recorder.requests.filter { $0.method == "POST" && $0.path == "/v1/exercise_templates" }
+    #expect(createdTemplates.count == 1)
+    #expect(createdTemplates[0].body.contains("Nordic hamstring curl"))
+    // Never duplicated POST /v1/routines or touched rtn-other.
+    #expect(!recorder.requests.contains { $0.method == "POST" && $0.path == "/v1/routines" })
+    #expect(!recorder.requests.contains { $0.path.contains("rtn-other") })
+}
+
+@Test func hevyPostRoutineEmpty201FallsBackToLookupAndFractionalSetNumbersDecode() async throws {
+    let transport: HevyHTTPTransport = { request in
+        guard let url = request.url else { throw HevyError.invalidEndpoint }
+        switch (request.httpMethod ?? "GET", url.path) {
+        case ("GET", "/v1/exercise_templates"):
+            return (Data(#"{"page":1,"page_count":1,"exercise_templates":[{"id":"tpl-b","title":"Bench Press (Barbell)","is_custom":false}]}"#.utf8), httpResponse(url: url))
+        case ("GET", "/v1/routine_folders"):
+            return (Data(#"{"page":1,"page_count":1,"routine_folders":[{"id":7,"title":"Ballast","index":0.0}]}"#.utf8), httpResponse(url: url))
+        case ("POST", "/v1/routines"):
+            // OpenAPI oneOf permits an empty {} 201 body on POST /v1/routines.
+            return (Data("{}".utf8), httpResponse(url: url, status: 201))
+        case ("GET", "/v1/routines"):
+            return (Data(#"{"page":1,"page_count":1,"routines":[{"id":"rtn-found","title":"Push Day","folder_id":7}]}"#.utf8), httpResponse(url: url))
+        default:
+            return (Data("{}".utf8), httpResponse(url: url, status: 404))
+        }
+    }
+
+    // Also verify fractional JSON numbers in WorkoutSet (OpenAPI type: number) decode without failing.
+    let setJSON = Data(#"{"index":1.0,"type":"normal","weight_kg":82.5,"reps":8.0,"duration_seconds":45.5,"rpe":8.5}"#.utf8)
+    let set = try JSONDecoder().decode(HevyLoggedSet.self, from: setJSON)
+    #expect(set.index == 1)
+    #expect(set.reps == 8)
+    #expect(set.durationSeconds == 46)
+
+    // Verify POST /v1/routines with empty {} falls back cleanly when slot is unmapped on initial empty GET -> POST -> lookup.
+    final class Counter: @unchecked Sendable {
+        private let lock = NSLock()
+        private var count = 0
+        func next() -> Int { lock.withLock { count += 1; return count } }
+    }
+    let counter = Counter()
+    let statefulTransport: HevyHTTPTransport = { request in
+        if request.httpMethod == "GET", request.url?.path == "/v1/routines" {
+            if counter.next() == 1 {
+                return (Data(#"{"page":1,"page_count":1,"routines":[]}"#.utf8), httpResponse(url: request.url!))
+            }
+        }
+        return try await transport(request)
+    }
+
+    let client = HevyClient(transport: statefulTransport)
+    let now = BulkheadHealthCodec.parseISO8601("2026-12-14T10:00:00Z")!
+    let slotID = UUID()
+    let slot = TrainingSlot(
+        id: slotID,
+        day: "2026-12-15",
+        timeZone: "UTC",
+        title: "Push Day",
+        activity: "strength_training",
+        exercises: [StrengthExercise(name: "Barbell Bench Press", sets: 3, minReps: 6, maxReps: 8)]
+    )
+    var state = HevySyncState()
+    let report = try await client.syncPlannedRoutines(
+        apiKey: "key",
+        entries: [TrainingEntry(slot: slot)],
+        library: StrengthLibrary(),
+        state: &state,
+        now: now
+    )
+    #expect(report.createdCount == 1)
+    #expect(state.routineID(for: slotID) == "rtn-found")
+}
+
+@Test func hevyDecodingErrorNamesEndpointAndFailingKey() async throws {
+    let client = HevyClient { request in
+        (Data(#"{"wrong_key":1}"#.utf8), httpResponse(url: request.url!))
+    }
+    do {
+        _ = try await client.validateAPIKey("key")
+        Issue.record("Expected decodingFailed")
+    } catch HevyError.decodingFailed(let detail) {
+        #expect(detail.contains("GET /v1/workouts/count"))
+        #expect(detail.contains("workout_count"))
+    }
 }
