@@ -498,7 +498,7 @@ private struct AdvancedSettingsView: View {
                     LabeledContent("Watch Scheduled", value: "\(state.scheduledWatchPlans.count)")
                 }
                 if state.features.strength {
-                    LabeledContent("Hevy Synced Workouts", value: "\(state.hevyWorkouts.count)")
+                    LabeledContent("Hevy Synced Workouts", value: "\(max(state.hevyWorkouts.count, state.hevyState.totalWorkoutsSynced))")
                     LabeledContent("Hevy Templates Cached", value: "\(state.hevyState.cachedTemplates.count)")
                 }
                 if state.features.usesHealthSummary, let lastSync = state.syncStatus.lastSuccessAt {

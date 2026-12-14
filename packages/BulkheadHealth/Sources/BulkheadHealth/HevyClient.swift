@@ -244,13 +244,34 @@ public struct HevyClient: Sendable {
         throw HevyError.decodingFailed("POST /v1/routine_folders: missing routine_folder id")
     }
 
-    private struct RoutineSummary: Decodable {
-        let id: HevyFolderID
-        let title: String
+    /// Decodes integer or string Hevy resource IDs verbatim (preserving leading zeros on hex IDs).
+    private struct FlexibleStringID: Decodable, Sendable {
+        let value: String
+
+        init(from decoder: Decoder) throws {
+            let single = try decoder.singleValueContainer()
+            if let s = try? single.decode(String.self) {
+                value = s
+            } else if let n = try? single.decode(Int.self) {
+                value = String(n)
+            } else if let d = try? single.decode(Double.self), d.isFinite, let exact = Int(exactly: d) {
+                value = String(exact)
+            } else {
+                throw DecodingError.typeMismatch(
+                    String.self,
+                    .init(codingPath: decoder.codingPath, debugDescription: "Expected String or Int ID")
+                )
+            }
+        }
+    }
+
+    private struct RoutineSummary: Decodable, Sendable {
+        let id: FlexibleStringID
+        let title: String?
         let folder_id: HevyFolderID?
     }
 
-    private func fetchRoutines(apiKey: String, maxPages: Int = 10) async throws -> [RoutineSummary] {
+    private func fetchRoutines(apiKey: String, maxPages: Int = 25) async throws -> [RoutineSummary] {
         struct RoutinesPage: Decodable {
             let page: Int?
             let page_count: Int?
@@ -276,6 +297,35 @@ public struct HevyClient: Sendable {
             page += 1
         }
         return collected
+    }
+
+    private func snapshotBallastRoutines(
+        apiKey: String,
+        folderID: HevyFolderID,
+        claimedIDs: Set<String>
+    ) async throws -> (preExistingIDs: Set<String>, byTitle: [String: [String]]) {
+        var preExistingIDs = Set<String>()
+        var byTitle: [String: [String]] = [:]
+        do {
+            let existingRoutines = try await fetchRoutines(apiKey: apiKey)
+            for routine in existingRoutines where routine.folder_id == folderID {
+                let rid = routine.id.value
+                preExistingIDs.insert(rid)
+                guard !claimedIDs.contains(rid) else { continue }
+                let norm = MergedStrengthExercise.normalizeName(routine.title ?? "")
+                byTitle[norm, default: []].append(rid)
+            }
+        } catch let err as HevyError {
+            switch err {
+            case .unauthorized, .rateLimited: throw err
+            default: break
+            }
+        } catch is CancellationError {
+            throw CancellationError()
+        } catch {
+            // Non-fatal pre-lookup failure; routine creation still proceeds cleanly.
+        }
+        return (preExistingIDs, byTitle)
     }
 
     public func syncPlannedRoutines(
@@ -305,24 +355,27 @@ public struct HevyClient: Sendable {
             .sorted { ($0.slot.day, $0.slot.order, $0.slot.title) < ($1.slot.day, $1.slot.order, $1.slot.title) }
             .map(\.slot)
 
+        // Prune completed/cancelled slots BEFORE reconciling so completed weeks release their Ballast routine IDs cleanly.
+        let activePlannedKeys = Set(entries.filter { $0.status == .planned && $0.slot.isStrength }.map { $0.slot.id.uuidString })
+        state.routineIDBySlot = state.routineIDBySlot.filter { activePlannedKeys.contains($0.key) }
+        state.routineDigestBySlot = state.routineDigestBySlot.filter { activePlannedKeys.contains($0.key) }
+
         var created = 0
         var updated = 0
         var unchanged = 0
         var syncedIDs: [UUID: String] = [:]
 
-        // Reconcile existing routines inside the Ballast folder for any unmapped slots so reconnects never duplicate routines.
-        let hasUnmappedSlot = upcomingSlots.contains { state.routineIDBySlot[$0.id.uuidString] == nil }
-        var existingBallastByTitle: [String: String] = [:]
-        if hasUnmappedSlot, let existingRoutines = try? await fetchRoutines(apiKey: apiKey) {
-            let claimedIDs = Set(state.routineIDBySlot.values)
-            for routine in existingRoutines where routine.folder_id == folderID {
-                let rid = routine.id.description
-                guard !claimedIDs.contains(rid) else { continue }
-                let norm = MergedStrengthExercise.normalizeName(routine.title)
-                if existingBallastByTitle[norm] == nil {
-                    existingBallastByTitle[norm] = rid
-                }
-            }
+        // Reconcile existing routines inside the Ballast folder only when needed (unmapped slots or before a recreate POST) so steady-state digest skips make zero extra GETs.
+        var claimedIDs = Set(state.routineIDBySlot.values)
+        var preExistingBallastIDs = Set<String>()
+        var existingBallastByTitle: [String: [String]] = [:]
+        var fetchedInitialRoutines = false
+
+        if upcomingSlots.contains(where: { state.routineIDBySlot[$0.id.uuidString] == nil }) {
+            let snap = try await snapshotBallastRoutines(apiKey: apiKey, folderID: folderID, claimedIDs: claimedIDs)
+            preExistingBallastIDs = snap.preExistingIDs
+            existingBallastByTitle = snap.byTitle
+            fetchedInitialRoutines = true
         }
 
         for slot in upcomingSlots {
@@ -335,9 +388,17 @@ public struct HevyClient: Sendable {
                 now: now
             )
             let key = slot.id.uuidString
-            if state.routineIDBySlot[key] == nil,
-               let reusedID = existingBallastByTitle.removeValue(forKey: MergedStrengthExercise.normalizeName(slot.title)) {
-                state.routineIDBySlot[key] = reusedID
+            let slotNormTitle = MergedStrengthExercise.normalizeName(slot.title)
+            if state.routineIDBySlot[key] == nil, var queue = existingBallastByTitle[slotNormTitle] {
+                while let candidate = queue.first {
+                    queue.removeFirst()
+                    if !claimedIDs.contains(candidate) {
+                        state.routineIDBySlot[key] = candidate
+                        claimedIDs.insert(candidate)
+                        break
+                    }
+                }
+                existingBallastByTitle[slotNormTitle] = queue
             }
             if let existingRoutineID = state.routineIDBySlot[key], state.routineDigestBySlot[key] == digest {
                 unchanged += 1
@@ -360,34 +421,41 @@ public struct HevyClient: Sendable {
                     // Routine was deleted in Hevy by user -> recreate cleanly below.
                     state.routineIDBySlot.removeValue(forKey: key)
                     state.routineDigestBySlot.removeValue(forKey: key)
+                    claimedIDs.remove(existingRoutineID)
                 }
             }
 
+            if !fetchedInitialRoutines {
+                let snap = try await snapshotBallastRoutines(apiKey: apiKey, folderID: folderID, claimedIDs: claimedIDs)
+                preExistingBallastIDs = snap.preExistingIDs
+                existingBallastByTitle = snap.byTitle
+                fetchedInitialRoutines = true
+            }
             let postData = try JSONEncoder().encode(payload)
             let responseData = try await send(method: "POST", path: "/routines", apiKey: apiKey, body: postData)
             let newID: String
             if let parsedID = Self.parseCreatedRoutineID(from: responseData) {
                 newID = parsedID
-            } else if let fetched = try? await fetchRoutines(apiKey: apiKey),
-                      let matched = fetched.first(where: {
-                          $0.folder_id == folderID
-                              && !Set(state.routineIDBySlot.values).contains($0.id.description)
-                              && MergedStrengthExercise.normalizeName($0.title) == MergedStrengthExercise.normalizeName(slot.title)
-                      }) {
-                newID = matched.id.description
             } else {
-                throw HevyError.decodingFailed("POST /v1/routines: missing routine id")
+                let fetched = try await fetchRoutines(apiKey: apiKey)
+                // Strictly require a newly-created Ballast routine not present before POST so we never misbind a stale routine.
+                guard let matched = fetched.first(where: {
+                    $0.folder_id == folderID
+                        && !claimedIDs.contains($0.id.value)
+                        && !preExistingBallastIDs.contains($0.id.value)
+                        && MergedStrengthExercise.normalizeName($0.title ?? "") == slotNormTitle
+                }) else {
+                    throw HevyError.decodingFailed("POST /v1/routines: missing routine id")
+                }
+                newID = matched.id.value
             }
+            claimedIDs.insert(newID)
+            preExistingBallastIDs.insert(newID)
             state.routineIDBySlot[key] = newID
             state.routineDigestBySlot[key] = digest
             created += 1
             syncedIDs[slot.id] = newID
         }
-
-        // Prune tracking entries for cancelled or completed slots from state (leaves user's non-Ballast routines untouched).
-        let activePlannedKeys = Set(entries.filter { $0.status == .planned && $0.slot.isStrength }.map { $0.slot.id.uuidString })
-        state.routineIDBySlot = state.routineIDBySlot.filter { activePlannedKeys.contains($0.key) }
-        state.routineDigestBySlot = state.routineDigestBySlot.filter { activePlannedKeys.contains($0.key) }
 
         return HevyRoutineSyncReport(
             folderID: folderID,
@@ -740,37 +808,54 @@ public struct HevyClient: Sendable {
         return try JSONEncoder().encode(put)
     }
 
+    private static func isValidHevyID(_ raw: String) -> Bool {
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard trimmed == raw, (1...128).contains(trimmed.count) else { return false }
+        let lowered = trimmed.lowercased()
+        guard lowered != "null", lowered != "true", lowered != "false" else { return false }
+        return trimmed.unicodeScalars.allSatisfy { scalar in
+            (scalar.value >= 48 && scalar.value <= 57)    // 0-9
+                || (scalar.value >= 65 && scalar.value <= 90)  // A-Z
+                || (scalar.value >= 97 && scalar.value <= 122) // a-z
+                || scalar == "-" || scalar == "_"
+        }
+    }
+
     private static func parseCreatedExerciseTemplateID(from data: Data) -> String? {
         struct FlatID: Decodable {
-            let id: HevyFolderID?
-            let exercise_template_id: HevyFolderID?
+            let id: FlexibleStringID?
+            let exercise_template_id: FlexibleStringID?
         }
         struct Wrapped: Decodable {
-            struct Item: Decodable { let id: HevyFolderID }
+            struct Item: Decodable { let id: FlexibleStringID }
             let exercise_template: Item?
             let exercise: Item?
         }
         struct WrappedArray: Decodable {
-            struct Item: Decodable { let id: HevyFolderID }
+            struct Item: Decodable { let id: FlexibleStringID }
             let exercise_template: [Item]?
         }
         if let flat = try? JSONDecoder().decode(FlatID.self, from: data) {
-            if let id = flat.id?.description, !id.isEmpty { return id }
-            if let id = flat.exercise_template_id?.description, !id.isEmpty { return id }
+            if let id = flat.id?.value, isValidHevyID(id) { return id }
+            if let id = flat.exercise_template_id?.value, isValidHevyID(id) { return id }
         }
         if let wrapped = try? JSONDecoder().decode(Wrapped.self, from: data) {
-            if let id = wrapped.exercise_template?.id.description, !id.isEmpty { return id }
-            if let id = wrapped.exercise?.id.description, !id.isEmpty { return id }
+            if let id = wrapped.exercise_template?.id.value, isValidHevyID(id) { return id }
+            if let id = wrapped.exercise?.id.value, isValidHevyID(id) { return id }
         }
         if let arr = try? JSONDecoder().decode(WrappedArray.self, from: data),
-           let id = arr.exercise_template?.first?.id.description, !id.isEmpty {
+           let id = arr.exercise_template?.first?.id.value, isValidHevyID(id) {
             return id
         }
-        if let scalar = try? JSONDecoder().decode(HevyFolderID.self, from: data), !scalar.description.isEmpty {
-            return scalar.description
+        if let scalar = try? JSONDecoder().decode(FlexibleStringID.self, from: data) {
+            return isValidHevyID(scalar.value) ? scalar.value : nil
+        }
+        // Only allow plain-text ID fallback when payload is NOT valid JSON (prevents accepting null/true/false/"").
+        if (try? JSONSerialization.jsonObject(with: data, options: .fragmentsAllowed)) != nil {
+            return nil
         }
         if let raw = String(data: data, encoding: .utf8)?.trimmingCharacters(in: .whitespacesAndNewlines),
-           !raw.isEmpty, !raw.hasPrefix("{"), !raw.hasPrefix("["), !raw.contains(" "), raw.count <= 128 {
+           isValidHevyID(raw) {
             return raw
         }
         return nil
@@ -778,25 +863,25 @@ public struct HevyClient: Sendable {
 
     private static func parseCreatedRoutineID(from data: Data) -> String? {
         struct WrappedArray: Decodable {
-            struct Item: Decodable { let id: HevyFolderID }
+            struct Item: Decodable { let id: FlexibleStringID }
             let routine: [Item]?
         }
         struct WrappedSingle: Decodable {
-            struct Item: Decodable { let id: HevyFolderID }
+            struct Item: Decodable { let id: FlexibleStringID }
             let routine: Item?
         }
-        struct Flat: Decodable { let id: HevyFolderID? }
+        struct Flat: Decodable { let id: FlexibleStringID? }
 
         if let arr = try? JSONDecoder().decode(WrappedArray.self, from: data),
-           let id = arr.routine?.first?.id.description, !id.isEmpty {
+           let id = arr.routine?.first?.id.value, isValidHevyID(id) {
             return id
         }
         if let single = try? JSONDecoder().decode(WrappedSingle.self, from: data),
-           let id = single.routine?.id.description, !id.isEmpty {
+           let id = single.routine?.id.value, isValidHevyID(id) {
             return id
         }
         if let flat = try? JSONDecoder().decode(Flat.self, from: data),
-           let id = flat.id?.description, !id.isEmpty {
+           let id = flat.id?.value, isValidHevyID(id) {
             return id
         }
         return nil

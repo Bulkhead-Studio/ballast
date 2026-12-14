@@ -954,8 +954,13 @@ final class BallastAppState {
         }.value
         var state = initialState
 
+        let isCancellation: (Error) -> Bool = { error in
+            error is CancellationError || (error as? URLError)?.code == .cancelled
+        }
+
         var errors: [String] = []
         var routineSummary: String?
+        var haltSyncAfterFatalError = false
         if syncRoutines {
             do {
                 let report = try await client.syncPlannedRoutines(
@@ -969,12 +974,15 @@ final class BallastAppState {
                     routineSummary = "\(touched) routines synced"
                 }
             } catch {
-                if !(error is CancellationError) {
+                if !isCancellation(error) {
                     errors.append(error.localizedDescription)
+                    if let hevyErr = error as? HevyError, hevyErr == .unauthorized || hevyErr == .rateLimited {
+                        haltSyncAfterFatalError = true
+                    }
                 }
             }
             // Persist routine/folder/template mutations immediately so retries never duplicate them and workout sync can proceed independently.
-            if state != initialState, isHevyConnected {
+            if state != initialState, !Task.isCancelled, isHevyConnected {
                 let checkpoint = state
                 try? await Task.detached(priority: .utility) { try store.saveHevyState(checkpoint) }.value
                 hevyState = checkpoint
@@ -985,7 +993,7 @@ final class BallastAppState {
 
         var newlyUpserted: [HevyWorkoutRecord] = []
         let hadPriorCursor = !(state.lastEventCursor?.isEmpty ?? true)
-        if syncWorkouts {
+        if syncWorkouts && !haltSyncAfterFatalError {
             do {
                 let firstDelta = try await client.syncWorkouts(apiKey: apiKey, state: &state)
                 var upsertedMap = Dictionary(firstDelta.upserted.map { ($0.id, $0) }, uniquingKeysWith: { _, b in b })
@@ -1085,24 +1093,25 @@ final class BallastAppState {
                     await emitWorkoutFinishes(enrichedFinishes)
                 }
             } catch {
-                if !(error is CancellationError) {
-                    errors.append(error.localizedDescription)
-                }
-                if state != initialState, isHevyConnected {
-                    let partialState = state
-                    try? await Task.detached(priority: .utility) { try store.saveHevyState(partialState) }.value
-                    hevyState = partialState
+                if !isCancellation(error) {
+                    let message = error.localizedDescription
+                    if !errors.contains(message) {
+                        errors.append(message)
+                    }
                 }
             }
         }
 
-        guard isHevyConnected else { return }
+        guard !Task.isCancelled, isHevyConnected else { return }
+        let workoutNote = newlyUpserted.isEmpty ? nil : "\(newlyUpserted.count) new workouts"
+        let parts = [routineSummary, workoutNote].compactMap { $0 }
         if !errors.isEmpty {
             hevyError = errors.joined(separator: "\n")
+            if !parts.isEmpty {
+                hevyStatusMessage = "Hevy: " + parts.joined(separator: " · ")
+            }
         } else {
             hevyError = nil
-            let workoutNote = newlyUpserted.isEmpty ? nil : "\(newlyUpserted.count) new workouts"
-            let parts = [routineSummary, workoutNote].compactMap { $0 }
             hevyStatusMessage = parts.isEmpty ? "Up to date with Hevy" : "Hevy: " + parts.joined(separator: " · ")
             syncFeedbackTick += 1
         }
@@ -1225,25 +1234,10 @@ final class BallastAppState {
     /// Removes a workout from Ballast's local history cache, deletes its Ballast supplement/Hevy cache,
     /// cleans stale Hevy link maps, and unlinks any planned TrainingEntry.
     func deleteWorkoutFromBallast(healthWorkoutID: UUID? = nil, hevyWorkoutID: String? = nil) async {
+        await hevySyncInFlight?.value
         let store = containerStore
         let resolvedHevyID = hevyWorkoutID ?? healthWorkoutID.flatMap { hevyWorkout(forHealthID: $0)?.id }
-        var updatedState = hevyState
-        var stateChanged = false
-        if let hid = healthWorkoutID {
-            if updatedState.workoutLinkByHealthID.removeValue(forKey: hid.uuidString) != nil { stateChanged = true }
-        }
-        if let hevyID = resolvedHevyID {
-            if let mappedHealth = updatedState.healthLinkByHevyID.removeValue(forKey: hevyID) {
-                updatedState.workoutLinkByHealthID.removeValue(forKey: mappedHealth)
-                stateChanged = true
-            }
-            if updatedState.totalWorkoutsSynced > 0 {
-                updatedState.totalWorkoutsSynced -= 1
-                stateChanged = true
-            }
-        }
-        let stateToSave = stateChanged ? updatedState : nil
-        await Task.detached(priority: .utility) {
+        let savedState: HevySyncState? = await Task.detached(priority: .utility) {
             if let hid = healthWorkoutID {
                 _ = try? store.deleteWorkouts(matchingIDs: [hid])
                 try? store.deleteWorkoutSupplement(workoutID: hid)
@@ -1251,11 +1245,24 @@ final class BallastAppState {
             if let hevyID = resolvedHevyID {
                 try? store.deleteHevyWorkout(id: hevyID)
             }
-            if let stateToSave {
-                try? store.saveHevyState(stateToSave)
+            var persisted = (try? store.loadHevyState()) ?? HevySyncState()
+            let initial = persisted
+            if let hid = healthWorkoutID {
+                persisted.workoutLinkByHealthID.removeValue(forKey: hid.uuidString)
             }
+            if let hevyID = resolvedHevyID {
+                if let mappedHealth = persisted.healthLinkByHevyID.removeValue(forKey: hevyID) {
+                    persisted.workoutLinkByHealthID.removeValue(forKey: mappedHealth)
+                }
+                persisted.totalWorkoutsSynced = (try? store.loadHevyWorkouts(since: nil, limit: nil).count) ?? 0
+            }
+            if persisted != initial {
+                try? store.saveHevyState(persisted)
+                return persisted
+            }
+            return nil
         }.value
-        if let stateToSave { hevyState = stateToSave }
+        if let savedState { hevyState = savedState }
         if let hid = healthWorkoutID {
             recentWorkouts.removeAll { $0.externalUUID == hid }
             workoutSupplements.removeValue(forKey: hid)

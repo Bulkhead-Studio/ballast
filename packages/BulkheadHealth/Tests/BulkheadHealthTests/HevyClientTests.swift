@@ -460,3 +460,103 @@ private func httpResponse(url: URL, status: Int = 200) -> HTTPURLResponse {
         #expect(detail.contains("workout_count"))
     }
 }
+
+@Test func hevyMatcherVetoesEquipmentAndModifierConflictsAndNormalizesMusclePlurals() {
+    let templates: [HevyExerciseTemplate] = [
+        HevyExerciseTemplate(id: "tpl-rdl-db", title: "Single Leg Romanian Deadlift (Dumbbell)", equipment: "dumbbell"),
+        HevyExerciseTemplate(id: "tpl-inc-bench", title: "Incline Bench Press (Dumbbell)", equipment: "dumbbell"),
+        HevyExerciseTemplate(id: "tpl-bicep", title: "Bicep Curl (Dumbbell)", equipment: "dumbbell"),
+        HevyExerciseTemplate(id: "tpl-tricep", title: "Triceps Pushdown", equipment: "cable"),
+        HevyExerciseTemplate(id: "tpl-rev-fly", title: "Chest Supported Reverse Fly (Dumbbell)", equipment: "dumbbell")
+    ]
+    let lib = StrengthLibrary()
+
+    // Equipment conflict veto: Kettlebell / Barbell must NEVER match Dumbbell template.
+    #expect(HevyExerciseMatcher.match(exercise: StrengthExercise(name: "Single-leg RDL (KB)"), library: lib, templates: templates) == nil)
+    #expect(HevyExerciseMatcher.match(exercise: StrengthExercise(name: "Single-leg RDL (BB)"), library: lib, templates: templates) == nil)
+    // Modifier conflict veto: Decline must NEVER match Incline.
+    #expect(HevyExerciseMatcher.match(exercise: StrengthExercise(name: "Decline Bench Press (DB)"), library: lib, templates: templates) == nil)
+    // Symmetric plural/singular muscle matching + equipment-unspecified match still work.
+    #expect(HevyExerciseMatcher.match(exercise: StrengthExercise(name: "Biceps Curl (DB)"), library: lib, templates: templates)?.id == "tpl-bicep")
+    #expect(HevyExerciseMatcher.match(exercise: StrengthExercise(name: "Tricep Pushdown"), library: lib, templates: templates)?.id == "tpl-tricep")
+    #expect(HevyExerciseMatcher.match(exercise: StrengthExercise(name: "Chest-supported reverse fly"), library: lib, templates: templates)?.id == "tpl-rev-fly")
+}
+
+@Test func hevyCustomTemplateRejectsNonIDPayloadsAndDuplicateTitleSlotsNeverCollide() async throws {
+    // 1. Non-ID responses (null, true, empty JSON string, HTML) must NOT poison cachedTemplates; self-heal refreshes instead.
+    for bogus in ["null", "true", "\"\"", "<html>\n<body>502</body>\n</html>"] {
+        let client = HevyClient { request in
+            (Data(bogus.utf8), httpResponse(url: request.url!, status: 200))
+        }
+        do {
+            _ = try await client.createCustomExerciseTemplate(apiKey: "key", title: "Nordic Curl")
+            Issue.record("Expected decodingFailed for bogus payload: \(bogus)")
+        } catch HevyError.decodingFailed {
+            // Expected
+        }
+    }
+
+    // 2. Leading-zero numeric hex IDs stay verbatim when returned by POST /v1/exercise_templates.
+    let hexClient = HevyClient { request in
+        (Data(#"{"id":"04829173"}"#.utf8), httpResponse(url: request.url!, status: 200))
+    }
+    let hexID = try await hexClient.createCustomExerciseTemplate(apiKey: "key", title: "Custom Hex")
+    #expect(hexID == "04829173")
+
+    // 3. Duplicate-title upcoming slots (slot1 mapped to 404 deleted routine, slot2 unmapped) must never collide on one routine ID.
+    final class StateBox: @unchecked Sendable {
+        private let lock = NSLock()
+        var created = false
+        func markCreated() { lock.withLock { created = true } }
+        func isCreated() -> Bool { lock.withLock { created } }
+    }
+    let box = StateBox()
+    let transport: HevyHTTPTransport = { request in
+        guard let url = request.url else { throw HevyError.invalidEndpoint }
+        switch (request.httpMethod ?? "GET", url.path) {
+        case ("GET", "/v1/exercise_templates"):
+            return (Data(#"{"page":1,"page_count":1,"exercise_templates":[{"id":"tpl-b","title":"Bench Press (Barbell)","is_custom":false}]}"#.utf8), httpResponse(url: url))
+        case ("GET", "/v1/routine_folders"):
+            return (Data(#"{"page":1,"page_count":1,"routine_folders":[{"id":7,"title":"Ballast","index":0}]}"#.utf8), httpResponse(url: url))
+        case ("GET", "/v1/routines"):
+            if box.isCreated() {
+                let payload = #"{"page":1,"page_count":1,"routines":[{"id":"rtn-pre","title":"Push Day","folder_id":7},{"id":"rtn-new","title":"Push Day","folder_id":7}]}"#
+                return (Data(payload.utf8), httpResponse(url: url))
+            } else {
+                let payload = #"{"page":1,"page_count":1,"routines":[{"id":"rtn-pre","title":"Push Day","folder_id":7}]}"#
+                return (Data(payload.utf8), httpResponse(url: url))
+            }
+        case ("PUT", "/v1/routines/rtn-deleted"):
+            return (Data("{}".utf8), httpResponse(url: url, status: 404))
+        case ("POST", "/v1/routines"):
+            box.markCreated()
+            return (Data("{}".utf8), httpResponse(url: url, status: 201))
+        case ("PUT", "/v1/routines/rtn-pre"):
+            return (Data(#"{"routine":{"id":"rtn-pre"}}"#.utf8), httpResponse(url: url))
+        default:
+            Issue.record("Unexpected request: \(request.httpMethod ?? "") \(url.path)")
+            return (Data("{}".utf8), httpResponse(url: url, status: 404))
+        }
+    }
+
+    let client = HevyClient(transport: transport)
+    let now = BulkheadHealthCodec.parseISO8601("2026-12-14T10:00:00Z")!
+    let slot1ID = UUID()
+    let slot2ID = UUID()
+    let slot1 = TrainingSlot(id: slot1ID, day: "2026-12-14", timeZone: "UTC", title: "Push Day", activity: "strength_training", exercises: [StrengthExercise(name: "Barbell Bench Press", sets: 3, minReps: 6, maxReps: 8)])
+    let slot2 = TrainingSlot(id: slot2ID, day: "2026-12-21", timeZone: "UTC", title: "Push Day", activity: "strength_training", exercises: [StrengthExercise(name: "Barbell Bench Press", sets: 4, minReps: 8, maxReps: 10)])
+    var state = HevySyncState(routineIDBySlot: [slot1ID.uuidString: "rtn-deleted"], routineDigestBySlot: [slot1ID.uuidString: "stale"])
+
+    let report = try await client.syncPlannedRoutines(
+        apiKey: "key",
+        entries: [TrainingEntry(slot: slot1), TrainingEntry(slot: slot2)],
+        library: StrengthLibrary(),
+        state: &state,
+        now: now
+    )
+    #expect(report.createdCount == 1)
+    #expect(report.updatedCount == 1)
+    #expect(state.routineID(for: slot1ID) == "rtn-new")
+    #expect(state.routineID(for: slot2ID) == "rtn-pre")
+    #expect(state.routineID(for: slot1ID) != state.routineID(for: slot2ID))
+}
