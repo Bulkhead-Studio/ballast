@@ -281,8 +281,8 @@ import BulkheadHealth
     let startDay = BulkheadHealthCodec.parseISO8601("2026-12-14T10:00:00Z")!
 
     let oldSlot = TrainingSlot(id: completedSlotID, day: "2026-01-10", title: "Old Bench", activity: "strength_training")
-    let slotA = TrainingSlot(id: plannedSlotA, day: "2026-12-14", title: "Session A", order: 0, activity: "strength_training")
-    let slotB = TrainingSlot(id: plannedSlotB, day: "2026-12-14", title: "Session B", order: 1, activity: "strength_training")
+    let slotA = TrainingSlot(id: plannedSlotA, day: "2026-12-14", order: 0, title: "Session A", activity: "strength_training")
+    let slotB = TrainingSlot(id: plannedSlotB, day: "2026-12-14", order: 1, title: "Session B", activity: "strength_training")
     try await state.saveTraining([
         .put(oldSlot),
         .link(completedSlotID, workoutID: oldHKID),
