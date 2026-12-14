@@ -671,7 +671,9 @@ private func buildBaselineHistory(
             wristTemperatureCelsius: 36.4,
             daytimeAverageHeartRateBPM: 68
         ),
-        activity: DailyActivitySummary(steps: 9840.0, activeEnergyKcal: 620, exerciseMinutes: 48)
+        activity: DailyActivitySummary(steps: 9840.0, activeEnergyKcal: 620, exerciseMinutes: 48),
+        bodyComposition: BodyCompositionSummary(weightKg: 78.4),
+        nutrition: NutritionSummary(energyKcal: 2250)
     )
 
     let engine = BallastPhysiologyEngine(sleepGoalHours: 7.5, timeZone: utc)
@@ -714,7 +716,12 @@ private func buildBaselineHistory(
     #expect(decodedPoint.respiratoryRateBPM == nil)
 
     // AgentGrant forwarding preserves new cockpit activity and enriched trend fields while still redacting gated scopes.
-    let recoveryOnly = AgentGrant(scopes: [.recoveryRead])
+    #expect(cockpit.bodyComposition?.weightKg == 78.4)
+    #expect(cockpit.nutrition?.energyKcal == 2250)
+    #expect(pt.weightKg == 78.4)
+    #expect(pt.energyKcal == 2250)
+
+    let recoveryOnly = AgentGrant(agentID: "test", capabilities: [.recoveryRead])
     let narrowedCockpit = recoveryOnly.cockpit(cockpit)
     #expect(narrowedCockpit.activity?.steps == 9840.0)
     #expect(narrowedCockpit.bodyComposition == nil)
