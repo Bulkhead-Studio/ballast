@@ -82,6 +82,7 @@ public struct HevyExerciseTemplate: Codable, Equatable, Identifiable, Sendable {
     public let id: String
     public let title: String
     public let type: String
+    public var usesAssistance: Bool { type == "bodyweight_assisted_reps" || type == "assisted_bodyweight_reps" }
     public let primaryMuscleGroup: String
     public let secondaryMuscleGroups: [String]
     public let equipment: String?
@@ -178,6 +179,10 @@ public struct HevyLoggedSet: Codable, Equatable, Sendable {
         rpe = try c.decodeIfPresent(Double.self, forKey: .rpe)
     }
 
+    public var isPerformed: Bool {
+        type.isWorking && ((reps ?? 0) > 0 || (durationSeconds ?? 0) > 0 || (distanceMeters ?? 0) > 0)
+    }
+
     public var tonnageKg: Double {
         guard type.isWorking, let w = weightKg, w > 0, let r = reps, r > 0 else { return 0 }
         return w * Double(r)
@@ -240,7 +245,7 @@ public struct HevyLoggedExercise: Codable, Equatable, Sendable {
     }
 
     public var workingSets: [HevyLoggedSet] {
-        sets.filter(\.type.isWorking)
+        sets.filter(\.isPerformed)
     }
 
     public var tonnageKg: Double {
@@ -336,8 +341,12 @@ public struct HevyWorkoutRecord: Codable, Equatable, Identifiable, Sendable {
         exercises.reduce(0) { $0 + $1.sets.count }
     }
 
-    public var totalTonnageKg: Double {
-        exercises.reduce(0) { $0 + $1.tonnageKg }
+    public var totalTonnageKg: Double { totalTonnageKg(templates: [:]) }
+
+    public func totalTonnageKg(templates: [String: HevyExerciseTemplate]) -> Double {
+        exercises.reduce(0) { total, exercise in
+            total + (templates[exercise.exerciseTemplateId]?.usesAssistance == true ? 0 : exercise.tonnageKg)
+        }
     }
 
     public var dayString: String {
@@ -819,7 +828,7 @@ public enum HevyExerciseMatcher: Sendable {
         case "quadriceps": return [.quads]
         case "hamstrings": return [.hamstrings]
         case "glutes": return [.glutes]
-        case "adductors", "abductors": return [.adductors]
+        case "adductors": return [.adductors]
         case "calves": return [.calves]
         case "abdominals": return [.core]
         default: return []

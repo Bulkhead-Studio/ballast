@@ -22,7 +22,6 @@ extension AgentGrant {
             day: original.day, generatedAt: original.generatedAt, baselineDaysUsed: original.baselineDaysUsed,
             recovery: original.recovery, sleep: original.sleep, strain: original.strain, stress: original.stress,
             energyBank: original.energyBank, healthMonitor: original.healthMonitor,
-            healthspan: records && body ? original.healthspan : nil,
             bodyComposition: body ? original.bodyComposition : nil, nutrition: nutrition ? original.nutrition : nil,
             timeline: timeline, personalRecords: records ? original.personalRecords : [],
             limitedAccessWarning: original.limitedAccessWarning, vitalsBaselines: original.vitalsBaselines,
@@ -67,7 +66,7 @@ extension AgentGrant {
         }
         var report = BallastTrendsReport(
             daysRequested: original.daysRequested, points: points,
-            healthspan: records && body ? original.healthspan : nil, personalRecords: records ? original.personalRecords : [],
+            personalRecords: records ? original.personalRecords : [],
             sleepRegularityIndex: original.sleepRegularityIndex, latestACWR: original.latestACWR, vitals: original.vitals
         )
         if body { report.bodyTrends = original.bodyTrends }

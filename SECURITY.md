@@ -1,39 +1,39 @@
 # Security and privacy
 
-Bulkhead Studio operates no app backend, user accounts, analytics pipeline, or crash collector. Ballast can share data through Apple services, an opt-in direct Hevy API connection, a trusted Mac MCP client, or a user-configured webhook; each connection has its own explicit controls.
+Bulkhead Studio runs no backend, account service, analytics pipeline or crash collector. Gram, GramWidget and Tare have no network client. Ballast can share data through your private Apple account, a Mac MCP client and an optional HTTPS receiver.
 
 ## Storage and access
 
-- Apple Health holds authorized measurements, workouts, and medications. On iPhone, Ballast keeps Health mirrors (`workouts/`, `daily/`, `derived/`, `medications/`) in a rebuildable device-local cache and stores only Ballast-owned training semantics (`config/`, `training/`, workout supplements, `conditions/`, `journal/`, `inbox/`) in the [private iCloud container](packages/BulkheadHealth/Sources/BulkheadHealth/ContainerFileStore.swift). Apple Health deletions purge matching cached workouts before the sync anchor advances; revoking HealthKit medication access purges cached and mirrored medication snapshots on the next sync. Turning on **Settings → Ballast MCP** mirrors Health snapshots into your private iCloud container for a paired Mac client; turning it off purges mirrored Health files from iCloud. Check **Settings → Advanced & Diagnostics** before relying on Mac sync.
-- The [food log](apps/ballast/Nutrition/NutritionRootView.swift) lives in the local App Group shared with the widget. Health export, agent meal requests and target changes are separate paths. [Scale](apps/ballast/Scale/) pairs over Bluetooth and keeps held readings and settings on the phone.
-- Changing [features](packages/BulkheadHealth/Sources/BulkheadHealth/BallastFeatures.swift) narrows available tools and keeps saved history. Review Health permissions separately in Apple Health.
+- Apple Health holds measurements and workouts. Ballast uses a rebuildable local Health cache and keeps the training calendar, agent permissions and requests in its [private iCloud container](packages/BulkheadHealth/Sources/BulkheadHealth/ContainerFileStore.swift). Earlier supplemental records stay there. Review each app’s Health permissions in Apple Health.
+- [Gram](apps/gram/README.md) and its widget use the existing local nutrition App Group. Ballast retains that entitlement for continuity during the upgrade. Gram alone manages the food log and optional dietary export.
+- [Tare](apps/tare/README.md) communicates with the scale over Bluetooth. A dedicated [device-only Keychain group](packages/BulkheadCore/Sources/BulkheadCore/TareHandoff.swift) transfers selected settings and held readings from Ballast to Tare. Health permissions and pending write or deletion requests stay with their original app.
 
-## External AI and Ballast MCP
+## Ballast MCP
 
-**Ballast MCP** starts off. Turning it on enables external MCP clients over your private iCloud container (and optional Tailscale Streamable HTTP worker) for the features currently enabled in Ballast. In-app ChatGPT sign-in is disabled in the UI so AI coaching stays external through MCP; the underlying [tool policy](tools/ballast-mcp/Sources/BallastMCPCore/ToolAccess.swift) enforces feature scopes and capability checks on both discovery and invocation.
+MCP starts off. Pairing uses your private iCloud container for public keys and a short confirmation code derived on both devices. Approved Health snapshots travel [directly over the local network](packages/BulkheadHealth/Sources/BulkheadHealth/RippleLinkTransport.swift). The Mac uses a [locally encrypted snapshot](packages/BulkheadHealth/Sources/BulkheadHealth/RippleSnapshot.swift) for up to seven days after the last successful read. **Agent access** controls each named client’s reads, ability to schedule workouts and private HTTP use. The [tool policy](tools/ballast-mcp/Sources/BallastMCPCore/ToolAccess.swift) checks permissions on discovery and execution. An agent ID alone grants no access. Clients that previously had access to a subset of sports need a new grant to read all recorded workouts.
 
-By default, external program changes (including custom exercise definitions) auto-apply with Undo on the managing iPhone; toggle **Require approval for changes** in **Settings** if you want manual proposal review. Turning **Ballast MCP** off immediately blocks new tool calls once the updated config reaches the Mac via iCloud sync and purges mirrored Health snapshots. [Recent Actions](packages/BulkheadHealth/Sources/BulkheadHealth/AgentActivity.swift) retains up to 24 command names, timestamps and opaque IDs per client and omits reads and payloads.
+Authorized changes apply automatically unless **Require approval for changes** is on. Review requests and eligible undo actions on the managing iPhone. [Recent activity](packages/BulkheadHealth/Sources/BulkheadHealth/AgentActivity.swift) keeps up to 24 command names, timestamps and opaque IDs per client. It omits reads and payloads.
 
-[Mac setup](tools/ballast-mcp/README.md) uses a separate worker per client. Private HTTP binds to loopback (`127.0.0.1`) for Tailscale Serve and requires a dedicated bearer token or OAuth binding. Token introspection sends the access token to the configured authorization server; tool arguments and results stay out of that exchange. Anyone with the credential can act within the grant.
+Turning off MCP stops new transfers. When the Mac receives the change through iCloud, it withdraws access and removes its cached snapshot. Individual grant changes also take effect when received. Pause or quit Ballast on the Mac for immediate cutoff. An agent may already have forwarded results to its model provider. Trust the Mac account, launcher and client, and use synthetic data for testing.
 
-Trust the Mac account, launcher, container and client. A local client can forward results to a remote model. Use local processing on your own Apple devices for personal Health data. Keep real endpoints off the public internet and hosted connectors. Test other clients with isolated synthetic data. To cut off new requests immediately, stop the worker. Phone revocation propagates over iCloud sync and cannot recall results already returned.
+[Mac setup](tools/ballast-mcp/README.md) uses one worker per client. Private HTTP binds to loopback and requires a dedicated bearer token or OAuth binding. Token introspection sends the token to the configured authorization server without tool arguments or results. Anyone with the credential can act within the grant. Keep real endpoints private.
 
-## Hevy integration (opt-in)
+## After a run
 
-Connecting [Hevy](packages/BulkheadHealth/Sources/BulkheadHealth/HevyClient.swift) is strictly optional and starts off. Your Hevy Pro API key is stored exclusively in the iPhone Keychain (never in `UserDefaults`, iCloud, logs, or Mac `ballast-mcp`). Ballast communicates directly over HTTPS to `api.hevyapp.com/v1` with zero proxy server, writes planned strength routines only inside a dedicated **Ballast** folder (never modifying routines outside it), and saves synced set-by-set workout history into Ballast’s private iCloud semantic container so Mac `ballast-mcp` can read strength volume without holding a Hevy credential.
+**Workout notifications** offers a paired Mac first. You must opt in separately on the Mac with an eligible read-only agent. A new run can start a local CLI and send duration, distance and pace to the client’s model provider. Check provider history and pricing before enabling. [Run review](apps/ballast-mac/Sources/AfterRun.swift) skips old runs and repeated deliveries. Pausing cancels queued work. Data already sent cannot be recalled.
 
-## Webhooks
+## Advanced HTTPS webhooks
 
-Configure an HTTPS receiver you control under **Settings → Post-Workout AI Wake**. Ballast stores the endpoint and authentication secret in Keychain. **Test Ping** sends `ballast.ping`. Choose the payload before enabling delivery.
+**Settings → Workout notifications → Advanced → HTTPS webhooks** stores the endpoint and authentication secret in Keychain. The upgrade pauses existing deliveries because the selection of Health categories changed. Review the payload, enable delivery and save to resume. **Test Ping** sends `ballast.ping`.
 
-- **Workout finished** sends [`workout.finished`](packages/BulkheadHealth/Sources/BulkheadHealth/WorkoutFinish.swift) for new lifts and runs after opt-in. The event identifies the workout, optional planned session, sport, completion time, and optional Hevy summary counts (working sets, tonnage). It excludes vitals, GPS routes, and raw Health samples.
-- **Full Health deltas** shares workout records and daily summaries through `workout.synced` and `daily.updated`. This mode can disclose sensitive Health fields to the receiver.
+- **Workout finished** sends [`workout.finished`](packages/BulkheadHealth/Sources/BulkheadHealth/WorkoutFinish.swift) for new runs after opt-in. It includes the workout ID, sport, completion time and optional session ID and title. It excludes vitals, GPS routes and raw Health samples.
+- **Full Health deltas** sends workout records across sports and daily summaries through `workout.synced` and `daily.updated`. This can include sensitive recovery and dietary totals.
 
 The [dispatcher](packages/BulkheadHealth/Sources/BulkheadHealth/WebhookDispatcher.swift) queues failed deliveries locally and retries due events with backoff. The default queue holds 200 deliveries with up to eight attempts each. Receivers should deduplicate `Idempotency-Key` and return a 2xx response. **Flush** retries due items. Changing the endpoint or event mode clears pending deliveries.
 
 ### Workout finished event
 
-The following lift is synthetic.
+The following run is synthetic.
 
 ```json
 {
@@ -44,7 +44,7 @@ The following lift is synthetic.
   "timestamp": "2026-12-12T13:20:00Z",
   "finish": {
     "id": "00000000-0000-4000-8000-000000000001",
-    "sport": "strength",
+    "sport": "run",
     "finishedAt": "2026-12-12T13:20:00Z",
     "sessionID": "00000000-0000-4000-8000-000000000002"
   }

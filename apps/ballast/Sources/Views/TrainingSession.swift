@@ -21,6 +21,19 @@ struct TrainingSession: Identifiable {
     let activity: String
     let status: PlannedWorkoutStatus
     let slot: TrainingSlot?
+    let delivery: TrainingDelivery
+
+    var deliveryLabel: String {
+        if status == .scheduled { return "Scheduled" }
+        if let slot, slot.time == nil { return "Needs time" }
+        switch delivery {
+        case .capacity: return "Watch full"
+        case .outsideWindow: return "Outside 7 days"
+        case .unavailable: return "Unavailable"
+        case .unconfirmed, .scheduled: return "Unconfirmed"
+        default: return "Pending"
+        }
+    }
 
     func isUpcoming(at now: Date) -> Bool {
         guard let date = id.minute, status == .pending || status == .scheduled else { return false }
@@ -42,10 +55,11 @@ struct TrainingSession: Identifiable {
 
     static func schedule(entries: [TrainingEntry], watch: [ScheduledWatchPlanSummary]) -> [Self] {
         var rows: [ID: Self] = [:]
+        let occurrences = Dictionary(grouping: watch) { ID($0.id, $0.scheduledDate) }
         for item in watch {
             let id = ID(item.id, item.scheduledDate)
             rows[id] = Self(id: id, title: item.displayName, activity: item.activityType,
-                            status: item.isComplete ? .completed : .scheduled, slot: nil)
+                            status: item.isComplete ? .completed : .scheduled, slot: nil, delivery: .scheduled)
         }
         for entry in entries {
             let slot = entry.slot
@@ -54,9 +68,16 @@ struct TrainingSession: Identifiable {
                 rows[id] = nil
                 continue
             }
-            let status: PlannedWorkoutStatus = entry.status == .completed ? .completed :
-                rows[id]?.status ?? (entry.delivery == .scheduled ? .scheduled : .pending)
-            rows[id] = Self(id: id, title: slot.title, activity: slot.activity, status: status, slot: slot)
+            let status: PlannedWorkoutStatus
+            if entry.status == .completed || rows[id]?.status == .completed {
+                status = .completed
+            } else if entry.delivery == .scheduled, let plan = slot.watchPlan,
+                      let matches = occurrences[id], matches.count == 1, matches[0].matches(plan) {
+                status = .scheduled
+            } else {
+                status = .pending
+            }
+            rows[id] = Self(id: id, title: slot.title, activity: slot.activity, status: status, slot: slot, delivery: entry.delivery)
         }
         return rows.values.sorted {
             let a = $0.orderKey, b = $1.orderKey

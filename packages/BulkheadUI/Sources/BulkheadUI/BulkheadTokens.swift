@@ -21,13 +21,13 @@ public enum BulkheadPalette {
 public enum BallastTheme {
     public static func canvas(for scheme: ColorScheme) -> Color {
         scheme == .dark
-            ? Color(red: 0.035, green: 0.047, blue: 0.055) // Obsidian Deck #090C0E
-            : Color(red: 0.957, green: 0.965, blue: 0.961) // Daylight Chart #F4F6F5
+            ? Color(red: 0.105, green: 0.118, blue: 0.140)
+            : Color(red: 0.949, green: 0.957, blue: 0.976)
     }
 
     public static func card(for scheme: ColorScheme) -> Color {
         scheme == .dark
-            ? Color(red: 0.071, green: 0.090, blue: 0.106) // Machined Slate #12171B
+            ? Color(red: 0.168, green: 0.182, blue: 0.219)
             : Color.white                                  // Pure Instrument White #FFFFFF
     }
 

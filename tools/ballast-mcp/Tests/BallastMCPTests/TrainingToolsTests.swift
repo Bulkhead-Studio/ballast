@@ -3,6 +3,7 @@
 // WHY: A retry after reconnect must preserve the same session IDs and the original receipt.
 
 import Foundation
+import Synchronization
 import Testing
 import WorkoutKit
 import BulkheadHealth
@@ -31,18 +32,28 @@ private func invoke(
     return output
 }
 
-@Test func programToolsAdvertiseStructuredSchemasAndBoundedActions() throws {
-    let all = BallastMCPServer.toolDefinitions()
-    for name in ["get_training_context", "get_training_program", "preview_training_change", "apply_training_change"] {
-        let tool = try #require(all.first { $0.objectValue?["name"] == .string(name) }?.objectValue)
-        #expect(tool["outputSchema"]?.objectValue?["type"] == .string("object"))
+@Test func trainingSchemasKeepOneBoundedBatchAndAHandleOnlyApply() throws {
+    let names = ["read_training", "preview_training_change", "apply_training_change"]
+    let tools = ToolSchemas.training
+    #expect(Set(names) == ToolSchemas.trainingNames)
+    #expect(try JSONEncoder().encode(tools).count < 8_000)
+    for name in names {
+        let tool = try #require(tools.first { $0.objectValue?["name"] == .string(name) }?.objectValue)
         #expect(tool["annotations"]?.objectValue?["readOnlyHint"] == .bool(name != "apply_training_change"))
-        if name.contains("change") {
-            let actions = try #require(tool["inputSchema"]?.objectValue?["properties"]?.objectValue?["actions"]?.objectValue)
+        let fields = try #require(tool["inputSchema"]?.objectValue?["properties"]?.objectValue)
+        if name == "preview_training_change" {
+            let actions = try #require(fields["actions"]?.objectValue)
             #expect(actions["maxItems"] == .int(512))
             #expect(actions["items"] != nil)
+        } else if name == "apply_training_change" {
+            #expect(fields == ["draft_id": ToolSchemas.uuid])
         }
     }
+}
+
+private func draftArgument(_ preview: ToolFields) throws -> String {
+    let id = try #require(preview["draft_id"]?.stringValue)
+    return #"{"draft_id":"\#(id)"}"#
 }
 
 @Test func mixedProgramPreviewIsPureAndSubmitSurvivesReconnect() async throws {
@@ -58,64 +69,75 @@ private func invoke(
     "change_id":"\(changeID)","base_revision":0,"actions":[
         {"kind":"program","program":{"id":"\(programID)","name":"Hybrid","start_day":"\(start)","time_zone":"UTC","weeks":8}},
         {"kind":"put","repeat_weeks":8,"slot":{"id":"\(UUID().uuidString)","program_id":"\(programID)","title":"Track","day":"\(start)","time":"08:00","time_zone":"UTC","kind":"custom","blocks":[{"iterations":6,"work":{"goal_kind":"distanceMeters","goal_value":400},"recovery":{"goal_kind":"timeSeconds","goal_value":90}}]}},
-        {"kind":"put","repeat_weeks":8,"slot":{"id":"\(UUID().uuidString)","program_id":"\(programID)","title":"Upper","day":"\(start)","time":"18:00","time_zone":"UTC","activity":"strength_training","exercises":[{"name":"Row","sets":3,"min_reps":8,"max_reps":10,"unit":"kg","rest_seconds":90}]}}
+        {"kind":"put","repeat_weeks":8,"slot":{"id":"\(UUID().uuidString)","program_id":"\(programID)","title":"Ride","day":"\(start)","time":"18:00","time_zone":"UTC","activity":"cycling","goal":{"goal_kind":"timeSeconds","goal_value":1200}}}
     ]
     """
-    let context = try await invoke(server, "get_training_context")
+    let context = try await invoke(server, "read_training")
     #expect(context["revision"] == .int(0))
     let preview = try await invoke(server, "preview_training_change", "{\(body)}")
     let digest = try #require(preview["digest"]?.stringValue)
     #expect(preview["created"] == .int(16))
     #expect(preview["affected_ids"]?.arrayValue?.count == 16)
     #expect(preview["requires_approval"] == .bool(false))
-    let before = try await invoke(server, "get_training_program")
+    let before = try await invoke(server, "read_training", #"{"view":"program"}"#)
     #expect(before["sessions"] == .array([]))
     let wrong = "{\(body),\"digest\":\"\(String(repeating: "0", count: 64))\"}"
     _ = try await invoke(server, "apply_training_change", wrong, fails: true)
-    let submit = "{\(body),\"digest\":\"\(digest)\"}"
+    let submit = try draftArgument(preview)
+    let competing = try await invoke(server, "preview_training_change",
+        "{\(body.replacingOccurrences(of: changeID, with: UUID().uuidString))}")
     let receipt = try await invoke(server, "apply_training_change", submit)
     #expect(receipt["status"] == .string("queued"))
+    let queued = try await invoke(server, "read_training", #"{"view":"pending","status":"pending"}"#)
+    let ids = try #require(queued["workouts"]?.arrayValue).compactMap { $0.objectValue?["id"]?.stringValue }
+    #expect(ids.count == 16)
+    #expect(Set(ids) == Set(preview["affected_ids"]?.arrayValue?.compactMap(\.stringValue) ?? []))
+    let duplicate = try await invoke(server, "apply_training_change", draftArgument(competing), fails: true)
+    #expect(duplicate["error"]?.objectValue?["code"] == .string("conflict"))
     #expect(try BallastCommandRouter(store: store).trainingReviewMailbox().requests.isEmpty)
-    let restarted = BallastMCPServer(store: store)
-    let replay = try await invoke(restarted, "apply_training_change", submit)
+    #expect(receipt["digest"] == .string(digest))
+    let replay = try await invoke(server, "apply_training_change", submit)
     #expect(receipt == replay)
-    let lookup = try await invoke(restarted, "get_training_program", #"{"change_id":"\#(changeID)"}"#)
+    let restarted = BallastMCPServer(store: store)
+    _ = try await invoke(restarted, "apply_training_change", submit, fails: true)
+    let lookup = try await invoke(restarted, "read_training", #"{"view":"program","change_id":"\#(changeID)"}"#)
     #expect(lookup["receipt"] == .object(receipt))
     #expect(lookup["sessions"] == .array([]))
     #expect(try store.loadPlannedWorkouts().isEmpty)
     _ = try await phone.processInbox()
-    let query = #"{"program_id":"\#(programID)","from_day":"\#(start)","through_day":"\#(start)","detail":true,"limit":1}"#
-    let page = try await invoke(server, "get_training_program", query)
+    let query = #"{"view":"program","program_id":"\#(programID)","from_day":"\#(start)","through_day":"\#(start)","detail":true,"limit":1}"#
+    let page = try await invoke(server, "read_training", query)
     #expect(page["total"] == .int(2))
     #expect(page["next_offset"] == .int(1))
     let first = try #require(page["sessions"]?.arrayValue?.first?.objectValue)
     #expect(first["program_id"] == .string(programID))
     #expect(first["slot"]?.objectValue?["blocks"]?.arrayValue?.count == 1)
-    let second = try await invoke(server, "get_training_program", #"{"limit":1,"offset":1,"detail":true}"#)
-    let lift = try #require(second["sessions"]?.arrayValue?.first?.objectValue)
-    #expect(lift["slot"]?.objectValue?["exercises"]?.arrayValue?.first?.objectValue?["rest_seconds"] == .int(90))
+    let second = try await invoke(server, "read_training", #"{"view":"program","limit":1,"offset":1,"detail":true}"#)
+    let ride = try #require(second["sessions"]?.arrayValue?.first?.objectValue)
+    #expect(ride["slot"]?.objectValue?["activity"] == .string("cycling"))
+    #expect(ride["slot"]?.objectValue?["exercises"] == nil)
     let accepted = try await invoke(server, "apply_training_change", submit)
     #expect(accepted["status"] == .string("accepted"))
     #expect(accepted["revision"] == .int(1))
-    let status = try await invoke(server, "get_training_program", #"{"change_id":"\#(changeID)"}"#)
+    let status = try await invoke(server, "read_training", #"{"view":"program","change_id":"\#(changeID)"}"#)
     #expect(status["receipt"] == .object(accepted))
     #expect(status["sessions"] == .array([]))
-    let summary = try await invoke(server, "get_training_program")
-    let details = try await invoke(server, "get_training_program", #"{"detail":true}"#)
+    let summary = try await invoke(server, "read_training", #"{"view":"program"}"#)
+    let details = try await invoke(server, "read_training", #"{"view":"program","detail":true}"#)
     #expect(summary["total"] == .int(16))
     #expect(summary["sessions"]?.arrayValue?.first?.objectValue?["slot"] == nil)
     let bytes = try JSONEncoder().encode(summary).count
     let detailBytes = try JSONEncoder().encode(details).count
     #expect(bytes < detailBytes)
     let firstID = try #require(first["id"]?.stringValue)
-    let only = try await invoke(server, "get_training_program", #"{"session_id":"\#(firstID)"}"#)
+    let only = try await invoke(server, "read_training", #"{"view":"program","session_id":"\#(firstID)"}"#)
     #expect(only["sessions"] == .array([.object(first)]))
     let interval = try #require(first["slot"]?.objectValue?["blocks"]?.arrayValue?.first?.objectValue)
     #expect(interval["work"]?.objectValue?["goal_kind"] == .string("distanceMeters"))
     #expect(interval["recovery"]?.objectValue?["goal_value"] == .int(90))
     try await grantAccess(store, agentID: "other")
     let other = BallastMCPServer(store: store, agentID: "other")
-    _ = try await invoke(other, "get_training_program", #"{"change_id":"\#(changeID)"}"#, fails: true)
+    _ = try await invoke(other, "read_training", #"{"view":"program","change_id":"\#(changeID)"}"#, fails: true)
 }
 
 @Test func unsupportedOrAmbiguousRequestsFailBeforeQueueing() async throws {
@@ -133,51 +155,11 @@ private func invoke(
     ] {
         _ = try await invoke(server, "preview_training_change", "{\(prefix),\"actions\":[\(action)]}", fails: true)
     }
-    for query in [#"{"from_day":"2027-02-30"}"#, #"{"from_day":"2027-05-02","through_day":"2027-05-01"}"#, #"{"agent_id":"other"}"#] {
-        _ = try await invoke(server, "get_training_program", query, fails: true)
+    for query in [#"{"view":"program","from_day":"2027-02-30"}"#, #"{"view":"program","from_day":"2027-05-02","through_day":"2027-05-01"}"#,
+                  #"{"agent_id":"other"}"#, #"{"view":"context","limit":2}"#, #"{"view":"pending","offset":0}"#,
+                  #"{"view":"status"}"#, #"{"view":"program","status":"pending"}"#] {
+        _ = try await invoke(server, "read_training", query, fails: true)
     }
-}
-
-@Test func oneOffRetriesWithoutIDReturnTheSameRequest() async throws {
-    let dir = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
-    defer { try? FileManager.default.removeItem(at: dir) }
-    let store = CoordinatedContainerFileStore(rootURL: dir)
-    let args = #"{"kind":"singleGoal","display_name":"Easy","activity_type":"running","single_goal":{"goal_kind":"timeSeconds","goal_value":1200}}"#
-    try await grantAccess(store)
-    let first = try await invoke(BallastMCPServer(store: store), "schedule_watch_workout", args)
-    let replay = try await invoke(BallastMCPServer(store: store), "schedule_watch_workout", args)
-    #expect(first == replay)
-    #expect(first["receipt"]?.objectValue?["status"] == .string("queued"))
-    #expect(try store.loadPlannedWorkouts().isEmpty)
-}
-
-@Test func legacyMoveAndCancellationRequireTheObservedRevisionAndNeverResurrect() async throws {
-    let dir = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
-    defer { try? FileManager.default.removeItem(at: dir) }
-    let store = CoordinatedContainerFileStore(rootURL: dir)
-    let phone = try await grantAccess(store)
-    let server = BallastMCPServer(store: store)
-    let id = UUID().uuidString
-    let original = #"{"id":"\#(id)","kind":"singleGoal","activity_type":"running","display_name":"Steady"}"#
-    let proposed = try await invoke(server, "schedule_watch_workout", original)
-    func approve(_ response: [String: JSONValue]) async throws {
-        let receipt = try #require(response["receipt"]?.objectValue)
-        let change = try #require(receipt["id"]?.stringValue.flatMap(UUID.init(uuidString:)))
-        let digest = try #require(receipt["digest"]?.stringValue)
-        try await phone.review(change, digest: digest, approve: true, now: Date())
-    }
-    try await approve(proposed)
-    let stale = #"{"id":"\#(id)","base_revision":0,"kind":"singleGoal","activity_type":"running","display_name":"Revised"}"#
-    _ = try await invoke(server, "schedule_watch_workout", stale, fails: true)
-    _ = try await invoke(server, "cancel_planned_workout", #"{"id":"\#(id)","base_revision":0}"#, fails: true)
-    let cancelled = try await invoke(server, "cancel_planned_workout", #"{"id":"\#(id)","base_revision":1}"#)
-    try await approve(cancelled)
-    let prior = try await invoke(server, "schedule_watch_workout", original)
-    #expect(prior["receipt"]?.objectValue?["revision"] == .int(1))
-    let calendar = try await invoke(server, "get_training_program")
-    #expect(calendar["revision"] == .int(2))
-    #expect(calendar["sessions"]?.arrayValue?.first?.objectValue?["status"] == .string("cancelled"))
-    #expect(try BallastCommandRouter(store: store).pendingTraining(agentID: "local").isEmpty)
 }
 
 @Test func trainingIdentityAndPermissionStayOutsideToolArguments() async throws {
@@ -186,13 +168,13 @@ private func invoke(
     let store = CoordinatedContainerFileStore(rootURL: dir)
     try await grantAccess(store, agentID: "planner")
     let server = BallastMCPServer(store: store, agentID: "planner")
-    let context = try await invoke(server, "get_training_context")
+    let context = try await invoke(server, "read_training")
     #expect(context["agent_id"] == .string("planner"))
     _ = try await invoke(server, "set_ballast_config", #"{"ballast_mcp_scope":true}"#, fails: true)
     _ = try await invoke(server, "set_ballast_config", #"{"training_grant":{}}"#, fails: true)
     _ = try BallastCommandRouter(store: store).updateConfig(BallastConfigPatch(ballastMCPScope: false))
     _ = try await invoke(server, "set_ballast_config", #"{"ballast_mcp_scope":true}"#, fails: true)
-    _ = try await invoke(server, "get_training_context", fails: true)
+    _ = try await invoke(server, "read_training", fails: true)
     #expect(try store.loadConfig()?.scopes.ballastMCP == false)
 }
 
@@ -210,13 +192,13 @@ private func invoke(
     let preview = try await invoke(server, "preview_training_change", body)
     #expect(preview["watch_changes"] == .int(0))
     #expect(preview["digest"]?.stringValue?.isEmpty == false)
-    let calendar = try await invoke(server, "get_training_program")
+    let calendar = try await invoke(server, "read_training", #"{"view":"program"}"#)
     #expect(calendar["programs"] == .array([]))
 }
 
 @discardableResult
 func grantAccess(_ store: any HealthContainerStore, agentID: String = "local",
-                 capabilities: Set<AgentCapability> = Set(AgentCapability.allCases)) async throws -> WorkoutInboxProcessor {
+                 capabilities: Set<AgentCapability> = AgentCapability.bridge) async throws -> WorkoutInboxProcessor {
     _ = try BallastCommandRouter(store: store).updateConfig(.init(ballastMCPScope: true))
     let device = try BallastCommandRouter(store: store).trainingCalendar().ownerID ?? UUID()
     let phone = WorkoutInboxProcessor(store: store, scheduler: OfflineWatch(), deviceID: device)
@@ -245,15 +227,17 @@ private struct OfflineWatch: WatchWorkoutScheduling {
     let phone = WorkoutInboxProcessor(store: store, scheduler: OfflineWatch(), deviceID: UUID())
     let a = BallastMCPServer(store: store, agentID: "first")
     let b = BallastMCPServer(store: store, agentID: "second")
-    let tool = "get_training_change_status"
+    _ = try router.updateConfig(.init(ballastMCPScope: true, requireAgentApprovalScope: true))
+    let tool = "read_training"
     func proposed(_ agent: String) async throws -> TrainingReceipt {
         let program = TrainingProgram(name: "Private title", startDay: "2027-03-08", timeZone: "UTC", weeks: 1)
         let batch = TrainingBatch(id: UUID(), baseRevision: 0, actions: [.program(program)])
-        let preview = try router.trainingPreview(batch, agentID: agent)
-        return try await router.submitTraining(batch, digest: preview.digest, agentID: agent)
+        let draft = AgentGrant(agentID: agent, capabilities: [.privateAccess, .trainingRead, .trainingWrite])
+        let issued = try await phone.setAgentGrant(agentID: agent, grant: draft)
+        let grant = try #require(issued)
+        let preview = try router.trainingPreview(batch, agentID: agent, grantID: grant.id)
+        return try await router.submitTraining(batch, digest: preview.digest, agentID: agent, grantID: grant.id)
     }
-    let first = try await proposed("first")
-    let second = try await proposed("second")
     func send(_ server: BallastMCPServer, _ params: String? = nil) async throws -> MCPResponse {
         let method = params == nil ? "tools/list" : "tools/call"
         let body = #"{"jsonrpc":"2.0","id":3,"method":"\#(method)","params":\#(params ?? "{}")}"#
@@ -261,7 +245,7 @@ private struct OfflineWatch: WatchWorkoutScheduling {
         return try #require(await server.handlePrivate(request))
     }
     func lookup(_ id: UUID) -> String {
-        #"{"name":"get_training_change_status","arguments":{"change_id":"\#(id)"}}"#
+        #"{"name":"read_training","arguments":{"view":"status","change_id":"\#(id)"}}"#
     }
     func names(_ server: BallastMCPServer) async throws -> [String] {
         let tools = try #require(try await send(server).result?.objectValue?["tools"]?.arrayValue)
@@ -275,17 +259,17 @@ private struct OfflineWatch: WatchWorkoutScheduling {
         #expect(try JSONDecoder().decode(JSONValue.self, from: Data(text.utf8)) == object)
     }
     #expect(try await names(a).isEmpty)
-    try await phone.setStatusAccess(agentID: "first", allowed: true)
-    #expect(try await names(a) == [tool])
+    let first = try await proposed("first")
+    #expect(try await names(a).contains(tool))
     #expect(try await names(b).isEmpty)
-    #expect(try await send(b, lookup(second.id)).error != nil)
+    #expect(try await send(b, lookup(first.id)).error != nil)
     try await status(a, first.id, "queued")
-    try await phone.setStatusAccess(agentID: "second", allowed: true)
+    let second = try await proposed("second")
     let unknown = try await send(a, lookup(UUID()))
     #expect(unknown.result?.objectValue?["isError"] == .bool(true))
     #expect(try await send(a, lookup(second.id)) == unknown)
-    #expect(try await send(a, #"{"name":"get_training_change_status","arguments":{"agent_id":"second","change_id":"\#(second.id)"}}"#).error != nil)
-    for name in ["get_training_program", "get_daily_summary", "apply_training_change", "set_ballast_config"] {
+    #expect(try await send(a, #"{"name":"read_training","arguments":{"view":"status","agent_id":"second","change_id":"\#(second.id)"}}"#).result?.objectValue?["isError"] == .bool(true))
+    for name in ["get_strength_context", "read_health", "set_ballast_config"] {
         #expect(try await send(a, #"{"name":"\#(name)","arguments":{}}"#).error != nil)
     }
     try await phone.review(second.id, digest: second.digest, approve: false)
@@ -293,108 +277,13 @@ private struct OfflineWatch: WatchWorkoutScheduling {
     try await status(a, first.id, "accepted")
     try await status(b, second.id, "rejected")
     #expect(try await send(a, lookup(second.id)) == unknown)
-    try await phone.setStatusAccess(agentID: "first", allowed: false)
+    try await phone.setAgentGrant(agentID: "first", grant: nil)
     #expect(try await names(a).isEmpty)
     #expect(try await send(a, lookup(first.id)).error != nil)
     try await status(b, second.id, "rejected")
     _ = try router.updateConfig(.init(ballastMCPScope: false))
     #expect(try await names(b).isEmpty)
     #expect(try await send(b, lookup(second.id)).error != nil)
-}
-
-@Test func strengthIsScopedAndPlanningCannotSupplyResults() async throws {
-    let dir = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
-    defer { try? FileManager.default.removeItem(at: dir) }
-    let store = CoordinatedContainerFileStore(rootURL: dir)
-    let phone = try await grantAccess(store)
-    let server = BallastMCPServer(store: store)
-    let router = BallastCommandRouter(store: store)
-    let query = #"{"query":"OHP"}"#
-    let denied = try await invoke(server, "get_strength_context", query, fails: true)
-    #expect(denied.isEmpty)
-    _ = try router.updateConfig(.init(strengthScope: true))
-    let result = try await invoke(server, "get_strength_context", query)
-    #expect(result["variants"]?.arrayValue?.first?.objectValue?["id"] == .string("press.bar"))
-    let id = UUID()
-    let change = UUID()
-    let body = """
-    "change_id":"\(change)","base_revision":0,"actions":[
-    {"kind":"put","slot":{"id":"\(id)","title":"Upper","day":"2027-03-10","time_zone":"UTC","activity":"strength_training","exercises":[{"name":"Push-up","variant_id":"pushup","sets":1,"warmups":[{"count":3,"rest_seconds":45}],"rir":2,"policy":{"max_jump_percent":5,"allow_more_reps":true}}]}}]
-    """
-    let invalid = body.replacingOccurrences(of: "\"sets\":1", with: "\"sets\":1,\"actual\":10")
-    _ = try await invoke(server, "preview_training_change", "{\(invalid)}", fails: true)
-    let preview = try await invoke(server, "preview_training_change", "{\(body)}")
-    let digest = try #require(preview["digest"]?.stringValue)
-    let apply = "{\(body),\"digest\":\"\(digest)\"}"
-    _ = try await invoke(server, "apply_training_change", apply)
-    #expect(try router.trainingCalendar().entries.isEmpty)
-    try await phone.review(change, digest: digest, approve: true)
-    let lookup = #"{"session_id":"\#(id)"}"#
-    let empty = try await invoke(server, "get_strength_context", lookup)
-    #expect(empty["history"] == .array([]))
-    try await phone.performLift(.init(sessionID: id, revision: 1, action: .start))
-    try await phone.performLift(.init(sessionID: id, revision: 2, action: .skip))
-    try await phone.performLift(.init(sessionID: id, revision: 3, action: .record(.init(
-        segments: [.init(count: 6, misses: 1)], effort: .rir(0)))))
-    _ = try await invoke(server, "apply_training_change", apply)
-    let actual = try await invoke(server, "get_strength_context", lookup)
-    let rows = try #require(actual["history"]?.arrayValue)
-    #expect(rows.count == 2)
-    let execution = try #require(try router.trainingCalendar().entries.first?.lift?.id)
-    let matching = try await invoke(server, "get_strength_context", #"{"execution_id":"\#(execution)"}"#)
-    let missing = try await invoke(server, "get_strength_context", #"{"execution_id":"\#(UUID())"}"#)
-    #expect(matching["history"] == .array(rows))
-    #expect(rows[0].objectValue?["execution_id"] == .string(execution.uuidString))
-    #expect(missing["history"] == .array([]))
-    #expect(rows[1].objectValue?["warmup"] == .bool(true))
-    #expect(rows[1].objectValue?["skipped"] == .bool(true))
-    #expect(rows[1].objectValue?["performance"] == nil)
-    #expect(rows[0].objectValue?["performance"]?.objectValue?["segments"]?.arrayValue?.first?.objectValue?["misses"] == .int(1))
-    _ = try router.updateConfig(.init(strengthScope: false))
-    _ = try await invoke(server, "get_strength_context", lookup, fails: true)
-}
-
-@Test func privateStationsStayHiddenAcrossPreviewAndRevocation() async throws {
-    let dir = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
-    defer { try? FileManager.default.removeItem(at: dir) }
-    let store = CoordinatedContainerFileStore(rootURL: dir)
-    let phone = try await grantAccess(store)
-    let server = BallastMCPServer(store: store)
-    let router = BallastCommandRouter(store: store)
-    var library = StrengthLibrary()
-    let rack = GymStation(gym: "East", name: "TemporaryRackName", kind: .dumbbell, weights: [20, 25])
-    library.stations = [rack]
-    var press = try #require(library.variant("bench.db")?.prescription(at: rack))
-    press.load = 20
-    let lift = TrainingSlot(day: "2027-03-10", title: "Lift", activity: "strength_training", exercises: [press])
-    try await phone.save([.put(lift)], baseRevision: 0, library: library)
-    let page = try await invoke(server, "get_training_program", #"{"detail":true}"#)
-    let slot = try #require(page["sessions"]?.arrayValue?.first?.objectValue?["slot"]?.objectValue)
-    #expect(slot["exercises"]?.arrayValue?.first?.objectValue?["station_id"] == nil)
-    let id = UUID()
-    let body = """
-    "change_id":"\(id)","base_revision":1,"actions":[{"kind":"put","slot":{"id":"\(UUID())","title":"Press","day":"2027-03-12","time_zone":"UTC","activity":"strength_training","exercises":[{"name":"Dumbbell bench press","variant_id":"bench.db","station_id":"\(rack.id)","load":20}]}}]
-    """
-    let probe = body.replacingOccurrences(of: "\"load\":20", with: "\"load\":22.5")
-    let denied = try await invoke(server, "preview_training_change", "{\(probe)}", fails: true)
-    #expect(denied["error"]?.objectValue?["code"] == .string("disabled"))
-    _ = try router.updateConfig(.init(strengthScope: true))
-    try await grantAccess(store, agentID: "planner", capabilities: [.trainingRead, .trainingWrite])
-    let planner = BallastMCPServer(store: store, agentID: "planner")
-    let blocked = try await invoke(planner, "get_strength_context", fails: true)
-    #expect(blocked.isEmpty)
-    let redacted = try await invoke(planner, "get_training_program", #"{"detail":true}"#)
-    #expect(redacted["sessions"] == page["sessions"])
-    let rejected = try await invoke(planner, "preview_training_change", "{\(body)}", fails: true)
-    #expect(rejected["error"]?.objectValue?["code"] == .string("disabled"))
-    let visible = try await invoke(server, "get_training_program", #"{"detail":true}"#)
-    #expect(visible["sessions"] != page["sessions"])
-    let preview = try await invoke(server, "preview_training_change", "{\(body)}")
-    let digest = try #require(preview["digest"]?.stringValue)
-    _ = try await invoke(server, "apply_training_change", "{\(body),\"digest\":\"\(digest)\"}")
-    _ = try router.updateConfig(.init(strengthScope: false))
-    await #expect(throws: TrainingError.self) { try await phone.review(id, digest: digest, approve: true) }
-    #expect(try router.trainingCalendar().entries.count == 1)
 }
 
 @Test func editedProposalReturnsSchemaValidReceiptAndPinnedTargets() async throws {
@@ -410,7 +299,7 @@ private struct OfflineWatch: WatchWorkoutScheduling {
     """
     let preview = try await invoke(server, "preview_training_change", "{\(body)}")
     let digest = try #require(preview["digest"]?.stringValue)
-    let args = "{\(body),\"digest\":\"\(digest)\"}"
+    let args = try draftArgument(preview)
     _ = try await invoke(server, "apply_training_change", args)
     let request = try #require(router.trainingRequests().first)
     let calendar = try router.trainingCalendar()
@@ -421,94 +310,119 @@ private struct OfflineWatch: WatchWorkoutScheduling {
     try await phone.approve(draft)
     let receipt = try await invoke(server, "apply_training_change", args)
     #expect(receipt["status"] == .string("revised"))
-    let status = try await invoke(server, "get_training_change_status", #"{"change_id":"\#(change)"}"#)
+    let status = try await invoke(server, "read_training", #"{"view":"status","change_id":"\#(change)"}"#)
     #expect(status == ["status": .string("revised")])
     #expect(receipt["digest"] == .string(digest))
     #expect(receipt["applied_digest"]?.stringValue != nil && receipt["applied_digest"] != receipt["digest"])
-    let tool = try #require(ToolSchemas.training.first { $0.objectValue?["name"] == .string("apply_training_change") })
-    let fields = try #require(tool.objectValue?["outputSchema"]?.objectValue?["properties"]?.objectValue)
-    let statuses = try #require(fields["status"]?.objectValue?["enum"]?.arrayValue)
-    #expect(statuses.contains(.string("revised")))
-    #expect(fields["applied_digest"] != nil)
-    let readback = try await invoke(server, "get_training_program", #"{"detail":true}"#)
+    let readback = try await invoke(server, "read_training", #"{"view":"program","detail":true}"#)
     let item = try #require(readback["sessions"]?.arrayValue?.first?.objectValue)
     #expect(item["pinned"] == .bool(true))
     #expect(item["slot"]?.objectValue?["goal"]?.objectValue?["goal_value"] == .int(1500))
 }
 
-@Test func customExerciseNeedsExplicitReviewEvenWithAGrant() async throws {
-    let dir = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
-    defer { try? FileManager.default.removeItem(at: dir) }
-    let store = CoordinatedContainerFileStore(rootURL: dir)
-    let router = BallastCommandRouter(store: store)
-    let server = BallastMCPServer(store: store, agentID: "coach")
-    let processor = try await grantAccess(store, agentID: "coach")
-    let day = BulkheadHealthCodec.dayString(from: Date().addingTimeInterval(86400))
-    let program = TrainingProgram(name: "Winter", startDay: day, timeZone: "UTC", weeks: 4)
-    try await processor.save([.program(program)], baseRevision: 0)
-    let id = UUID().uuidString, change = UUID(), session = UUID()
-    let body = """
-    "change_id":"\(change)","base_revision":1,"custom_exercises":[
-      {"id":"\(id)","name":"Paused row","family":"Pull","kind":"dumbbell","measure":"eachSide","aliases":["Pause row"]}
-    ],"actions":[{"kind":"put","slot":{"id":"\(session)","program_id":"\(program.id)","title":"Upper","day":"\(day)","time_zone":"UTC","activity":"strength_training","exercises":[{"name":"Paused row","variant_id":"\(id)","sets":2}]}}]
-    """
-    _ = try await invoke(server, "preview_training_change", "{\(body)}", fails: true)
-    _ = try router.updateConfig(.init(strengthScope: true))
-    let bad = body.replacingOccurrences(of: "\"family\":", with: "\"media_url\":\"https://example.invalid\",\"family\":")
-    _ = try await invoke(server, "preview_training_change", "{\(bad)}", fails: true)
-    // Default policy: authorized MCP changes (including custom exercises) auto-apply without approval.
-    let autoPreview = try await invoke(server, "preview_training_change", "{\(body)}")
-    #expect(autoPreview["requires_approval"] == .bool(false))
-    // When the optional Require approval toggle is enabled, changes pause for phone review and editing.
-    _ = try router.updateConfig(.init(requireAgentApprovalScope: true))
-    let preview = try await invoke(server, "preview_training_change", "{\(body)}")
-    #expect(preview["requires_approval"] == .bool(true))
-    let digest = try #require(preview["digest"]?.stringValue)
-    let apply = "{\(body),\"digest\":\"\(digest)\"}"
-    _ = try await invoke(server, "apply_training_change", apply)
-    _ = try await processor.processInbox()
-    let before = try router.trainingCalendar()
-    #expect(before.entries.isEmpty && before.strengthLibrary.custom.isEmpty)
-    let pending = try router.trainingReviewMailbox().requests
-    #expect(pending.map(\.id) == [change])
-    var draft = try TrainingProposal(try #require(pending.first), in: before)
-    var edited = try #require(draft.proposed[session])
-    edited.exercises[0].sets = 3
-    try draft.replaceTarget(edited, in: before)
-    try await processor.approve(draft)
-    _ = try await invoke(server, "apply_training_change", apply)
-    let result = try router.trainingCalendar()
-    #expect(result.strengthLibrary.custom.map(\.id) == [id])
-    #expect(result.entries.first?.slot == edited)
-    let conflict = body.replacingOccurrences(of: "base_revision\":1", with: "base_revision\":2")
-    _ = try await invoke(server, "preview_training_change", "{\(conflict)}", fails: true)
-    try await processor.revert(baseRevision: 2)
-    #expect(try router.trainingCalendar().strengthLibrary.custom.isEmpty)
-    let recycled = body.replacingOccurrences(of: "base_revision\":1", with: "base_revision\":3")
-        .replacingOccurrences(of: session.uuidString, with: UUID().uuidString)
-        .replacingOccurrences(of: change.uuidString, with: UUID().uuidString)
-        .replacingOccurrences(of: "Paused row", with: "Different row")
-    _ = try await invoke(server, "preview_training_change", "{\(recycled)}", fails: true)
+private func trainingChange(_ action: String, revision: Int = 0, change: UUID = UUID()) -> String {
+    #"{"change_id":"\#(change)","base_revision":\#(revision),"actions":[\#(action)]}"#
 }
 
-@Test func liveAdditionsAreActualsWithoutAPlannedRow() async throws {
+private func trainingRun(_ slot: UUID) -> String {
+    let day = BulkheadHealthCodec.dayString(from: Date().addingTimeInterval(86400))
+    return #"{"kind":"put","slot":{"id":"\#(slot)","title":"Steady","day":"\#(day)","time":"08:00","time_zone":"UTC","goal":{"goal_kind":"timeSeconds","goal_value":1200}}}"#
+}
+
+@Test func trainingSingleSessionRetriesMoveAndCancellationNeverResurrect() async throws {
     let dir = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
     defer { try? FileManager.default.removeItem(at: dir) }
     let store = CoordinatedContainerFileStore(rootURL: dir)
     let phone = try await grantAccess(store)
     let router = BallastCommandRouter(store: store)
-    _ = try router.updateConfig(.init(strengthScope: true))
+    let server = BallastMCPServer(store: store)
     let id = UUID()
-    var press = try #require(StrengthLibrary().variant("pushup")?.prescription())
-    press.sets = 1
-    for action in [LiftAction.startEmpty(timeZone: "UTC", health: false),
-                   .exercise(index: nil, target: press, library: nil),
-                   .record(.init(segments: [.init(count: 7)])), .finish(effort: nil)] {
-        let revision = try router.trainingCalendar().revision
-        try await phone.performLift(.init(sessionID: id, revision: revision, action: action))
+    let put = trainingChange(trainingRun(id))
+    let prepared = try await invoke(server, "preview_training_change", put)
+    #expect(try await invoke(server, "preview_training_change", put) == prepared)
+    let initial = try draftArgument(prepared)
+    #expect(try router.trainingRequests().isEmpty)
+    let proposal = try await invoke(server, "apply_training_change", initial)
+    #expect(proposal["status"] == .string("queued"))
+    let pending = try await invoke(server, "read_training", #"{"view":"pending","status":"pending"}"#)
+    #expect(pending["workouts"]?.arrayValue?.first?.objectValue?["id"] == .string(id.uuidString))
+    _ = try await phone.processInbox()
+    let cancel = #"{"kind":"cancel","id":"\#(id)"}"#
+    _ = try await invoke(server, "preview_training_change", trainingChange(cancel), fails: true)
+    let old = try await invoke(server, "preview_training_change", trainingChange(cancel, revision: 1))
+    let day = BulkheadHealthCodec.dayString(from: Date().addingTimeInterval(2 * 86400))
+    let move = #"{"kind":"move","id":"\#(id)","day":"\#(day)","time":"09:00"}"#
+    let moved = try await invoke(server, "preview_training_change", trainingChange(move, revision: 1))
+    _ = try await invoke(server, "apply_training_change", draftArgument(moved))
+    let queuedMove = try await invoke(server, "read_training", #"{"view":"pending","status":"pending"}"#)
+    let change = try #require(queuedMove["changes"]?.arrayValue?.first?.objectValue)
+    #expect(change["kind"] == .string("move"))
+    #expect(change["session_id"] == .string(id.uuidString))
+    #expect(change["day"] == .string(day))
+    #expect(try router.trainingCalendar().entries.first?.slot.day != day)
+    _ = try await phone.processInbox()
+    let stale = try await invoke(server, "apply_training_change", draftArgument(old), fails: true)
+    #expect(stale["error"]?.objectValue?["code"] == .string("conflict"))
+    #expect(try router.trainingCalendar().entries.first?.slot.day == day)
+    let fresh = try await invoke(server, "preview_training_change", trainingChange(cancel, revision: 2))
+    _ = try await invoke(server, "apply_training_change", draftArgument(fresh))
+    let queuedCancel = try await invoke(server, "read_training", #"{"view":"pending"}"#)
+    #expect(queuedCancel["changes"]?.arrayValue?.first?.objectValue?["kind"] == .string("cancel"))
+    _ = try await phone.processInbox()
+    let prior = try await invoke(server, "apply_training_change", initial)
+    #expect(prior["revision"] == .int(1))
+    let calendar = try await invoke(server, "read_training", #"{"view":"program"}"#)
+    #expect(calendar["revision"] == .int(3))
+    #expect(calendar["sessions"]?.arrayValue?.first?.objectValue?["status"] == .string("cancelled"))
+    #expect(try router.pendingTraining(agentID: "local").isEmpty)
+}
+
+@Test func trainingDraftCannotBeModifiedTransferredOrUsedAfterRevocation() async throws {
+    let dir = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+    defer { try? FileManager.default.removeItem(at: dir) }
+    let store = CoordinatedContainerFileStore(rootURL: dir)
+    let phone = try await grantAccess(store)
+    try await grantAccess(store, agentID: "other")
+    let active = Mutex(true)
+    let drafts = TrainingDrafts { active.withLock { $0 } }
+    let server = BallastMCPServer(store: store, drafts: drafts)
+    let other = BallastMCPServer(store: store, agentID: "other", drafts: drafts)
+    let change = UUID()
+    let body = trainingChange(trainingRun(UUID()), change: change)
+    let preview = try await invoke(server, "preview_training_change", body)
+    let apply = try draftArgument(preview)
+    _ = try await invoke(server, "preview_training_change", trainingChange(trainingRun(UUID()), change: change), fails: true)
+    _ = try await invoke(server, "apply_training_change", String(apply.dropLast()) + #","actions":[]}"#, fails: true)
+    _ = try await invoke(other, "apply_training_change", apply, fails: true)
+    active.withLock { $0 = false }
+    _ = try await invoke(server, "apply_training_change", apply, fails: true)
+    active.withLock { $0 = true }
+    try await phone.setAgentGrant(agentID: "local", grant: nil)
+    try await grantAccess(store)
+    _ = try await invoke(server, "apply_training_change", apply, fails: true)
+    #expect(try BallastCommandRouter(store: store).trainingRequests().isEmpty)
+}
+
+@Test func trainingDraftsExpireAndEvictWithoutWrites() async throws {
+    let dir = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+    defer { try? FileManager.default.removeItem(at: dir) }
+    let store = CoordinatedContainerFileStore(rootURL: dir)
+    try await grantAccess(store)
+    let router = BallastCommandRouter(store: store)
+    let grant = try #require(router.agentGrant(agentID: "local"))
+    let drafts = TrainingDrafts()
+    let start = ContinuousClock.now
+    func save() async throws -> UUID {
+        let batch = TrainingBatch(id: UUID(), baseRevision: 0, actions: [.put(TrainingSlot(day: "2028-01-10", title: "Easy"))])
+        let preview = try router.trainingPreview(batch, agentID: grant.agentID, grantID: grant.id)
+        return try await drafts.save(batch, digest: preview.digest, grant: grant, now: start)
     }
-    let result = try await invoke(BallastMCPServer(store: store), "get_strength_context", #"{"session_id":"\#(id)"}"#)
-    let row = try #require(result["history"]?.arrayValue?.first?.objectValue)
-    #expect(row["planned"] == nil)
-    #expect(row["added_during_session"] == .bool(true))
+    let first = try await save()
+    for _ in 1...16 { _ = try await save() }
+    await #expect(throws: ToolIssue.self) { try await drafts.submit(first, grant: grant, router: router) }
+    let fresh = try await save()
+    await #expect(throws: ToolIssue.self) {
+        try await drafts.submit(fresh, grant: grant, router: router, now: start + .seconds(600))
+    }
+    #expect(try router.trainingRequests().isEmpty)
 }

@@ -24,16 +24,15 @@ struct TrainingAccessTests {
         return try #require(result["structuredContent"]?.objectValue)
     }
 
-    @Test(arguments: [true, false])
-    func filterBeforePagingAndRejectBothSidesOfReplacements(strength: Bool) async throws {
+    @Test func filterBeforePagingAndRejectBothSidesOfReplacements() async throws {
         defer { try? FileManager.default.removeItem(at: directory) }
         let phone = try await grantAccess(store)
-        let enabled = strength ? lift : run
-        var hidden = strength ? run : lift
+        let enabled = run
+        var hidden = lift
         let program = TrainingProgram(name: "Hidden", startDay: hidden.day, weeks: 1)
         hidden.programID = program.id
         try await phone.save([.program(program), .put(hidden), .put(enabled)], baseRevision: 0)
-        let features = BallastFeatures(strength: strength, running: !strength)
+        let features = BallastFeatures.bridge
         _ = try router.updateConfig(.init(strengthScope: true, features: features))
         let grant = try #require(router.agentGrant(agentID: "local"))
         // A delayed workout identifying an earlier version of this slot must not cross sports.
@@ -44,18 +43,18 @@ struct TrainingAccessTests {
         }
         _ = try await phone.processInbox()
         #expect(try router.trainingCalendar().revision == 1)
-        let context = try await read("get_training_context")
+        let context = try await read("read_training")
         let outcomes = (context["recent"]?.arrayValue ?? []) + (context["upcoming"]?.arrayValue ?? [])
         #expect(outcomes.compactMap { $0.objectValue?["id"] } == [.string(enabled.id.uuidString)])
         #expect(context["programs"] == .array([]))
         #expect(context["activities"]?.arrayValue?.contains(.string(enabled.activity)) == true)
         #expect(context["activities"]?.arrayValue?.contains(.string(hidden.activity)) == false)
-        let page = try await read("get_training_program", ["detail": .bool(true), "limit": .int(1)])
+        let page = try await read("read_training", ["view": .string("program"), "detail": .bool(true), "limit": .int(1)])
         #expect(page["total"] == .int(1))
         #expect(page["next_offset"] == nil)
         #expect(page["programs"] == .array([]))
         #expect(page["sessions"]?.arrayValue?.first?.objectValue?["slot"]?.objectValue?["title"] == .string(enabled.title))
-        let lookup = try await read("get_training_program", ["session_id": .string(hidden.id.uuidString)])
+        let lookup = try await read("read_training", ["view": .string("program"), "session_id": .string(hidden.id.uuidString)])
         #expect(lookup["sessions"] == .array([]))
         var replaceHidden = enabled, replaceEnabled = hidden
         replaceHidden.id = hidden.id
@@ -80,7 +79,7 @@ struct TrainingAccessTests {
         defer { try? FileManager.default.removeItem(at: directory) }
         let phone = try await grantAccess(store)
         let grant = try #require(router.agentGrant(agentID: "local"))
-        let batch = TrainingBatch(id: UUID(), baseRevision: 0, actions: [.put(lift), .put(run)])
+        let batch = TrainingBatch(id: UUID(), baseRevision: 0, actions: [.put(run)])
         let preview = try router.trainingPreview(batch, agentID: "local", grantID: grant.id)
         func submit() async throws {
             _ = try await router.submitTraining(batch, digest: preview.digest, agentID: "local", grantID: grant.id)
@@ -90,9 +89,10 @@ struct TrainingAccessTests {
         _ = try router.updateConfig(.init(features: .init()))
         #expect(try router.trainingRequests().isEmpty)
         try await submit()
-        _ = try router.updateConfig(.init(features: .init(strength: false)))
+        _ = try router.updateConfig(.init(features: .init(strength: false, running: false)))
         #expect(try router.pendingTraining(agentID: "local").isEmpty)
         _ = try await phone.processInbox()
+        _ = try router.updateConfig(.init(features: .bridge))
         #expect(try router.trainingReceipt(id: batch.id, agentID: "local")?.status == "rejected")
         #expect(try router.trainingCalendar().entries.isEmpty)
         await #expect(throws: TrainingError.self) {
@@ -112,7 +112,8 @@ struct TrainingAccessTests {
         original.programID = program.id
         let repeated = TrainingAction.put(original, repeatWeeks: 2)
         let create = TrainingBatch(id: UUID(), baseRevision: 0, actions: [.program(program), repeated])
-        let ids = try router.trainingPreview(create, agentID: "local").affectedIDs
+        let grant = try #require(router.agentGrant(agentID: "local"))
+        let ids = try router.trainingPreview(create, agentID: "local", grantID: grant.id).affectedIDs
         var second = lift
         second.id = try #require(ids.last)
         second.programID = program.id
@@ -121,30 +122,26 @@ struct TrainingAccessTests {
         let context = try router.trainingContext(agentID: "local")
         #expect(context.programs == [program])
         let series = TrainingBatch(id: UUID(), baseRevision: 1, actions: [repeated])
-        #expect(throws: TrainingError.self) { try router.trainingPreview(series, agentID: "local") }
+        #expect(throws: TrainingError.self) { try router.trainingPreview(series, agentID: "local", grantID: grant.id) }
         await #expect(throws: TrainingError.self) { try await phone.save([.program(program)], baseRevision: 1) }
         try await phone.save([.skip(original.id)], baseRevision: 1)
         try await phone.revert(baseRevision: 2)
         #expect(try router.trainingCalendar().entries.map(\.slot) == [original, second])
     }
 
-    @Test func reviewedReplacementCannotOverwriteADisabledOriginal() async throws {
+    @Test func legacyStrengthSettingCannotEnableLiftingOrReplacePinnedLifts() async throws {
         defer { try? FileManager.default.removeItem(at: directory) }
         let phone = try await grantAccess(store)
-        try await phone.save([.put(lift)], baseRevision: 0)
+        _ = try router.updateConfig(.init(strengthScope: true, features: .init(strength: true)))
+        try await phone.save([.put(lift)], baseRevision: 0, pinNew: true)
         var replacement = run
         replacement.id = lift.id
-        let batch = TrainingBatch(id: UUID(), baseRevision: 1, actions: [.put(replacement)])
-        let preview = try router.trainingPreview(batch, agentID: "local")
-        _ = try await router.submitTraining(batch, digest: preview.digest, agentID: "local")
-        let request = try #require(router.trainingReviewMailbox().requests.first)
-        let calendar = try router.trainingCalendar()
-        var proposal = try TrainingProposal(request, in: calendar)
-        replacement.goal = .init(goalKind: .timeSeconds, goalValue: 1200)
-        try proposal.replaceTarget(replacement, in: calendar)
-        _ = try router.updateConfig(.init(features: .init(strength: false)))
+        let grant = try #require(router.agentGrant(agentID: "local"))
+        for actions in [[TrainingAction.put(replacement)], [.skip(lift.id)], [.put(run), .put(lift)]] {
+            let batch = TrainingBatch(id: UUID(), baseRevision: 1, actions: actions)
+            #expect(throws: TrainingError.self) { try router.trainingPreview(batch, agentID: "local", grantID: grant.id) }
+        }
         #expect(try router.trainingReviewMailbox().requests.isEmpty)
-        await #expect(throws: TrainingError.self) { try await phone.approve(proposal) }
         #expect(try router.trainingCalendar().entries.first?.slot == lift)
     }
 }

@@ -34,7 +34,7 @@ struct HTTPReply: Sendable {
 }
 
 struct PrivateEndpoint: Sendable {
-    private let server: BallastMCPServer
+    private let server: MCPWorker
     private enum Access: Sendable {
         case file(AgentCredential)
         case oauth(OAuthResource)
@@ -44,7 +44,7 @@ struct PrivateEndpoint: Sendable {
     private static let headerLimit = 16 * 1024
     private static let bodyLimit = 1_048_576
 
-    init(store: any HealthContainerStore, agentID: String, tokenFile: URL?, origin: String?,
+    init(store: (any HealthContainerStore)?, agentID: String, tokenFile: URL?, origin: String?,
          oauthFile: URL? = nil, nudge: (any CloudKitPushCoordinating)? = nil) throws {
         if let origin {
             guard let components = URLComponents(string: origin), let host = components.host,
@@ -62,7 +62,7 @@ struct PrivateEndpoint: Sendable {
         } else {
             throw AgentAccessError.invalidArguments("Choose a private credential or an OAuth binding and HTTPS origin.")
         }
-        server = BallastMCPServer(store: store, cloudKitNudge: nudge, agentID: agentID)
+        server = MCPWorker(store: store, agentID: agentID, nudge: nudge)
     }
 
     /// nil requests more bytes. Process one bounded, length-delimited message per connection.
@@ -136,7 +136,7 @@ struct PrivateEndpoint: Sendable {
         if let error {
             return HTTPReply(400, (try? JSONEncoder().encode(MCPResponse(id: id, error: error))) ?? Data())
         }
-        guard let response = await server.handlePrivate(rpc),
+        guard let response = await server.dispatch(rpc, privateHTTP: true),
               let encoded = try? JSONEncoder().encode(response) else { return HTTPReply(500) }
         let unknownMethod = rpc.usesModernProtocol && response.error?.code == -32601
         return HTTPReply(unknownMethod ? 404 : 200, encoded)

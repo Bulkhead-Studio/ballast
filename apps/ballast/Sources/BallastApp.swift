@@ -1,65 +1,10 @@
-// BallastApp — Entry point, deep-link routing (ballast://), and 0%-idle OS daemon handoffs.
-// INVARIANT: <16ms MainActor launch; zero polling timers; locked-phone HealthKit retries fire on
-// UIApplication.protectedDataDidBecomeAvailableNotification.
-// WHY: Keeps Ballast at 0% idle CPU while powering Liquid Glass cockpit, AppIntents, iCloud sync, and Watch.
-
+// BallastApp — SwiftUI entry and HealthKit / CloudKit lifecycle.
+// INVARIANT: Refreshes follow operating system callbacks, never a timer.
+// WHY: Agents should be able to schedule workouts without an open screen.
 import SwiftUI
 import UIKit
-import UserNotifications
 import BackgroundTasks
 import BulkheadCore
-import BulkheadUI
-import BulkheadHealth
-
-enum BallastTab: CaseIterable, Hashable, Sendable {
-    case today, train, weight, biology, nutrition
-}
-
-enum DailyDetail: Hashable {
-    case recovery
-    case strain
-    case sleep
-    case energy
-    case stress
-    case vitals(metric: String? = nil)
-    case dayLog
-
-    var title: String {
-        switch self {
-        case .recovery: "Recovery"
-        case .strain: "Strain"
-        case .sleep: "Sleep"
-        case .energy: "Energy Bank"
-        case .stress: "Daytime Stress"
-        case .vitals: "Health Monitor"
-        case .dayLog: "Timeline"
-        }
-    }
-}
-
-enum BallastSheet: Hashable, Identifiable {
-    case welcome, settings, brief, trainingReview, daily(DailyDetail)
-    var id: Self { self }
-}
-
-enum BallastRoute: Equatable {
-    case tab(BallastTab), settings, sync
-
-    init?(_ url: URL) {
-        guard url.scheme?.lowercased() == "ballast" else { return nil }
-        let host = url.host ?? ""
-        let token = host.isEmpty ? url.pathComponents.dropFirst().first ?? "" : host
-        switch token.lowercased() {
-        case "nutrition": self = .tab(.nutrition)
-        case "scale", "weight": self = .tab(.weight)
-        case "train", "watch", "plans": self = .tab(.train)
-        case "trends", "healthspan", "biology", "journal", "habits", "conditions": self = .tab(.biology)
-        case "settings", "scopes", "ballast-mcp": self = .settings
-        case "sync": self = .sync
-        default: self = .tab(.today)
-        }
-    }
-}
 
 @MainActor
 final class BallastAppDelegate: NSObject, UIApplicationDelegate {
@@ -69,10 +14,6 @@ final class BallastAppDelegate: NSObject, UIApplicationDelegate {
         _ application: UIApplication,
         didFinishLaunchingWithOptions launchOptions: [UIApplication.LaunchOptionsKey: Any]? = nil
     ) -> Bool {
-        ScaleRuntime.restore()
-        UNUserNotificationCenter.current().setNotificationCategories(
-            ScaleNotifications.categories.union([NutritionNotifications.reminderCategory])
-        )
         BGTaskScheduler.shared.register(
             forTaskWithIdentifier: BulkheadContainerLayout.backgroundRefreshTaskIdentifier,
             using: nil
@@ -103,7 +44,7 @@ final class BallastAppDelegate: NSObject, UIApplicationDelegate {
                 task.setTaskCompleted(success: false)
                 return
             }
-            guard state.features.usesHealthSummary else {
+            guard state.isConnected else {
                 task.setTaskCompleted(success: true)
                 return
             }
@@ -114,10 +55,6 @@ final class BallastAppDelegate: NSObject, UIApplicationDelegate {
         task.expirationHandler = {
             work.cancel()
         }
-    }
-
-    static func cancelBackgroundRefresh() {
-        BGTaskScheduler.shared.cancel(taskRequestWithIdentifier: BulkheadContainerLayout.backgroundRefreshTaskIdentifier)
     }
 
     static func scheduleNextBackgroundRefresh() {
@@ -140,12 +77,13 @@ struct BallastApp: App {
         WindowGroup {
             Group {
                 if let state, state.ready {
-                    BallastRootView(state: state)
+                    BridgeView(state: state)
                         .onChange(of: scenePhase) { _, phase in
                             switch phase {
                             case .active: Task { await state.onBecomeActive() }
                             case .background:
-                                if state.ready && state.features.usesHealthSummary { BallastAppDelegate.scheduleNextBackgroundRefresh() }
+                                state.mac.stopObserving()
+                                if state.ready && state.isConnected { BallastAppDelegate.scheduleNextBackgroundRefresh() }
                             default: break
                             }
                         }
@@ -156,18 +94,18 @@ struct BallastApp: App {
                             Task { await state.onProtectedDataAvailable() }
                         }
                 } else {
-                    BallastLoadingView(title: "Opening Ballast")
+                    ProgressView("Opening Ballast")
                 }
             }
-            .tint(BulkheadPalette.gaugeEmerald)
+            .modifier(BallastAppearance())
             .task {
                 guard state == nil else { return }
                 // Resolving a ubiquitous container can block while iCloud wakes.
                 let storage = await Task.detached(priority: .userInitiated) { BallastAppState.resolveStorage() }.value
                 guard !Task.isCancelled else { return }
                 let next = BallastAppState(resolved: storage)
-                delegate.appState = next
                 state = next
+                delegate.appState = next
                 await next.bootstrap()
                 if let url = pendingLink {
                     pendingLink = nil
@@ -177,145 +115,6 @@ struct BallastApp: App {
             .onOpenURL { url in
                 guard let state, state.ready else { pendingLink = url; return }
                 Task { await state.handleDeepLink(url) }
-            }
-        }
-    }
-}
-
-enum BallastOnboarding {
-    static let connectTitle = "Connect Apple Health"
-}
-
-extension BallastFeatures {
-    func tabs() -> [BallastTab] {
-        var result: [BallastTab] = []
-        if recovery { result.append(.today) }
-        if training { result.append(.train) }
-        if scale { result.append(.weight) }
-        if recovery { result.append(.biology) }
-        if nutrition != .off { result.append(.nutrition) }
-        return result
-    }
-}
-
-struct BallastRootView: View {
-    @Bindable var state: BallastAppState
-    @AppStorage("ballast.hasSeenWelcome") private var hasSeenWelcome = false
-    @State private var connectAfterWelcome = false
-
-    var body: some View {
-        Group {
-            if state.tabs.count == 1, let tab = state.tabs.first {
-                tabContent(tab)
-            } else {
-                TabView(selection: $state.selectedTab) {
-                    ForEach(state.tabs, id: \.self) { tab in
-                        Tab(tab.label, systemImage: tab.icon, value: tab) {
-                            tabContent(tab)
-                        }
-                    }
-                }
-            }
-        }
-        .sheet(item: $state.sheet, onDismiss: {
-            guard connectAfterWelcome else { return }
-            connectAfterWelcome = false
-            Task { await state.syncNow(requestAccess: true) }
-        }) { sheet in
-            switch sheet {
-            case .welcome:
-                NavigationStack {
-                    FeatureSelection(state: state, onboarding: true) { connect in
-                        hasSeenWelcome = true
-                        connectAfterWelcome = connect
-                        state.sheet = nil
-                    }
-                }
-            case .settings: BallastSettingsView(state: state)
-            case .brief: MorningBriefSheet(state: state)
-            case .trainingReview: TrainingReviewSheet(state: state)
-            case .daily(let detail):
-                if let cockpit = state.cockpit {
-                    DailyDetailSheet(
-                        detail: detail,
-                        cockpit: cockpit,
-                        explanation: state.recoveryExplanation,
-                        state: state
-                    )
-                } else {
-                    ContentUnavailableView("No daily data", systemImage: "calendar")
-                }
-            }
-        }
-        .onReceive(NotificationCenter.default.publisher(for: .openScaleReview)) { _ in
-            guard state.features.scale, state.tabs.contains(.weight) else { return }
-            state.selectedTab = .weight
-        }
-        .onChange(of: state.ready, initial: true) { _, ready in
-            guard ready, !hasSeenWelcome, state.sheet == nil,
-                  ProcessInfo.processInfo.environment["XCTestConfigurationFilePath"] == nil else { return }
-            state.sheet = .welcome
-        }
-    }
-
-    @ViewBuilder private func tabContent(_ tab: BallastTab) -> some View {
-        screen(tab)
-    }
-
-    @ViewBuilder private func screen(_ tab: BallastTab) -> some View {
-        switch tab {
-        case .today: TodayCockpitView(state: state)
-        case .train: TrainView(state: state)
-        case .weight: ScaleRootView(embedded: state.tabs.count > 1, openAppSettings: state.openSettings)
-        case .biology: TrendsView(state: state)
-        case .nutrition:
-            if state.features.nutrition == .points {
-                NutritionRootView(openAppSettings: state.openSettings, estimateMeal: nil)
-            } else {
-                ReadNutritionView(state: state)
-            }
-        }
-    }
-}
-
-private extension BallastTab {
-    var label: String {
-        switch self {
-        case .today: "Today"
-        case .train: "Train"
-        case .weight: "Weight"
-        case .biology: "Biology"
-        case .nutrition: "Nutrition"
-        }
-    }
-    var icon: String {
-        switch self {
-        case .today: "gauge.with.dots.needle.67percent"
-        case .train: "figure.strengthtraining.traditional"
-        case .weight: "scalemass.fill"
-        case .biology: "heart.fill"
-        case .nutrition: "fork.knife"
-        }
-    }
-}
-
-private struct ReadNutritionView: View {
-    let state: BallastAppState
-    var body: some View {
-        NavigationStack {
-            Group {
-                if let food = state.healthNutrition {
-                    List {
-                        Section(state.cockpit?.day ?? "Apple Health") {
-                            if let energy = food.energyKcal { LabeledContent("Energy", value: "\(Int(energy)) kcal") }
-                            if let protein = food.proteinGrams { LabeledContent("Protein", value: "\(Int(protein)) g") }
-                        }
-                    }
-                } else { HealthPlaceholder(state: state, nutrition: true) }
-            }
-            .navigationTitle("Nutrition")
-            .toolbar {
-                Button("Settings", systemImage: "gearshape") { state.openSettings() }
             }
         }
     }

@@ -53,14 +53,11 @@ extension BallastCommandRouter {
         requestsURL.appendingPathComponent(id.uuidString.lowercased() + ".json")
     }
 
-    private func checkedConfig(_ agentID: String, grantID: UUID? = nil) throws -> BallastConfig {
-        let config = try store.loadConfig()
-        guard !agentID.isEmpty, agentID.count <= 80, agentID == agentID.trimmingCharacters(in: .whitespacesAndNewlines),
-              !agentID.unicodeScalars.contains(where: { CharacterSet.controlCharacters.contains($0) }),
-              config?.permitsAgent(agentID) ?? (grantID == nil), config?.features?.training != false else {
+    private func checkedConfig(_ agentID: String) throws -> BallastConfig {
+        guard let config = try store.loadConfig(), config.permitsAgent(agentID) else {
             throw TrainingError(code: "disabled", field: "agentID", message: "Check the agent identity and Ballast MCP permission.")
         }
-        return config ?? BallastConfig()
+        return config
     }
 
     public func trainingCalendar() throws -> TrainingCalendar {
@@ -103,14 +100,27 @@ extension BallastCommandRouter {
     }
 
     func persistLift(_ commit: LiftCommit, replacing previous: Data?) throws {
-        try trainingFiles.writeData(commit.data, to: calendarURL) { url in
+        try replaceCalendar(commit.data, replacing: previous)
+    }
+
+    @discardableResult
+    func persist(_ calendar: TrainingCalendar, replacingData previous: Data?) throws -> Data {
+        let encoder = BulkheadHealthCodec.makeEncoder()
+        encoder.outputFormatting = []
+        let data = try encoder.encode(calendar)
+        try replaceCalendar(data, replacing: previous)
+        return data
+    }
+
+    private func replaceCalendar(_ data: Data, replacing previous: Data?) throws {
+        try trainingFiles.writeData(data, to: calendarURL) { url in
             try Task.checkCancellation()
             // A grant or device change can arrive during encoding without a new revision.
             let current: Data?
             do { current = try Data(contentsOf: url) }
             catch CocoaError.fileReadNoSuchFile { current = nil }
             guard current == previous, current != nil || !FileManager.default.fileExists(atPath: calendarPlaceholder.path) else {
-                throw TrainingError.conflict("calendar", "The calendar changed. Refresh the lift before continuing.")
+                throw TrainingError.conflict("calendar", "The calendar changed. Refresh before continuing.")
             }
         }
     }
@@ -140,19 +150,19 @@ extension BallastCommandRouter {
     public func trainingReviewSnapshot() throws -> (TrainingCalendar, (requests: [TrainingRequest], unreadable: Int)) {
         let calendar = try trainingCalendar()
         let config = try getConfig()
-        let mailbox = try visibleMailbox(in: calendar)
-        let requireApproval = config.scopes.requireAgentApproval
-        return (calendar, (mailbox.requests.filter { $0.batch.needsReview(grantID: $0.grantID, requireApproval: requireApproval) }, mailbox.unreadable))
+        let mailbox = try visibleMailbox(in: calendar, config: config)
+        return (calendar, (config.scopes.requireAgentApproval ? mailbox.requests : [], mailbox.unreadable))
     }
 
     public func trainingMailbox() throws -> (requests: [TrainingRequest], unreadable: Int) {
-        try visibleMailbox(in: trainingCalendar())
+        try visibleMailbox(in: trainingCalendar(), config: getConfig())
     }
 
-    private func visibleMailbox(in calendar: TrainingCalendar) throws -> (requests: [TrainingRequest], unreadable: Int) {
+    private func visibleMailbox(in calendar: TrainingCalendar, config: BallastConfig) throws -> (requests: [TrainingRequest], unreadable: Int) {
         let mailbox = try trainingMailbox(in: calendar)
-        let features = try getConfig().features ?? BallastFeatures()
-        return (mailbox.requests.filter { (try? calendar.checkSports($0.batch, for: features)) != nil }, mailbox.unreadable)
+        return (mailbox.requests.filter {
+            (try? calendar.checkTrainingAccess($0.batch, config: config, agentID: $0.agentID, grantID: $0.grantID)) != nil
+        }, mailbox.unreadable)
     }
 
     // Only the phone writer must see disabled requests so it can durably reject them.
@@ -196,15 +206,7 @@ extension BallastCommandRouter {
         }.map(\.batch)
     }
 
-    /// Re-read both synced decisions for every HTTP lookup, including discovery.
-    public func canReadChangeStatus(agentID: String, now: Date = Date()) -> Bool {
-        guard TrainingCalendar.validAgentID(agentID),
-              let config = try? store.loadConfig(), config.scopes.ballastMCP, config.features?.training != false,
-              let calendar = try? trainingCalendar(), calendar.ownerID != nil else { return false }
-        return calendar.statusExpirations(now: now)[agentID] != nil
-    }
-
-    /// Only explicit, readable, phone-owned grants (or single-switch open MCP mode) can authorize a delegated client.
+    /// Only explicit, readable, phone-owned grants can authorize a delegated client.
     public func agentGrant(agentID: String, now: Date = Date()) -> AgentGrant? {
         guard let config = try? store.loadConfig(), config.permitsAgent(agentID),
               let calendar = try? trainingCalendar() else { return nil }
@@ -213,32 +215,34 @@ extension BallastCommandRouter {
 
     public func trainingReceipt(id: UUID, agentID: String) throws -> TrainingReceipt? {
         let config = try checkedConfig(agentID)
-        if let receipt = try trainingCalendar().receipts.first(where: { $0.id == id }) {
-            return receipt.agentID == agentID ? receipt.visible(in: config) : nil
+        let calendar = try trainingCalendar()
+        guard calendar.effectiveAgentGrant(agentID, config: config)?.allows(.trainingRead) == true else {
+            throw TrainingError.invalid("grant", "Calendar access changed or expired.")
+        }
+        if let receipt = calendar.receipts.first(where: { $0.id == id }) {
+            return receipt.agentID == agentID ? receipt.redacted : nil
         }
         guard let request = try request(id), request.agentID == agentID else { return nil }
         return request.queued
     }
 
     public func trainingPreview(_ batch: TrainingBatch, agentID: String, grantID: UUID? = nil) throws -> TrainingPreview {
-        let config = try checkedConfig(agentID, grantID: grantID)
+        let config = try checkedConfig(agentID)
         let calendar = try trainingCalendar()
-        try calendar.checkTrainingAccess(batch, config: config, agentID: agentID, grantID: grantID)
         return try calendar.applying(batch, agentID: agentID, now: Date(), grantID: grantID, config: config).preview
     }
 
     public func submitTraining(_ batch: TrainingBatch, digest: String, agentID: String,
                                grantID: UUID? = nil) async throws -> TrainingReceipt {
-        let config = try checkedConfig(agentID, grantID: grantID)
+        let config = try checkedConfig(agentID)
         let mismatch = TrainingError.conflict("digest", "Preview this exact change before submitting it.")
         guard try batch.digest(agentID: agentID, grantID: grantID) == digest else { throw mismatch }
         let calendar = try trainingCalendar()
         // A replay may return an existing receipt without passing through applying(_:…).
-        try calendar.validateTrainingGrant(grantID, agentID: agentID, now: Date(), config: config)
         try calendar.checkTrainingAccess(batch, config: config, agentID: agentID, grantID: grantID)
         if let previous = calendar.receipts.first(where: { $0.id == batch.id }) {
             guard previous.agentID == agentID, previous.digest == digest else { throw mismatch }
-            return previous.visible(in: config)
+            return previous.redacted
         }
         if let prior = try request(batch.id) {
             guard prior.digest == digest, prior.agentID == agentID else { throw mismatch }
@@ -259,13 +263,16 @@ extension BallastCommandRouter {
     }
 
     public func trainingContext(agentID: String) throws -> TrainingContext {
-        let features = try checkedConfig(agentID).features ?? BallastFeatures()
+        let config = try checkedConfig(agentID)
+        let features = BallastFeatures.bridge
         let calendar = try trainingCalendar()
+        guard calendar.effectiveAgentGrant(agentID, config: config)?.allows(.trainingRead) == true else {
+            throw TrainingError.invalid("grant", "Training access changed or expired.")
+        }
         let programs = calendar.visiblePrograms(for: features)
         let sorted = calendar.entries.filter { features.allows($0.slot) }
             .sorted { ($0.slot.day, $0.slot.time ?? "") < ($1.slot.day, $1.slot.time ?? "") }
-        let activities = ["running", "strength_training", "cycling", "walking", "swimming"]
-            .filter { $0 == "strength_training" ? features.strength : features.running }
+        let activities = ["running", "cycling", "walking", "swimming"]
         func outcome(_ item: TrainingEntry) -> TrainingOutcome {
             TrainingOutcome(id: item.id, title: item.slot.title, day: item.slot.day,
                             status: item.status.rawValue, workoutID: item.workoutID)
@@ -277,17 +284,13 @@ extension BallastCommandRouter {
             authorization: features.running ? calendar.authorization : nil,
             recent: sorted.filter { $0.status != .cancelled && ($0.slot.day < today || $0.status == .completed) }.suffix(14).map(outcome),
             upcoming: sorted.filter { $0.status == .planned && $0.slot.day >= today }.prefix(14).map(outcome),
-            grant: calendar.grant.flatMap { grant in
-                grant.agentID == agentID && programs.contains { $0.id == grant.programID } ? grant : nil
-            },
             lastHealthSync: try store.loadSyncStatus()?.lastSuccessAt)
     }
 }
 
 private extension TrainingReceipt {
     // Historical validation messages can include the title of a now-hidden occurrence.
-    func visible(in config: BallastConfig) -> Self {
-        guard let features = config.features, !features.strength || !features.running else { return self }
+    var redacted: Self {
         return Self(id: id, status: status, revision: revision, message: nil, digest: digest,
                     agentID: agentID, appliedDigest: appliedDigest)
     }

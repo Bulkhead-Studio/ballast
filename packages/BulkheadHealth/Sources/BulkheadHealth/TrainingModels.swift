@@ -328,7 +328,6 @@ public struct TrainingContext: Codable, Equatable, Sendable {
     public let authorization: String?
     public let recent: [TrainingOutcome]
     public let upcoming: [TrainingOutcome]
-    public let grant: TrainingGrant?
     public let lastHealthSync: Date?
 }
 
@@ -359,9 +358,9 @@ public struct TrainingCalendar: Codable, Equatable, Sendable {
     public internal(set) var lastReconciledAt: Date?
     public internal(set) var authorization: String?
     public internal(set) var receipts: [TrainingReceipt] = []
-    public internal(set) var grant: TrainingGrant?
+    // Old programme and status grants remain decodable but authorize no action.
+    var grant: TrainingGrant?
     public internal(set) var agentGrants: [String: AgentGrant]?
-    // An absent field in older calendars grants no HTTP access.
     var statusAccessGrantedAt: [String: Date]?
 
     public static func validAgentID(_ id: String) -> Bool {
@@ -373,13 +372,6 @@ public struct TrainingCalendar: Codable, Equatable, Sendable {
               let grant = agentGrants?[agentID], grant.agentID == agentID,
               grant.expiresAt.map({ now < $0 }) ?? true else { return nil }
         return grant
-    }
-
-    public func statusExpirations(now: Date = Date()) -> [String: Date] {
-        (statusAccessGrantedAt ?? [:]).compactMapValues { start in
-            let end = start.addingTimeInterval(24 * 3600)
-            return start <= now && now < end ? end : nil
-        }
     }
 
     public var canUndo: Bool { undo?.revision == revision }

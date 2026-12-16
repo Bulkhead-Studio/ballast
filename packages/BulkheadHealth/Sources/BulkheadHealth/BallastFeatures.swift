@@ -1,9 +1,19 @@
-// BallastFeatures — Product choices shared by navigation, background work and agent grants.
-// INVARIANT: A feature switch can narrow a grant. Only the managing user can issue rights.
-// WHY: A points-only setup should behave as a self-contained nutrition app.
+// BallastFeatures — HealthKit source selection and compatibility with earlier saved configurations.
+// INVARIANT: The bridge reads recorded workouts from every sport but schedules only cardio.
+// WHY: An Apple Health sample and a planned strength session have different owners.
 import Foundation
 
 public struct BallastFeatures: Codable, Equatable, Sendable {
+    // Older installations may have shared running only. Preserve that choice until phone migration.
+    private var allRecordedSports: Bool?
+    public static let bridge: Self = {
+        var selection = Self(recovery: true, strength: false, running: true, nutrition: .health)
+        selection.allRecordedSports = true
+        return selection
+    }()
+
+    public var readsAllSports: Bool { allRecordedSports == true || (recovery && strength && running) }
+
     public enum Nutrition: String, CaseIterable, Codable, Sendable {
         case off, health, points
     }
@@ -41,6 +51,7 @@ public struct BallastFeatures: Codable, Equatable, Sendable {
     }
 
     public func includes(_ workout: WorkoutDeltaRecord) -> Bool {
+        if readsAllSports { return true }
         if WorkoutActivityCatalog.isStrength(workout.activityType) { return strength }
         if WorkoutActivityCatalog.isRunning(workout.activityType) { return running }
         if Self.isSupportedCardio(workout.activityType) { return running || recovery }
@@ -50,38 +61,31 @@ public struct BallastFeatures: Codable, Equatable, Sendable {
     public var training: Bool { strength || running }
     public var active: Bool { training || recovery || scale || nutrition != .off }
     public var usesHealthSummary: Bool { recovery || training || nutrition == .health }
-    public var nutritionOnly: Bool { nutrition == .points && !training && !scale && !recovery }
-    public var scaleOnly: Bool { scale && !training && !recovery && nutrition == .off }
 }
 
 extension BallastConfig {
-    public var aiEnabled: Bool { scopes.ballastMCP || aiMode != .off }
+    public var aiEnabled: Bool { scopes.ballastMCP }
+
     public func permitsAgent(_ id: String) -> Bool {
-        id == AgentGrant.builtInID ? aiMode != .off : scopes.ballastMCP
+        scopes.ballastMCP && id != AgentGrant.builtInID && TrainingCalendar.validAgentID(id)
     }
 }
 
 extension AgentGrant {
+    // Reserved to prevent old in-app grants from ever becoming external credentials.
     public static let builtInID = "ballast.assistant"
+
     public func limited(to config: BallastConfig) -> Self {
         var result = self
-        if agentID == Self.builtInID {
-            result.capabilities.remove(.privateAccess)
-            if config.aiMode == .chatGPT {
-                result.capabilities.formIntersection([.trainingRead, .trainingWrite, .strengthRead])
-            }
-        }
-        if !config.scopes.journal { result.capabilities.subtract([.journalRead, .journalWrite]) }
-        if !config.scopes.strength { result.capabilities.remove(.strengthRead) }
-        guard let features = config.features else { return result }
-        if !features.recovery { result.capabilities.subtract([.recoveryRead, .medicationsRead, .journalRead, .journalWrite, .settingsWrite]) }
-        if !features.usesHealthSummary { result.capabilities.remove(.sync) }
-        if !features.training { result.capabilities.subtract([.trainingRead, .trainingWrite]) }
-        if !features.training && !features.recovery { result.capabilities.remove(.workoutsRead) }
-        if !features.strength { result.capabilities.remove(.strengthRead) }
-        if !features.scale && !features.recovery { result.capabilities.remove(.bodyRead) }
-        if features.nutrition != .points { result.capabilities.remove(.nutritionWrite) }
-        if features.nutrition == .off { result.capabilities.remove(.nutritionRead) }
+        result.capabilities.formIntersection(config.permitsAgent(agentID) ? AgentCapability.bridge : [])
+        guard let source = config.features else { return result }
+        // Until the managing iPhone upgrades, retain any narrower source restrictions.
+        if !source.recovery { result.capabilities.subtract([.recoveryRead, .medicationsRead]) }
+        if !source.running { result.capabilities.subtract([.trainingRead, .trainingWrite]) }
+        if !source.usesHealthSummary { result.capabilities.remove(.sync) }
+        if !source.training && !source.recovery { result.capabilities.remove(.workoutsRead) }
+        if !source.scale && !source.recovery { result.capabilities.remove(.bodyRead) }
+        if source.nutrition == .off { result.capabilities.remove(.nutritionRead) }
         return result
     }
 }

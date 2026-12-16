@@ -7,7 +7,6 @@ import Foundation
 public struct TrainingProposal: Sendable {
     public let request: TrainingRequest
     public let actions: [TrainingAction]
-    public let library: StrengthLibrary
     public let proposed: [UUID: TrainingSlot]
     public private(set) var edits: [UUID: TrainingSlot] = [:]
 
@@ -17,7 +16,6 @@ public struct TrainingProposal: Sendable {
             throw TrainingError.conflict("digest", "The preview has changed.")
         }
         self.request = request
-        library = original.calendar.strengthLibrary
         actions = try request.batch.expanded()
         let ids = Set(actions.compactMap { action in
             action.kind == .move ? action.id : action.kind == .put ? action.slot?.id : nil
@@ -29,21 +27,17 @@ public struct TrainingProposal: Sendable {
 
     public mutating func replaceTarget(_ value: TrainingSlot, in calendar: TrainingCalendar) throws {
         guard let slot = proposed[value.id], request.batch.baseRevision == calendar.revision else {
-            throw TrainingError.conflict("id", "The proposal or calendar changed. Refresh Train.")
+            throw TrainingError.conflict("id", "The proposal or calendar changed. Refresh Ballast.")
         }
         var allowed = slot
-        if slot.isStrength {
-            allowed.exercises = value.exercises
-        } else {
-            allowed.kind = value.kind
-            allowed.indoor = value.indoor
-            allowed.goal = value.goal
-            allowed.warmup = value.warmup
-            allowed.cooldown = value.cooldown
-            allowed.blocks = value.blocks
-            allowed.distanceMeters = value.distanceMeters
-            allowed.durationSeconds = value.durationSeconds
-        }
+        allowed.kind = value.kind
+        allowed.indoor = value.indoor
+        allowed.goal = value.goal
+        allowed.warmup = value.warmup
+        allowed.cooldown = value.cooldown
+        allowed.blocks = value.blocks
+        allowed.distanceMeters = value.distanceMeters
+        allowed.durationSeconds = value.durationSeconds
         guard allowed == value else {
             throw TrainingError.invalid("target", "Change only the prescribed work for this session.")
         }
@@ -51,7 +45,7 @@ public struct TrainingProposal: Sendable {
             edits.removeValue(forKey: value.id)
             return
         }
-        try value.validate(field: "target", library: library, newTargets: true)
+        try value.validate(field: "target", library: calendar.strengthLibrary, newTargets: true)
         edits[value.id] = value
     }
 
@@ -63,7 +57,6 @@ public struct TrainingProposal: Sendable {
                   let edit = edits[id] else { return action }
             return .put(edit)
         }
-        return TrainingBatch(id: request.id, baseRevision: request.batch.baseRevision, actions: revised,
-                             customExercises: request.batch.customExercises)
+        return TrainingBatch(id: request.id, baseRevision: request.batch.baseRevision, actions: revised)
     }
 }

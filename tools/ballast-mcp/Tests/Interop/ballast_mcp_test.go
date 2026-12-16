@@ -13,6 +13,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"regexp"
+	"slices"
 	"testing"
 	"time"
 
@@ -45,7 +46,7 @@ func fixture(t *testing.T, ctx context.Context, binary, mode string) (mcp.Transp
 	t.Helper()
 	root := t.TempDir()
 	container := filepath.Join(root, "Documents")
-	write := func(path, data string) string {
+	write := func(path, data string) {
 		name := filepath.Join(container, path)
 		if err := os.MkdirAll(filepath.Dir(name), 0700); err != nil {
 			t.Fatal(err)
@@ -53,20 +54,35 @@ func fixture(t *testing.T, ctx context.Context, binary, mode string) (mcp.Transp
 		if err := os.WriteFile(name, []byte(data), 0600); err != nil {
 			t.Fatal(err)
 		}
-		return name
 	}
 	write("config/ballast-config.json", `{"scopes":{"ballastMCP":true},"sleepGoalHours":6.75}`)
-	calendar := write("training/calendar.json", `{
-		"revision":0,"programs":[],"entries":[],"receipts":[],"submitted":{},
-		"ownerID":"00000000-0000-4000-8000-000000000001",
-		"agentGrants":{"fixture":{"agentID":"fixture","id":"00000000-0000-4000-8000-000000000002",
-			"capabilities":["privateAccess","settingsRead"]}}
-	}`)
+	calendar := filepath.Join(container, "training/calendar.json")
+	grant(t, calendar, "privateAccess", "settingsRead")
 	args := []string{"--container", container, "--agent-id", "fixture"}
 	if mode == "stdio" {
 		return &mcp.CommandTransport{Command: exec.CommandContext(ctx, binary, args...)}, calendar
 	}
 	return loopback(t, ctx, binary, args, filepath.Join(root, "credential")), calendar
+}
+
+func grant(t *testing.T, calendar string, capabilities ...string) {
+	t.Helper()
+	if err := os.MkdirAll(filepath.Dir(calendar), 0700); err != nil {
+		t.Fatal(err)
+	}
+	caps, err := json.Marshal(capabilities)
+	if err != nil {
+		t.Fatal(err)
+	}
+	data := `{
+		"revision":0,"programs":[],"entries":[],"receipts":[],"submitted":{},
+		"ownerID":"00000000-0000-4000-8000-000000000001",
+		"agentGrants":{"fixture":{"agentID":"fixture","id":"00000000-0000-4000-8000-000000000002",
+			"capabilities":` + string(caps) + `}}
+	}`
+	if err := os.WriteFile(calendar, []byte(data), 0600); err != nil {
+		t.Fatal(err)
+	}
 }
 
 func checkClient(t *testing.T, ctx context.Context, version string, transport mcp.Transport, calendar string) {
@@ -95,26 +111,32 @@ func checkClient(t *testing.T, ctx context.Context, version string, transport mc
 		t.Fatal("listing must be private and immediately stale")
 	}
 	for _, tool := range list.Tools {
-		if tool.Name != "get_ballast_config" && tool.Name != "get_sync_status" {
+		if tool.Name != "get_sync_status" {
 			t.Fatalf("unexpected tool %q", tool.Name)
 		}
 		if tool.Annotations == nil || !tool.Annotations.ReadOnlyHint {
 			t.Fatalf("unexpected write capability %q", tool.Name)
 		}
 	}
-	if len(list.Tools) != 2 {
-		t.Fatalf("expected two settings tools, got %d", len(list.Tools))
+	if len(list.Tools) != 1 {
+		t.Fatalf("expected one settings tool, got %d", len(list.Tools))
 	}
-	read := &mcp.CallToolParams{Name: "get_ballast_config"}
+	read := &mcp.CallToolParams{Name: "get_sync_status", Arguments: map[string]bool{"include_config": true}}
 	result, err := session.CallTool(ctx, read)
 	if err != nil || result.IsError || len(result.Content) != 1 {
 		t.Fatalf("synthetic read failed, error %v", err)
 	}
 	text, ok := result.Content[0].(*mcp.TextContent)
-	var settings struct{ SleepGoalHours float64 }
-	if !ok || json.Unmarshal([]byte(text.Text), &settings) != nil || settings.SleepGoalHours != 6.75 {
+	var settings struct {
+		Config struct{ SleepGoalHours float64 }
+	}
+	if !ok || json.Unmarshal([]byte(text.Text), &settings) != nil || settings.Config.SleepGoalHours != 6.75 {
 		t.Fatal("fixture setting did not round-trip")
 	}
+
+	// Upgrade the synthetic grant while the client remains connected.
+	grant(t, calendar, "privateAccess", "settingsRead", "recoveryRead", "workoutsRead", "sync", "trainingRead", "trainingWrite")
+	checkCoach(t, ctx, session)
 
 	// A previously discovered tool must not remain callable after access disappears.
 	if err := os.Remove(calendar); err != nil {
@@ -128,6 +150,64 @@ func checkClient(t *testing.T, ctx context.Context, version string, transport mc
 	list, err = session.ListTools(ctx, nil)
 	if err != nil || len(list.Tools) != 0 {
 		t.Fatalf("expected an empty list after revocation, error %v", err)
+	}
+}
+
+func checkCoach(t *testing.T, ctx context.Context, session *mcp.ClientSession) {
+	t.Helper()
+	list, err := session.ListTools(ctx, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var names []string
+	for _, tool := range list.Tools {
+		names = append(names, tool.Name)
+	}
+	slices.Sort(names)
+	if !slices.Equal(names, []string{"apply_training_change", "get_sync_status", "get_workouts",
+		"preview_training_change", "read_health", "read_training", "request_ballast_sync"}) {
+		t.Fatalf("unexpected tools %v", names)
+	}
+	type fields = map[string]any
+	call := func(name string, args fields) fields {
+		t.Helper()
+		result, err := session.CallTool(ctx, &mcp.CallToolParams{Name: name, Arguments: args})
+		if err != nil || result.IsError {
+			t.Fatalf("%s failed, error %v", name, err)
+		}
+		data, ok := result.StructuredContent.(fields)
+		if !ok {
+			t.Fatalf("%s expected structured content", name)
+		}
+		return data
+	}
+	if _, present := call("get_sync_status", fields{})["config"]; present {
+		t.Fatal("settings should be opt-in")
+	}
+	call("read_health", fields{"view": "daily", "days": 1})
+	call("get_workouts", fields{"limit": 1})
+	call("request_ballast_sync", fields{"change_id": "00000000-0000-4000-8000-000000000003"})
+	const change = "00000000-0000-4000-8000-000000000004"
+	slot := fields{
+		"id": "00000000-0000-4000-8000-000000000005", "title": "Fixture run", "activity": "running",
+		"day": time.Now().UTC().AddDate(0, 0, 1).Format(time.DateOnly), "time": "08:00", "time_zone": "UTC",
+		"kind": "singleGoal", "goal": fields{"goal_kind": "timeSeconds", "goal_value": 1200},
+	}
+	calendar := call("read_training", fields{"view": "context"})
+	preview := call("preview_training_change", fields{
+		"base_revision": calendar["revision"], "change_id": change, "actions": []fields{{"kind": "put", "slot": slot}},
+	})
+	draft, ok := preview["draft_id"].(string)
+	if !ok || draft == "" {
+		t.Fatal("preview did not return a draft")
+	}
+	receipt := call("apply_training_change", fields{"draft_id": draft})
+	if receipt["status"] != "queued" || receipt["id"] != change {
+		t.Fatal("draft did not queue the previewed change")
+	}
+	status := call("read_training", fields{"view": "status", "change_id": change})
+	if len(status) != 1 || status["status"] != "queued" {
+		t.Fatal("unexpected decision for queued change")
 	}
 }
 

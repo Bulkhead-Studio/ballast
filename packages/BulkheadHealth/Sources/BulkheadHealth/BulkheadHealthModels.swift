@@ -44,6 +44,11 @@ public enum BulkheadHealthCodec: Sendable {
         return calendar.date(from: DateComponents(year: year, month: month, day: dayNum))
     }
 
+    public static func isValidDayString(_ raw: String) -> Bool {
+        guard raw.utf8.count == 10, let date = date(fromDayString: raw, timeZone: .gmt) else { return false }
+        return dayString(from: date, timeZone: .gmt) == raw
+    }
+
     public static func parseISO8601(_ raw: String) -> Date? {
         let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return nil }
@@ -636,7 +641,6 @@ public struct SyncStatusRecord: Codable, Equatable, Sendable {
     public let deviceName: String?
     public let earliestAuthorizedSampleDate: Date?
     public let limitedAccessTruncatedDays: Int?
-    public let watchConfiguredMaxHeartRateBPM: Double?
 
     public init(
         schemaVersion: Int = BulkheadContainerLayout.schemaVersion,
@@ -653,8 +657,7 @@ public struct SyncStatusRecord: Codable, Equatable, Sendable {
         cloudKitSubscriptionActive: Bool = false,
         deviceName: String? = nil,
         earliestAuthorizedSampleDate: Date? = nil,
-        limitedAccessTruncatedDays: Int? = nil,
-        watchConfiguredMaxHeartRateBPM: Double? = nil
+        limitedAccessTruncatedDays: Int? = nil
     ) {
         self.schemaVersion = schemaVersion
         self.lastSyncStartedAt = lastSyncStartedAt
@@ -671,7 +674,6 @@ public struct SyncStatusRecord: Codable, Equatable, Sendable {
         self.deviceName = deviceName
         self.earliestAuthorizedSampleDate = earliestAuthorizedSampleDate
         self.limitedAccessTruncatedDays = limitedAccessTruncatedDays
-        self.watchConfiguredMaxHeartRateBPM = watchConfiguredMaxHeartRateBPM
     }
 
     public init(from decoder: Decoder) throws {
@@ -691,7 +693,6 @@ public struct SyncStatusRecord: Codable, Equatable, Sendable {
         deviceName = try c.decodeIfPresent(String.self, forKey: .deviceName)
         earliestAuthorizedSampleDate = try c.decodeIfPresent(Date.self, forKey: .earliestAuthorizedSampleDate)
         limitedAccessTruncatedDays = try c.decodeIfPresent(Int.self, forKey: .limitedAccessTruncatedDays)
-        watchConfiguredMaxHeartRateBPM = try c.decodeIfPresent(Double.self, forKey: .watchConfiguredMaxHeartRateBPM)
     }
 }
 
@@ -1084,7 +1085,7 @@ public enum GramMealValidator: Sendable {
     public static let maxWaterMilliliters: Double = 10_000.0
 
     public static func validate(_ meal: PlannedGramMeal) throws {
-        guard isValidDayString(meal.dateString) else {
+        guard BulkheadHealthCodec.isValidDayString(meal.dateString) else {
             throw GramMealValidationError.invalidDateString(meal.dateString)
         }
 
@@ -1137,17 +1138,6 @@ public enum GramMealValidator: Sendable {
         }
     }
 
-    public static func isValidDayString(_ raw: String) -> Bool {
-        guard raw.count == 10 else { return false }
-        let parts = raw.split(separator: "-", omittingEmptySubsequences: false)
-        guard parts.count == 3,
-              parts[0].count == 4, parts[1].count == 2, parts[2].count == 2,
-              parts.allSatisfy({ $0.allSatisfy(\.isASCII) && $0.allSatisfy(\.isNumber) }),
-              let date = BulkheadHealthCodec.date(fromDayString: raw, timeZone: TimeZone(secondsFromGMT: 0) ?? .current) else {
-            return false
-        }
-        return BulkheadHealthCodec.dayString(from: date, timeZone: TimeZone(secondsFromGMT: 0) ?? .current) == raw
-    }
 }
 
 // MARK: - Phase 2 Strength Logging HealthKit Metadata Seam

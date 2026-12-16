@@ -67,13 +67,12 @@ private func query(
     let decoder = BulkheadHealthCodec.makeDecoder()
     let weightQuery: [String: JSONValue] = ["outcome": .string("weight"), "min_samples": .int(1)]
     for enabled in [false, true] {
-        let config = try await query(server, "set_ballast_config", ["body_outlier_discovery": .bool(enabled)])
-        let saved = try decoder.decode(BallastConfig.self, from: config)
+        let saved = try router.updateConfig(.init(bodyOutlierDiscovery: enabled))
         #expect(saved.bodyOutlierDiscovery == enabled && !saved.vitalsOutlierDiscovery)
         let expected = BodyMeasurementTrendEngine.analyzeAll(
             reference.records.map(\.measurement), calendar: calendar, outlierSettings: .init(isEnabled: enabled)
         )
-        let trends = try await query(server, "get_trends", ["days": .int(72)])
+        let trends = try await query(server, "read_health", ["view": .string("trends"), "days": .int(72)])
         let response = try decoder.decode(BallastTrendsReport.self, from: trends)
         let actual = try #require(response.bodyTrends)
         let app = try router.trends(days: 72)
@@ -87,16 +86,23 @@ private func query(
             #expect(metric.points.map(\.kind) == series.dailyPoints.map { $0.outlier?.kind.rawValue })
         }
         #expect(actual.trendWeightKg == expected[.weight]?.latestEligiblePoint?.rollingAverage)
-        let firstDay = try await query(server, "get_cockpit_snapshot", ["date": .string(key(0))])
+        let historical = try await query(server, "read_health", [
+            "view": .string("body"), "through_day": .string(key(60)), "days": .int(3)
+        ])
+        let body = try decoder.decode(BodyTrendSnapshot.self, from: historical)
+        #expect(body.isRobustMode == enabled && body.lastDay == key(60))
+        #expect(body.metrics.count == 5)
+        for metric in body.metrics {
+            #expect(metric.points.map(\.day) == [key(58), key(59), key(60)])
+        }
+        let firstDay = try await query(server, "read_health", ["view": .string("cockpit"), "date": .string(key(0))])
         let firstView = try decoder.decode(BallastCockpitSnapshot.self, from: firstDay)
         #expect(firstView.bodyComposition?.weightKg == 72)
         #expect(firstView.bodyTrends?.weight?.latest?.rawValue == 71)
-        let tooFew = try await query(server, "get_journal_impacts", weightQuery)
-        #expect(try decoder.decode([WeightTagImpact].self, from: tooFew).isEmpty)
+        #expect(try router.weightTagImpacts(minSamplesPerGroup: 1).isEmpty)
     }
     try store.saveJournalEntry(.init(day: key(64), tags: [.init(tag: "alcohol")]))
-    let impacts = try await query(server, "get_journal_impacts", weightQuery)
-    let alcohol = try #require(try decoder.decode([WeightTagImpact].self, from: impacts).first)
+    let alcohol = try #require(try router.weightTagImpacts(minSamplesPerGroup: 1).first)
     #expect(alcohol.tag == "alcohol")
     #expect(alcohol.withTagPairs == 3 && alcohol.comparisonPairs == 3)
     #expect(alcohol.residualDeltaKg > 2)
@@ -105,21 +111,30 @@ private func query(
     #expect(try router.weightTagImpacts().isEmpty)
     try store.saveGramSiblingContext(.init(day: key(66), mealCount: 1))
     #expect(try router.weightTagImpacts().first?.comparisonPairs == 3)
-    let enabled = try await query(server, "set_ballast_config", ["vitals_outlier_discovery": .bool(true)])
-    let settings = try decoder.decode(BallastConfig.self, from: enabled)
+    let settings = try router.updateConfig(.init(vitalsOutlierDiscovery: true))
     #expect(settings.bodyOutlierDiscovery && settings.vitalsOutlierDiscovery)
-    let explanation = try await query(server, "explain_recovery", ["date": .string(key(66))])
-    #expect(try decoder.decode(RecoveryExplanation.self, from: explanation).vitalsBaselines?.first?.withheldCount == 1)
+    let explanation = try await query(server, "read_health", ["view": .string("recovery"), "date": .string(key(66))])
+    let evidence = try decoder.decode(JSONValue.self, from: explanation).objectValue
+    #expect(evidence?["vitalsBaselines"]?.arrayValue?.first?.objectValue?["withheldCount"] == .int(1))
+    #expect(evidence?["headline"] == nil)
+    #expect(evidence?["drivers"]?.arrayValue?.isEmpty == false)
+    let daily = try await query(server, "read_health", [
+        "date": .string(key(66)), "metrics": .array([.string("hrv")]), "include_baselines": .bool(true)
+    ])
+    let baseline = try decoder.decode(JSONValue.self, from: daily).objectValue?["vitalsBaselines"]?.arrayValue
+    #expect(baseline == evidence?["vitalsBaselines"]?.arrayValue?.filter {
+        $0.objectValue?["metric"]?.stringValue?.hasPrefix("hrv_") == true
+    })
     let before = try router.cockpitSnapshot(day: key(64))
     #expect(before.timeline.contains { $0.kind == .journal })
-    _ = try router.updateConfig(.init(journalScope: false, healthspanScope: false))
-    let off = try await query(server, "get_cockpit_snapshot", ["date": .string(key(64))])
+    _ = try router.updateConfig(.init(journalScope: false))
+    let off = try await query(server, "read_health", ["view": .string("cockpit"), "date": .string(key(64))])
     let hidden = try decoder.decode(BallastCockpitSnapshot.self, from: off)
     #expect(!hidden.timeline.contains { $0.kind == .journal })
-    #expect(hidden.healthspan == nil)
+    #expect(!String(decoding: off, as: UTF8.self).contains("healthspan"))
     #expect(hidden.recovery == before.recovery)
-    let scopedTrends = try await query(server, "get_trends")
-    #expect(try decoder.decode(BallastTrendsReport.self, from: scopedTrends).healthspan == nil)
+    let scopedTrends = try await query(server, "read_health", ["view": .string("trends")])
+    #expect(!String(decoding: scopedTrends, as: UTF8.self).contains("healthspan"))
     for arguments in [[:], weightQuery] {
         _ = try await query(server, "get_journal_impacts", arguments, fails: true)
     }
@@ -128,7 +143,7 @@ private func query(
     _ = try await query(server, "set_ballast_config", ["healthspan_scope": .bool(true)], fails: true)
     _ = try await query(server, "set_ballast_config", ["body_outlier_discovery": .int(1)], fails: true)
     _ = try router.updateConfig(.init(ballastMCPScope: false))
-    for name in ["get_trends", "get_cockpit_snapshot", "explain_recovery", "get_journal_impacts", "get_ballast_config", "set_ballast_config"] {
+    for name in ["read_health", "get_sync_status", "get_journal_impacts", "set_ballast_config"] {
         _ = try await query(server, name, fails: true)
     }
 }

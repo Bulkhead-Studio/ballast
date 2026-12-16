@@ -29,7 +29,6 @@ public struct BallastScopes: Codable, Equatable, Sendable {
     public var ballastMCP: Bool
     public var macHealthBridge: Bool
     public var privateWebhooks: Bool
-    public var healthspan: Bool
     public var requireAgentApproval: Bool
     public var openMCPAccess: Bool
 
@@ -39,7 +38,6 @@ public struct BallastScopes: Codable, Equatable, Sendable {
         ballastMCP: Bool = false,
         macHealthBridge: Bool = false,
         privateWebhooks: Bool = false,
-        healthspan: Bool = true,
         requireAgentApproval: Bool = false,
         openMCPAccess: Bool = false
     ) {
@@ -48,7 +46,6 @@ public struct BallastScopes: Codable, Equatable, Sendable {
         self.ballastMCP = ballastMCP
         self.macHealthBridge = macHealthBridge
         self.privateWebhooks = privateWebhooks
-        self.healthspan = healthspan
         self.requireAgentApproval = requireAgentApproval
         self.openMCPAccess = openMCPAccess
     }
@@ -60,17 +57,38 @@ public struct BallastScopes: Codable, Equatable, Sendable {
         ballastMCP = try c.decodeIfPresent(Bool.self, forKey: .ballastMCP) ?? false
         macHealthBridge = try c.decodeIfPresent(Bool.self, forKey: .macHealthBridge) ?? false
         privateWebhooks = try c.decodeIfPresent(Bool.self, forKey: .privateWebhooks) ?? false
-        healthspan = try c.decodeIfPresent(Bool.self, forKey: .healthspan) ?? true
         requireAgentApproval = try c.decodeIfPresent(Bool.self, forKey: .requireAgentApproval) ?? false
         openMCPAccess = try c.decodeIfPresent(Bool.self, forKey: .openMCPAccess) ?? false
     }
 }
 
 public struct BallastConfig: Codable, Equatable, Sendable {
+    // WHY: iCloud may deliver the original calendar after we publish the new source selection.
+    // Finish exactly once so an obsolete, unprepared copy cannot restore revoked permissions.
+    private enum GrantMigration: Codable, Equatable, Sendable {
+        case pending(BallastFeatures)
+        case complete
+    }
+    private var grantMigration: GrantMigration?
+
+    var priorGrantFeatures: BallastFeatures? {
+        switch grantMigration {
+        case .pending(let prior): return prior
+        case .complete: return nil
+        case nil:
+            guard features != .bridge else { return nil }
+            // Without a source selection, only an explicit preferences grant can survive.
+            return features ?? BallastFeatures(recovery: false, strength: false, running: false)
+        }
+    }
+
     public let schemaVersion: Int
     public var scopes: BallastScopes
     public var aiMode: BallastAIMode
     public var features: BallastFeatures?
+    public var watchDeliveryEnabled: Bool?
+    // Fallback for reserve-based estimates only. Apple's highest workout zone has no upper bound.
+    public static let defaultHeartRateCeiling = 190.0
     public var sleepGoalHours: Double
     public var maxHeartRateBPM: Double?
     public var preferredSleepSource: String?
@@ -87,7 +105,8 @@ public struct BallastConfig: Codable, Equatable, Sendable {
         preferredSleepSource: String? = nil,
         bodyOutlierDiscovery: Bool = false,
         vitalsOutlierDiscovery: Bool = false,
-        updatedAt: Date = Date()
+        updatedAt: Date = Date(),
+        watchDeliveryEnabled: Bool? = nil
     ) {
         self.schemaVersion = schemaVersion
         self.scopes = scopes
@@ -98,6 +117,7 @@ public struct BallastConfig: Codable, Equatable, Sendable {
         self.bodyOutlierDiscovery = bodyOutlierDiscovery
         self.vitalsOutlierDiscovery = vitalsOutlierDiscovery
         self.updatedAt = updatedAt
+        self.watchDeliveryEnabled = watchDeliveryEnabled
     }
 
     public init(from decoder: Decoder) throws {
@@ -105,6 +125,8 @@ public struct BallastConfig: Codable, Equatable, Sendable {
         schemaVersion = try c.decodeIfPresent(Int.self, forKey: .schemaVersion) ?? BulkheadContainerLayout.schemaVersion
         scopes = try c.decodeIfPresent(BallastScopes.self, forKey: .scopes) ?? BallastScopes()
         features = try c.decodeIfPresent(BallastFeatures.self, forKey: .features)
+        grantMigration = try c.decodeIfPresent(GrantMigration.self, forKey: .grantMigration)
+        watchDeliveryEnabled = try c.decodeIfPresent(Bool.self, forKey: .watchDeliveryEnabled)
         aiMode = try c.decodeIfPresent(BallastAIMode.self, forKey: .aiMode) ?? .off
         sleepGoalHours = max(4.0, min(12.0, try c.decodeIfPresent(Double.self, forKey: .sleepGoalHours) ?? 7.5))
         maxHeartRateBPM = (try c.decodeIfPresent(Double.self, forKey: .maxHeartRateBPM)).map { max(130.0, min(225.0, $0)) }
@@ -116,7 +138,17 @@ public struct BallastConfig: Codable, Equatable, Sendable {
 
     public func applying(_ patch: BallastConfigPatch, now: Date = Date()) -> BallastConfig {
         var next = self
-        if let features = patch.features, features.active { next.features = features }
+        if let selection = patch.features, selection.active {
+            if selection == .bridge, features != .bridge {
+                if grantMigration == nil, let priorGrantFeatures {
+                    next.grantMigration = .pending(priorGrantFeatures)
+                }
+                if features?.running == false { next.watchDeliveryEnabled = false }
+            }
+            next.features = selection
+        }
+        if patch.finishGrantMigration == true { next.grantMigration = .complete }
+        if let v = patch.watchDeliveryEnabled { next.watchDeliveryEnabled = v }
         if let v = patch.journalScope { next.scopes.journal = v }
         if let v = patch.strengthScope { next.scopes.strength = v }
         if let v = patch.ballastMCPScope {
@@ -128,12 +160,12 @@ public struct BallastConfig: Codable, Equatable, Sendable {
         }
         if let v = patch.macHealthBridgeScope { next.scopes.macHealthBridge = v && next.scopes.ballastMCP }
         if let v = patch.privateWebhooksScope { next.scopes.privateWebhooks = v }
-        if let v = patch.healthspanScope { next.scopes.healthspan = v }
         if let v = patch.requireAgentApprovalScope { next.scopes.requireAgentApproval = v }
         if let v = patch.openMCPAccessScope { next.scopes.openMCPAccess = v && next.scopes.ballastMCP }
         if let v = patch.aiMode { next.aiMode = v }
         if let v = patch.sleepGoalHours { next.sleepGoalHours = max(4.0, min(12.0, v)) }
-        if let v = patch.maxHeartRateBPM { next.maxHeartRateBPM = max(130.0, min(225.0, v)) }
+        if patch.resetMaxHeartRate == true { next.maxHeartRateBPM = nil }
+        else if let v = patch.maxHeartRateBPM { next.maxHeartRateBPM = max(130.0, min(225.0, v)) }
         if let v = patch.preferredSleepSource {
             let trimmed = v.trimmingCharacters(in: .whitespacesAndNewlines)
             next.preferredSleepSource = trimmed.isEmpty ? nil : trimmed
@@ -146,21 +178,23 @@ public struct BallastConfig: Codable, Equatable, Sendable {
 }
 
 public struct BallastConfigPatch: Codable, Equatable, Sendable {
+    var finishGrantMigration: Bool?
     public var journalScope: Bool?
     public var strengthScope: Bool?
     public var ballastMCPScope: Bool?
     public var macHealthBridgeScope: Bool?
     public var privateWebhooksScope: Bool?
-    public var healthspanScope: Bool?
     public var requireAgentApprovalScope: Bool?
     public var openMCPAccessScope: Bool?
     public var aiMode: BallastAIMode?
     public var features: BallastFeatures?
+    public var resetMaxHeartRate: Bool?
     public var sleepGoalHours: Double?
     public var maxHeartRateBPM: Double?
     public var preferredSleepSource: String?
     public var bodyOutlierDiscovery: Bool?
     public var vitalsOutlierDiscovery: Bool?
+    public var watchDeliveryEnabled: Bool?
 
     public init(
         journalScope: Bool? = nil,
@@ -168,16 +202,17 @@ public struct BallastConfigPatch: Codable, Equatable, Sendable {
         ballastMCPScope: Bool? = nil,
         macHealthBridgeScope: Bool? = nil,
         privateWebhooksScope: Bool? = nil,
-        healthspanScope: Bool? = nil,
         requireAgentApprovalScope: Bool? = nil,
         openMCPAccessScope: Bool? = nil,
         aiMode: BallastAIMode? = nil,
         features: BallastFeatures? = nil,
+        resetMaxHeartRate: Bool? = nil,
         sleepGoalHours: Double? = nil,
         maxHeartRateBPM: Double? = nil,
         preferredSleepSource: String? = nil,
         bodyOutlierDiscovery: Bool? = nil,
-        vitalsOutlierDiscovery: Bool? = nil
+        vitalsOutlierDiscovery: Bool? = nil,
+        watchDeliveryEnabled: Bool? = nil
     ) {
         self.features = features
         self.journalScope = journalScope
@@ -185,15 +220,16 @@ public struct BallastConfigPatch: Codable, Equatable, Sendable {
         self.ballastMCPScope = ballastMCPScope
         self.macHealthBridgeScope = macHealthBridgeScope
         self.privateWebhooksScope = privateWebhooksScope
-        self.healthspanScope = healthspanScope
         self.requireAgentApprovalScope = requireAgentApprovalScope
         self.openMCPAccessScope = openMCPAccessScope
         self.aiMode = aiMode
+        self.resetMaxHeartRate = resetMaxHeartRate
         self.sleepGoalHours = sleepGoalHours
         self.maxHeartRateBPM = maxHeartRateBPM
         self.preferredSleepSource = preferredSleepSource
         self.bodyOutlierDiscovery = bodyOutlierDiscovery
         self.vitalsOutlierDiscovery = vitalsOutlierDiscovery
+        self.watchDeliveryEnabled = watchDeliveryEnabled
     }
 }
 

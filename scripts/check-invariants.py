@@ -140,46 +140,13 @@ def check_xcconfig_override_order(root: Path) -> tuple[str, str]:
     return "pass", f"xcconfig override order ok ({checked} .xcconfig files)"
 
 
-def check_offline_features_zero_network(root: Path) -> tuple[str, str]:
-    offline_apps = ("ballast/Scale", "ballast/Nutrition", "ballast/NutritionWidget")
-    forbidden = re.compile(r"\b(URLSession|AuthenticationServices|import\s+Network)\b")
-    hits: list[str] = []
-    swift_count = 0
-    for app in offline_apps:
-        app_dir = root / "apps" / app
-        if not app_dir.is_dir():
-            continue
-        prefix = f"apps/{app}/"
-        for rel in git_tracked_files(root):
-            if not rel.startswith(prefix) or not rel.endswith(".swift"):
-                continue
-            p = root / rel
-            if not p.is_file() or p.is_symlink():
-                continue
-            swift_count += 1
-            for idx, line in enumerate(p.read_text(encoding="utf-8", errors="replace").splitlines(), 1):
-                stripped = line.lstrip()
-                if stripped.startswith("//") or stripped.startswith("*"):
-                    continue
-                m = forbidden.search(line)
-                if m:
-                    hits.append(f"{rel}:{idx} ({m.group(1)})")
-    if hits:
-        return (
-            "fail",
-            f"Scale and nutrition modules must stay 100% zero-network; found {', '.join(hits[:5])} -> "
-            "remove network/OAuth calls and keep reads/writes local to Apple Health / iCloud container",
-        )
-    return "pass", f"Scale, Nutrition & NutritionWidget zero-network ok ({swift_count} .swift files)"
-
-
 # Exact product and import boundaries. Test targets do not ship in the app.
 OFFLINE_MODULES = {
-    "apps/ballast/Scale": {"BulkheadCore", "BulkheadSignals", "BulkheadUI", "Charts", "CoreBluetooth",
-                          "Foundation", "HealthKit", "Observation", "SwiftUI", "UIKit", "UserNotifications"},
-    "apps/ballast/Nutrition": {"AppIntents", "BulkheadCore", "BulkheadUI", "BulkheadHealth", "Charts", "Foundation",
-                                "HealthKit", "Observation", "SwiftData", "SwiftUI", "UIKit", "UserNotifications", "WidgetKit"},
-    "apps/ballast/NutritionWidget": {"AppIntents", "BulkheadCore", "BulkheadUI", "Foundation", "SwiftUI", "WidgetKit"},
+    "apps/tare/Sources": {"BulkheadCore", "BulkheadSignals", "BulkheadUI", "Charts", "CoreBluetooth",
+                         "Foundation", "HealthKit", "Observation", "SwiftUI", "UIKit", "UserNotifications"},
+    "apps/gram/Gram": {"AppIntents", "BulkheadCore", "BulkheadUI", "Charts", "Foundation",
+                       "HealthKit", "Observation", "SwiftData", "SwiftUI", "UIKit", "UserNotifications", "WidgetKit"},
+    "apps/gram/GramWidget": {"AppIntents", "BulkheadCore", "BulkheadUI", "Foundation", "SwiftUI", "WidgetKit"},
     "packages/BulkheadCore/Sources/BulkheadCore": {"Foundation", "Security"},
     "packages/BulkheadCore/Sources/BulkheadSignals": {"Foundation"},
     "packages/BulkheadUI/Sources/BulkheadUI": {"BulkheadCore", "Foundation", "SwiftUI"},
@@ -292,11 +259,27 @@ def swift_code(source: str, *, strip_strings: bool = True) -> str:
     return "".join(code)
 
 
+def check_offline_features_zero_network(root: Path) -> tuple[str, str]:
+    # Scan the actual source roots, including newly restored files outside the index.
+    try:
+        return check_feature_sources(root)
+    except (OSError, ValueError) as exc:
+        return "fail", f"invalid offline source tree: {exc}"
+
+
+NATIVE_CODE = {".m", ".mm", ".c", ".cc", ".cpp", ".h", ".a", ".dylib", ".framework", ".xcframework"}
+
+
 def check_feature_sources(root: Path) -> tuple[str, str]:
     count = 0
     for rel, allowed in OFFLINE_MODULES.items():
         directory = root / rel
-        files = sorted(directory.rglob("*.swift"))
+        files = []
+        for path in sorted(directory.rglob("*")):
+            if path.is_symlink() or path.suffix.lower() in NATIVE_CODE:
+                return "fail", f"unexpected offline source or library: {path.relative_to(root)}"
+            if path.suffix.lower() == ".swift":
+                files.append(path)
         if not files or directory.resolve() != directory:
             return "fail", f"missing or redirected Swift source tree: {rel}"
         for path in files:
@@ -314,7 +297,7 @@ def check_feature_sources(root: Path) -> tuple[str, str]:
                 forbidden = forbidden or SIGNALS_API.search(code)
             if forbidden:
                 return "fail", f"{path.relative_to(root)}: forbidden API {forbidden[0]}"
-    return "pass", f"Offline feature imports and shared signals ({count} Swift files)"
+    return "pass", f"Gram, GramWidget, Tare and shared libraries offline ({count} Swift files)"
 
 
 def resolved_json(command: list[str], directory: Path) -> Any:
@@ -324,22 +307,18 @@ def resolved_json(command: list[str], directory: Path) -> Any:
     return json.loads(result.stdout)
 
 
-def load_feature_project(app: Path) -> Any:
-    def spec(name: str) -> dict[str, Any]:
-        return resolved_json(
-            ["ruby", "-ryaml", "-rjson", "-e", "puts JSON.generate(YAML.safe_load(ARGF.read))", name], app,
-        )
-    project = spec("project.yml")
-    if project.get("include") != [{"path": "NutritionWidget/target.yml", "relativePaths": False}]:
-        raise ValueError("Unexpected target include")
-    widget = spec("NutritionWidget/target.yml")
-    if set(widget) != {"targets"} or set(widget["targets"]) != {"NutritionWidget"}:
-        raise ValueError("Unexpected widget definition")
-    if {"NutritionWidget"} & project["targets"].keys():
-        raise ValueError("Duplicate widget definition")
-    project["targets"].update(widget["targets"])
-    if "targetTemplates" in project or any("templates" in t for t in project["targets"].values()):
-        raise ValueError("Unexpected target templates")
+def load_feature_project(app: Path) -> dict[str, Any]:
+    project = resolved_json(
+        ["ruby", "-ryaml", "-rjson", "-e", "puts JSON.generate(YAML.safe_load(ARGF.read))", "project.yml"], app,
+    )
+    if ("include" in project or "targetTemplates" in project or "settingGroups" in project
+            or any("templates" in t or "configFiles" in t for t in project["targets"].values())):
+        raise ValueError(f"Unexpected project include or templates in {app.name}")
+    if re.search(r'"(?:OTHER_LDFLAGS|OTHER_SWIFT_FLAGS|preBuildScripts|postCompileScripts|postBuildScripts|buildToolPlugins)',
+                 json.dumps(project)):
+        raise ValueError(f"Unexpected linking or scripts in {app.name}")
+    if project["configFiles"] != {kind: "../../Config/Base.xcconfig" for kind in ("Debug", "Release")}:
+        raise ValueError(f"Unexpected shared configuration in {app.name}")
     return project
 
 
@@ -426,65 +405,144 @@ def verify_feature_package(root: Path, name: str, graph: dict[str, list[str]]) -
             raise ValueError(f"{target} target dependencies, source layout or build settings changed")
 
 
+BUNDLE_PREFIX = "$(BULKHEAD_BUNDLE_ID_PREFIX)"
+GRAM_GROUP = f"group.{BUNDLE_PREFIX}.gram"
+TARE_HANDOFF = f"$(AppIdentifierPrefix){BUNDLE_PREFIX}.tare-handoff"
+APP_GROUPS = "com.apple.security.application-groups"
+HEALTH = "com.apple.developer.healthkit"
+KEYCHAIN_GROUPS = ["$(AppIdentifierPrefix)$(PRODUCT_BUNDLE_IDENTIFIER)", TARE_HANDOFF]
+
+
+def verify_target_storage(app: Path, name: str, target: dict[str, Any]) -> None:
+    settings = target["settings"]["base"]
+    if name == "Tare":
+        # Tare generates its plist and entitlement file from project.yml.
+        if (target["entitlements"]["path"] != "Tare.entitlements" or target["info"]["path"] != "Info.plist"
+                or "CODE_SIGN_ENTITLEMENTS" in settings or "INFOPLIST_FILE" in settings):
+            raise ValueError("Unexpected Tare generated files")
+        entitlements = target["entitlements"]["properties"]
+        info = target["info"]["properties"]
+        if (entitlements != {HEALTH: True, HEALTH + ".access": [], "keychain-access-groups": KEYCHAIN_GROUPS}
+                or info.get("TareHandoffGroup") != TARE_HANDOFF or info.get("UIBackgroundModes") != ["bluetooth-central"]):
+            raise ValueError("Tare must keep its local handoff and Bluetooth restoration")
+    else:
+        profile = "Ballast.entitlements" if name == "Ballast" else f"{name}/{name}.entitlements"
+        plist = "Resources/Info.plist" if name == "Ballast" else f"{name}/Info.plist"
+        if ("entitlements" in target or "info" in target or settings["CODE_SIGN_ENTITLEMENTS"] != profile
+                or settings["INFOPLIST_FILE"] != plist):
+            raise ValueError(f"Unexpected {name} project entitlements or Info.plist")
+        entitlements = plistlib.loads((app / profile).read_bytes())
+        info = plistlib.loads((app / plist).read_bytes())
+        if name == "Ballast":
+            if (entitlements.get(HEALTH) is not True or entitlements.get(APP_GROUPS) != [GRAM_GROUP]
+                    or entitlements.get("keychain-access-groups") != KEYCHAIN_GROUPS
+                    or info.get("TareHandoffGroup") != TARE_HANDOFF
+                    or entitlements.get("com.apple.developer.icloud-container-identifiers") != ["iCloud.$(PRODUCT_BUNDLE_IDENTIFIER)"]
+                    or entitlements.get("com.apple.developer.ubiquity-container-identifiers") != ["iCloud.$(PRODUCT_BUNDLE_IDENTIFIER)"]):
+                raise ValueError("Ballast.entitlements must preserve Health, iCloud, Gram and Tare handoff")
+            if ("bluetooth-central" in info.get("UIBackgroundModes", [])
+                    or {"NSBluetoothAlwaysUsageDescription", "ChatGPTClientID", "ChatGPTCallbackURL",
+                        "NutritionAppGroup", "NutritionICloudContainer"}.intersection(info)):
+                raise ValueError("Retired Ballast integration in Info.plist")
+        else:
+            allowed = {APP_GROUPS: [GRAM_GROUP]}
+            if name == "Gram":
+                allowed.update({HEALTH: True, HEALTH + ".access": []})
+            if entitlements != allowed or info.get("GramAppGroup") != GRAM_GROUP:
+                raise ValueError(f"{name} must use the original food group without cloud access")
+    if name != "Ballast" and ("NSAppTransportSecurity" in info or "NSUbiquitousContainers" in info):
+        raise ValueError(f"{name} cannot request network or cloud access")
+
+
+# These are the only source roots the scanner covers. Extra roots could pull in sibling code.
+APP_SOURCES = {
+    "Ballast": [{"path": "Sources"}, {"path": "Resources/Assets.xcassets"}, {"path": "Resources/PrivacyInfo.xcprivacy"}],
+    "Gram": [{"path": "Gram", "excludes": ["Info.plist", "Gram.entitlements"]}],
+    "GramWidget": [{"path": "GramWidget", "excludes": ["Info.plist", "GramWidget.entitlements"]},
+                   {"path": "Gram/Shared"}, {"path": "Gram/Extensions"}],
+    "Tare": [{"path": "Sources"}, {"path": "Resources"}],
+}
+
+
+def verify_project(root: Path, name: str) -> None:
+    app = root / "apps" / name.lower()
+    project = load_feature_project(app)
+    packages = ["BulkheadCore", "BulkheadUI"]
+    if name == "Ballast":
+        packages.append("BulkheadHealth")
+    if project["packages"] != {p: {"path": f"../../packages/{p}"} for p in packages}:
+        raise ValueError(f"Unexpected {name} packages")
+    products = [name, "GramWidget"] if name == "Gram" else [name]
+    expected = {*products, f"{name}Tests"}
+    if name == "Ballast":
+        expected.add("BallastUITests")
+    if set(project["targets"]) != expected:
+        raise ValueError(f"Unexpected {name} targets")
+    if any(p.is_symlink() or p.suffix.lower() in NATIVE_CODE | {".swift"} for p in (app / "Resources").rglob("*")):
+        raise ValueError(f"Unexpected source inside {name} resources")
+    for product in products:
+        target = project["targets"][product]
+        settings = target["settings"]["base"]
+        widget = product == "GramWidget"
+        suffix = "gram.widget" if widget else name.lower()
+        if (settings["PRODUCT_BUNDLE_IDENTIFIER"] != f"{BUNDLE_PREFIX}.{suffix}"
+                or target["type"] != ("app-extension" if widget else "application")):
+            raise ValueError(f"Unexpected {product} identity")
+        deps = [{"package": p, "product": p} for p in packages]
+        if product == "Tare":
+            deps.append({"package": "BulkheadCore", "product": "BulkheadSignals"})
+        if product == "Gram":
+            deps.append({"target": "GramWidget", "embed": True})
+        if len(deps) != len(target["dependencies"]) or any(dep not in target["dependencies"] for dep in deps):
+            raise ValueError(f"{product} dependencies changed")
+        if target["sources"] != APP_SOURCES[product]:
+            raise ValueError(f"Unexpected {product} sources")
+        verify_target_storage(app, product, target)
+
+
+def verify_bridge_sources(root: Path) -> None:
+    app = root / "apps/ballast"
+    for retired in ("Scale", "Nutrition", "NutritionWidget", "Sources/AI", "Resources/ExerciseArt"):
+        if (app / retired).exists():
+            raise ValueError(f"Retired Ballast module: {retired}")
+    # Old record types remain available for decoding. The app must not regain the clients.
+    forbidden = re.compile(r"\b(?:BallastMCPCore|EmbeddedAgent|BallastAIService|ChatGPTClient|HevyClient|"
+                           r"CoreBluetooth|ScaleEngine|ScaleRuntime|NutritionRuntime|WidgetKit|SwiftData)\b")
+    for directory in (app / "Sources", root / "packages/BulkheadHealth/Sources"):
+        files = list(directory.rglob("*.swift"))
+        if not files or directory.resolve() != directory:
+            raise ValueError(f"Missing or redirected bridge sources: {directory.relative_to(root)}")
+        for path in files:
+            hit = forbidden.search(swift_code(path.read_text(encoding="utf-8")))
+            if hit:
+                raise ValueError(f"Retired Ballast dependency in {path.name}: {hit[0]}")
+
+
 def check_feature_closure(root: Path) -> tuple[str, str]:
-    """Use XcodeGen and SwiftPM when available, or fail-closed static YAML/manifest verification on non-macOS hosts."""
+    """Validate each XcodeGen product and both transitive offline packages."""
     try:
-        app = root / "apps/ballast"
-        project = load_feature_project(app)
-        packages = {p: {"path": f"../../packages/{p}"} for p in ("BulkheadCore", "BulkheadUI", "BulkheadHealth")}
-        packages["BallastMCP"] = {"path": "../../tools/ballast-mcp"}
-        if project["packages"] != packages:
-            raise ValueError("Use only local Ballast packages")
-        targets = project["targets"]
-        if set(targets) != {"Ballast", "BallastTests", "BallastUITests", "NutritionWidget"}:
-            raise ValueError("Unexpected Ballast target")
-        expected = [
-            {"package": "BulkheadCore", "product": "BulkheadCore"},
-            {"package": "BulkheadCore", "product": "BulkheadSignals"},
-            {"package": "BulkheadUI", "product": "BulkheadUI"},
-            {"package": "BulkheadHealth", "product": "BulkheadHealth"},
-            {"package": "BallastMCP", "product": "BallastMCPCore"},
-            {"target": "NutritionWidget", "embed": True}
-        ]
-        deps = targets["Ballast"]["dependencies"]
-        if len(deps) != len(expected) or any(dep not in deps for dep in expected):
-            raise ValueError("Ballast dependencies changed")
-        if targets["NutritionWidget"]["dependencies"] != [expected[0], expected[2]]:
-            raise ValueError("Unexpected widget dependencies")
-        if re.search(r'"(?:OTHER_LDFLAGS|OTHER_SWIFT_FLAGS|preBuildScripts|postBuildScripts|buildToolPlugins)', json.dumps(project)):
-            raise ValueError("Unexpected linking or scripts")
-        if targets["Ballast"]["settings"]["base"]["CODE_SIGN_ENTITLEMENTS"] != "Ballast.entitlements":
-            raise ValueError("Unexpected project entitlements")
-        for name in ("Nutrition", "Scale", "Sources"):
-            if {"path": name} not in targets["Ballast"]["sources"]:
-                raise ValueError(f"Missing {name} source root")
-        if any((app / "Resources").rglob("*.swift")):
-            raise ValueError("Ballast source inside resources")
-        group = ["group.$(BULKHEAD_BUNDLE_ID_PREFIX).gram"]
-        groups = "com.apple.security.application-groups"
-        health = "com.apple.developer.healthkit"
-        entitlements = plistlib.loads((app / "Ballast.entitlements").read_bytes())
-        if entitlements.get(health) is not True or entitlements.get(groups) != group:
-            raise ValueError("Ballast.entitlements must preserve the nutrition store and Health access")
-        if plistlib.loads((app / "NutritionWidget/NutritionWidget.entitlements").read_bytes()) != {groups: group}:
-            raise ValueError("Widget must only have the shared group")
+        for name in ("Ballast", "Gram", "Tare"):
+            verify_project(root, name)
+        verify_bridge_sources(root)
         verify_feature_package(root, "BulkheadCore", {"BulkheadCore": [], "BulkheadSignals": []})
         verify_feature_package(root, "BulkheadUI", {"BulkheadUI": ["BulkheadCore"]})
-        return check_feature_sources(root)
+        status, detail = check_feature_sources(root)
+        return (status, detail) if status != "pass" else ("pass", "Ballast, Gram, GramWidget, Tare target and package boundaries")
     except (OSError, ValueError, KeyError, TypeError, AttributeError, IndexError, ExpatError, plistlib.InvalidFileException) as exc:
-        return "fail", f"invalid Ballast dependency closure: {exc}"
+        return "fail", f"invalid app dependency closure: {exc}"
 
 
 def feature_closure_controls(root: Path, fixture: Path) -> list[str]:
     """One defect per probe. A missing input or broken parser cannot satisfy a control."""
     errors = []
-    for rel in ("apps/ballast/project.yml", "apps/ballast/Ballast.entitlements",
-                "apps/ballast/NutritionWidget/target.yml", "apps/ballast/NutritionWidget/NutritionWidget.entitlements", "packages/BulkheadCore/Package.swift",
-                "packages/BulkheadUI/Package.swift"):
+    for rel in ("apps/ballast/project.yml", "apps/ballast/Ballast.entitlements", "apps/ballast/Resources/Info.plist",
+                "apps/gram/project.yml", "apps/gram/Gram/Gram.entitlements", "apps/gram/Gram/Info.plist",
+                "apps/gram/GramWidget/GramWidget.entitlements", "apps/gram/GramWidget/Info.plist",
+                "apps/tare/project.yml", "packages/BulkheadCore/Package.swift", "packages/BulkheadUI/Package.swift"):
         path = fixture / rel
         path.parent.mkdir(parents=True, exist_ok=True)
         path.write_bytes((root / rel).read_bytes())
-    for rel in OFFLINE_MODULES:
+    for rel in (*OFFLINE_MODULES, "apps/ballast/Sources", "packages/BulkheadHealth/Sources"):
         directory = fixture / rel
         directory.mkdir(parents=True, exist_ok=True)
         (directory / "Clean.swift").write_text("import Foundation\n")
@@ -554,6 +612,10 @@ UserDefaults """# \#(Security)
         status, detail = check_feature_sources(fixture)
         if status != "fail" or "URLSession" not in detail:
             errors.append(f"missed scoped URLSession in {rel}")
+        probe.write_text("import Network\nlet client = URLSession.shared\n")
+        status, detail = check_offline_features_zero_network(fixture)
+        if status != "fail" or "forbidden import Network" not in detail:
+            errors.append(f"missed direct Network import in {rel}")
         probe.unlink()
 
     def reject(rel: str, data: bytes, reason: str) -> None:
@@ -567,7 +629,27 @@ UserDefaults """# \#(Security)
 
     project = "apps/ballast/project.yml"
     spec = (fixture / project).read_bytes()
-    reject(project, spec.replace(b"product: BulkheadSignals", b"product: BulkheadHealth", 1), "Ballast dependencies")
+    reject(project, spec.replace(b"product: BulkheadHealth", b"product: BallastMCPCore", 1), "Ballast dependencies")
+    reject(project, spec.replace(b"- path: Sources", b"- path: Scale", 1), "Ballast sources")
+    for dependency in ("HevyClient", "EmbeddedAgent", "ScaleRuntime", "NutritionRuntime"):
+        reject("apps/ballast/Sources/Clean.swift", f"let client = {dependency}()".encode(), "Retired Ballast dependency")
+    reject("packages/BulkheadHealth/Sources/Clean.swift", b"struct HevyClient {}", "Retired Ballast dependency")
+    for name in ("Gram", "Tare"):
+        path = f"apps/{name.lower()}/project.yml"
+        text = (fixture / path).read_bytes()
+        reject(path, text.replace(b"product: BulkheadCore", b"product: BulkheadHealth", 1), f"{name} dependencies")
+        for suffix in (["gram", "gram.widget"] if name == "Gram" else ["tare"]):
+            reject(path, text.replace(f"{BUNDLE_PREFIX}.{suffix}\n".encode(), b"wrong\n", 1), "identity")
+    tare = "apps/tare/project.yml"
+    reject(tare, (fixture / tare).read_bytes().replace(b".tare-handoff", b".wrong", 1), "Tare must keep")
+    gram = "apps/gram/project.yml"
+    reject(gram, (fixture / gram).read_bytes().replace(b"- path: Gram/Shared", b"- path: ../ballast/Sources"),
+           "GramWidget sources")
+    for target in ("Gram", "GramWidget"):
+        field = f"apps/gram/{target}/{target}.entitlements"
+        original = plistlib.loads((fixture / field).read_bytes())
+        reject(field, plistlib.dumps({**original, APP_GROUPS: []}), f"{target} must use")
+        reject(field, plistlib.dumps({**original, "com.apple.developer.icloud-services": ["CloudKit"]}), f"{target} must use")
     reject(project, spec.replace(b"CODE_SIGN_ENTITLEMENTS: Ballast.", b"CODE_SIGN_ENTITLEMENTS: Other."),
            "project entitlements")
     plist = "apps/ballast/Ballast.entitlements"
@@ -587,7 +669,7 @@ def check_ballast_icloud_scope(root: Path) -> tuple[str, str]:
     plist_path = root / "apps" / "ballast" / "Resources" / "Info.plist"
     project_path = root / "apps" / "ballast" / "project.yml"
     if not plist_path.is_file() or not project_path.is_file():
-        return "pass", "no Ballast Info.plist/project.yml"
+        return "fail", "missing Ballast Info.plist or project.yml"
     try:
         plist = plistlib.loads(plist_path.read_bytes())
     except (ExpatError, plistlib.InvalidFileException, ValueError) as exc:
@@ -640,12 +722,10 @@ def selftest_controls(root: Path) -> tuple[str, str]:
         st_mk, _ = check_makefile_fail_closed(p)
         if st_mk != "fail":
             errors.append("check_makefile_fail_closed missed silent Skipping")
-        bad_feature_swift = p / "apps" / "ballast" / "Scale" / "BadNet.swift"
-        bad_feature_swift.parent.mkdir(parents=True, exist_ok=True)
-        bad_feature_swift.write_text("import Network\nlet s = URLSession.shared\n", encoding="utf-8")
-        st_feature_net, _ = check_offline_features_zero_network(p)
-        if st_feature_net != "fail":
-            errors.append("check_offline_features_zero_network missed Scale URLSession/Network")
+        # An absent app directory cannot produce a green offline check with zero sources.
+        status, _ = check_offline_features_zero_network(p)
+        if status != "fail":
+            errors.append("offline check accepted empty source trees")
         bad_xc = p / "Config" / "Base.xcconfig"
         bad_xc.parent.mkdir(parents=True, exist_ok=True)
         bad_xc.write_text(

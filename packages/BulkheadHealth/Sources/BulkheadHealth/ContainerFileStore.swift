@@ -1,6 +1,6 @@
 // ContainerFileStore — Coordinated atomic JSON storage for Ballast's semantic container and local Health cache.
 // INVARIANT: All reads and writes go through NSFileCoordinator + atomic replacement so iPhone Ballast
-// and Mac ballast-mcp never observe partial writes. HealthKit mirrors stay device-local unless explicitly bridged.
+// and Mac ballast-mcp never observe partial writes. Health files stay local. Mac readers use an immutable snapshot.
 // WHY: Keeps Apple Health as source of truth while syncing only Ballast-owned training semantics via iCloud.
 
 import Foundation
@@ -81,7 +81,6 @@ public protocol HealthContainerStore: Sendable {
     func deleteHevyWorkout(id: String) throws
     func clearHevyData() throws
     func purgeMirroredHealthCache() throws
-    func mirrorHealthCacheToContainer() throws
     func migrateLegacyHealthCacheIfNeeded() throws
     func clearLocalHealthCache() throws
 }
@@ -152,7 +151,6 @@ public extension HealthContainerStore {
     func deleteHevyWorkout(id: String) throws {}
     func clearHevyData() throws {}
     func purgeMirroredHealthCache() throws {}
-    func mirrorHealthCacheToContainer() throws {}
     func migrateLegacyHealthCacheIfNeeded() throws {}
     func clearLocalHealthCache() throws {}
 }
@@ -160,8 +158,8 @@ public extension HealthContainerStore {
 public final class CoordinatedContainerFileStore: HealthContainerStore, @unchecked Sendable {
     public let rootURL: URL
     public let healthCacheURL: URL
-    private let mirrorHealthToContainer: @Sendable () -> Bool
-    private let healthMirrorLock = NSRecursiveLock()
+    private let cacheLock = NSRecursiveLock()
+    private let records: RippleRecords?
     private let fileManager: FileManager
     private let onCoordinatedRead: (@Sendable (URL) -> Void)?
 
@@ -172,12 +170,11 @@ public final class CoordinatedContainerFileStore: HealthContainerStore, @uncheck
     public init(
         rootURL: URL,
         healthCacheURL: URL? = nil,
-        mirrorHealthToContainer: @escaping @Sendable () -> Bool = { false },
         fileManager: FileManager = .default
     ) {
         self.rootURL = rootURL
+        self.records = nil
         self.healthCacheURL = healthCacheURL ?? rootURL
-        self.mirrorHealthToContainer = mirrorHealthToContainer
         self.fileManager = fileManager
         self.onCoordinatedRead = nil
     }
@@ -185,19 +182,26 @@ public final class CoordinatedContainerFileStore: HealthContainerStore, @uncheck
     internal init(
         rootURL: URL,
         healthCacheURL: URL? = nil,
-        mirrorHealthToContainer: @escaping @Sendable () -> Bool = { false },
         fileManager: FileManager = .default,
         onCoordinatedRead: (@Sendable (URL) -> Void)?
     ) {
         self.rootURL = rootURL
+        self.records = nil
         self.healthCacheURL = healthCacheURL ?? rootURL
-        self.mirrorHealthToContainer = mirrorHealthToContainer
         self.fileManager = fileManager
         self.onCoordinatedRead = onCoordinatedRead
     }
 
-    private var shouldMirrorHealth: Bool {
-        hasSeparateHealthCache && mirrorHealthToContainer()
+    init(rootURL: URL, records: RippleRecords) {
+        self.rootURL = rootURL
+        self.records = records
+        self.healthCacheURL = RippleSnapshotCache.directory
+        self.fileManager = .default
+        self.onCoordinatedRead = nil
+    }
+
+    private func requireWritableHealthCache() throws {
+        guard records == nil else { throw CocoaError(.fileWriteNoPermission) }
     }
 
     /// Resolves the iCloud Ubiquity Container's Documents directory when available, falling back
@@ -230,9 +234,8 @@ public final class CoordinatedContainerFileStore: HealthContainerStore, @uncheck
             let candidate = mobileDocs
                 .appendingPathComponent(folderName, isDirectory: true)
                 .appendingPathComponent("Documents", isDirectory: true)
-            if fm.fileExists(atPath: candidate.path) {
-                return candidate
-            }
+            // Signing selects the container. Never cross into another build's account data.
+            return fm.fileExists(atPath: candidate.path) ? candidate : nil
         }
 
         if let entries = try? fm.contentsOfDirectory(atPath: mobileDocs.path) {
@@ -250,7 +253,7 @@ public final class CoordinatedContainerFileStore: HealthContainerStore, @uncheck
     }
     #endif
 
-    // MARK: - Workouts (Rebuildable Local Health Cache + Optional Opt-In Mac Mirror)
+    // MARK: - Workouts (Rebuildable Local Health Cache)
 
     public static func workoutFilename(for workout: WorkoutDeltaRecord, timeZone: TimeZone = .current) -> String {
         let day = BulkheadHealthCodec.dayString(from: workout.start, timeZone: timeZone)
@@ -258,9 +261,9 @@ public final class CoordinatedContainerFileStore: HealthContainerStore, @uncheck
     }
 
     public func saveWorkout(_ workout: WorkoutDeltaRecord) throws {
+        try requireWritableHealthCache()
         let filename = Self.workoutFilename(for: workout)
         try writeJSON(workout, to: healthDirectoryURL(BulkheadContainerLayout.workoutsDirectory).appendingPathComponent(filename))
-        try mirrorWriteIfEnabled(workout, relativeDirectory: BulkheadContainerLayout.workoutsDirectory, filename: filename)
     }
 
     public func loadWorkouts(since: Date? = nil, activityType: String? = nil, limit: Int? = nil) throws -> [WorkoutDeltaRecord] {
@@ -274,16 +277,25 @@ public final class CoordinatedContainerFileStore: HealthContainerStore, @uncheck
         limit: Int?,
         matching predicate: (@Sendable (WorkoutDeltaRecord) -> Bool)?
     ) throws -> [WorkoutDeltaRecord] {
-        let dir = healthDirectoryURL(BulkheadContainerLayout.workoutsDirectory)
-        let files = try listJSONFiles(in: dir)
-        guard !files.isEmpty else { return [] }
-
-        let ordered = Self.orderedNewestFirst(files, dayPrefix: Self.workoutDayPrefix)
         let filterActivity = activityType
             .map { $0.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() }
             .flatMap { $0.isEmpty ? nil : $0 }
         let boundedLimit = limit.flatMap { $0 > 0 ? $0 : nil }
 
+        if let records {
+            let selected = records.workouts.lazy.filter { record in
+                if let since, record.start < since { return false }
+                if let until, record.start >= until { return false }
+                if let filterActivity, record.activityType.lowercased() != filterActivity { return false }
+                return predicate?(record) ?? true
+            }
+            return Array(selected.prefix(boundedLimit ?? records.workouts.count))
+        }
+        let dir = healthDirectoryURL(BulkheadContainerLayout.workoutsDirectory)
+        let files = try listJSONFiles(in: dir)
+        guard !files.isEmpty else { return [] }
+
+        let ordered = Self.orderedNewestFirst(files, dayPrefix: Self.workoutDayPrefix)
         // WHY: 48h UTC margin absorbs any writer/reader timezone offset across UTC-12..UTC+14 and DST,
         // while skipping multi-year historical workout files without coordinating them over iCloud Drive.
         // Guard against Date.distantPast wrapping below year 1 CE into BCE.
@@ -348,6 +360,7 @@ public final class CoordinatedContainerFileStore: HealthContainerStore, @uncheck
     }
 
     public func loadWorkout(matchingID id: UUID) throws -> WorkoutDeltaRecord? {
+        if let records { return records.workouts.first { $0.externalUUID == id } }
         let dir = healthDirectoryURL(BulkheadContainerLayout.workoutsDirectory)
         let files = try listJSONFiles(in: dir)
         guard !files.isEmpty else { return nil }
@@ -397,6 +410,7 @@ public final class CoordinatedContainerFileStore: HealthContainerStore, @uncheck
     }
 
     public func countWorkouts() throws -> Int {
+        if let records { return records.workouts.count }
         let dir = healthDirectoryURL(BulkheadContainerLayout.workoutsDirectory)
         let files = try listJSONFiles(in: dir)
         guard !files.isEmpty else { return 0 }
@@ -420,12 +434,10 @@ public final class CoordinatedContainerFileStore: HealthContainerStore, @uncheck
 
     @discardableResult
     public func deleteWorkouts(matchingIDs ids: Set<UUID>) throws -> [UUID] {
+        try requireWritableHealthCache()
         guard !ids.isEmpty else { return [] }
         var removed = Set<UUID>()
         try deleteMatchingWorkouts(ids, in: healthDirectoryURL(BulkheadContainerLayout.workoutsDirectory), removed: &removed)
-        if hasSeparateHealthCache {
-            try deleteMatchingWorkouts(ids, in: directoryURL(BulkheadContainerLayout.workoutsDirectory), removed: &removed)
-        }
         return removed.sorted { $0.uuidString < $1.uuidString }
     }
 
@@ -452,20 +464,32 @@ public final class CoordinatedContainerFileStore: HealthContainerStore, @uncheck
     // MARK: - Daily Summaries
 
     public func saveDailySummary(_ summary: DailyHealthSummary) throws {
+        try requireWritableHealthCache()
         let filename = "\(summary.day).json"
         try writeJSON(summary, to: healthDirectoryURL(BulkheadContainerLayout.dailyMetricsDirectory).appendingPathComponent(filename))
-        try mirrorWriteIfEnabled(summary, relativeDirectory: BulkheadContainerLayout.dailyMetricsDirectory, filename: filename)
     }
 
     public func loadDailySummaries(days: Int? = nil, exactDay: String? = nil) throws -> [DailyHealthSummary] {
-        try loadDays(in: healthDirectoryURL(BulkheadContainerLayout.dailyMetricsDirectory), days: days, exactDay: exactDay, excluding: Self.isSample)
+        if let records {
+            if let exactDay, !exactDay.isEmpty { return records.days.filter { $0.day == exactDay } }
+            return try loadDailySummaries(days: days, throughDay: nil)
+        }
+        return try loadDays(in: healthDirectoryURL(BulkheadContainerLayout.dailyMetricsDirectory), days: days, exactDay: exactDay, excluding: Self.isSample)
     }
 
     public func loadDailySummaries(days: Int?, throughDay: String?) throws -> [DailyHealthSummary] {
-        try loadDays(in: healthDirectoryURL(BulkheadContainerLayout.dailyMetricsDirectory), days: days, exactDay: nil, throughDay: throughDay, excluding: Self.isSample)
+        if let records {
+            let selected = records.days.drop { row in
+                guard let throughDay, !throughDay.isEmpty else { return false }
+                return row.day > throughDay
+            }
+            return Array(selected.prefix(days.flatMap { $0 > 0 ? $0 : nil } ?? selected.count))
+        }
+        return try loadDays(in: healthDirectoryURL(BulkheadContainerLayout.dailyMetricsDirectory), days: days, exactDay: nil, throughDay: throughDay, excluding: Self.isSample)
     }
 
     public func countDailySummaries() throws -> Int {
+        if let records { return records.days.count }
         let dir = healthDirectoryURL(BulkheadContainerLayout.dailyMetricsDirectory)
         let files = try listJSONFiles(in: dir)
         guard !files.isEmpty else { return 0 }
@@ -559,14 +583,14 @@ public final class CoordinatedContainerFileStore: HealthContainerStore, @uncheck
     // MARK: - Derived body trends (separate from daily summaries and webhook payloads)
 
     private var bodyTrendsFile: URL { healthDirectoryURL(BulkheadContainerLayout.derivedDirectory).appendingPathComponent("body-trends.json") }
-    private var mirroredBodyTrendsFile: URL { directoryURL(BulkheadContainerLayout.derivedDirectory).appendingPathComponent("body-trends.json") }
 
     public func saveBodyTrends(_ snapshot: BodyTrendSnapshot) throws {
+        try requireWritableHealthCache()
         try writeJSON(snapshot, to: bodyTrendsFile)
-        try mirrorWriteIfEnabled(snapshot, relativeDirectory: BulkheadContainerLayout.derivedDirectory, filename: "body-trends.json")
     }
 
     public func loadBodyTrends() throws -> BodyTrendSnapshot? {
+        if let records { return records.body }
         guard let data = try readData(from: bodyTrendsFile) else { return nil }
         let snapshot = try BulkheadHealthCodec.makeDecoder().decode(BodyTrendSnapshot.self, from: data)
         guard snapshot.schemaVersion == BodyTrendSnapshot.currentSchema,
@@ -579,16 +603,18 @@ public final class CoordinatedContainerFileStore: HealthContainerStore, @uncheck
 
     // MARK: - Sync Status
 
+    private var syncStatusFile: URL {
+        healthDirectoryURL(BulkheadContainerLayout.syncStateDirectory).appendingPathComponent(BulkheadContainerLayout.syncStatusFilename)
+    }
+
     public func saveSyncStatus(_ status: SyncStatusRecord) throws {
-        let dir = directoryURL(BulkheadContainerLayout.syncStateDirectory)
-        let fileURL = dir.appendingPathComponent(BulkheadContainerLayout.syncStatusFilename)
-        try writeJSON(status, to: fileURL)
+        try requireWritableHealthCache()
+        try writeJSON(status, to: syncStatusFile)
     }
 
     public func loadSyncStatus() throws -> SyncStatusRecord? {
-        let fileURL = directoryURL(BulkheadContainerLayout.syncStateDirectory)
-            .appendingPathComponent(BulkheadContainerLayout.syncStatusFilename)
-        guard let data = try readData(from: fileURL) else { return nil }
+        if let records { return records.status }
+        guard let data = try readData(from: syncStatusFile) else { return nil }
         let status = try BulkheadHealthCodec.makeDecoder().decode(SyncStatusRecord.self, from: data)
         if status.deviceName == "Sample Dataset", status.workoutsSyncedCount == 2,
            status.dailyDaysSyncedCount == 35, status.lastSyncStartedAt == status.lastSuccessAt { return nil }
@@ -743,12 +769,13 @@ public final class CoordinatedContainerFileStore: HealthContainerStore, @uncheck
     // MARK: - Read-Only Medications Snapshot (iOS 26+ Apple Health)
 
     public func saveMedicationsSnapshot(_ snapshot: MedicationsSnapshot) throws {
+        try requireWritableHealthCache()
         let filename = BulkheadContainerLayout.medicationsSnapshotFilename
         try writeJSON(snapshot, to: healthDirectoryURL(BulkheadContainerLayout.medicationsDirectory).appendingPathComponent(filename))
-        try mirrorWriteIfEnabled(snapshot, relativeDirectory: BulkheadContainerLayout.medicationsDirectory, filename: filename)
     }
 
     public func loadMedicationsSnapshot() throws -> MedicationsSnapshot? {
+        if let records { return records.medications }
         let fileURL = healthDirectoryURL(BulkheadContainerLayout.medicationsDirectory)
             .appendingPathComponent(BulkheadContainerLayout.medicationsSnapshotFilename)
         guard let data = try readData(from: fileURL) else { return nil }
@@ -956,7 +983,7 @@ public final class CoordinatedContainerFileStore: HealthContainerStore, @uncheck
         }
     }
 
-    // MARK: - Rebuildable Health Cache Lifecycle & Mac Mirror
+    // MARK: - Rebuildable Health Cache Lifecycle & Legacy Import
 
     private static let healthCacheDirectories = [
         BulkheadContainerLayout.workoutsDirectory,
@@ -965,16 +992,15 @@ public final class CoordinatedContainerFileStore: HealthContainerStore, @uncheck
         BulkheadContainerLayout.medicationsDirectory
     ]
 
-    private func mirrorWriteIfEnabled<T: Encodable>(_ value: T, relativeDirectory: String, filename: String) throws {
-        try healthMirrorLock.withLock {
-            guard shouldMirrorHealth else { return }
-            try writeJSON(value, to: directoryURL(relativeDirectory).appendingPathComponent(filename))
-        }
+    private var legacySyncStatus: URL {
+        directoryURL(BulkheadContainerLayout.syncStateDirectory).appendingPathComponent(BulkheadContainerLayout.syncStatusFilename)
     }
 
     public func purgeMirroredHealthCache() throws {
+        try requireWritableHealthCache()
         guard hasSeparateHealthCache else { return }
-        try healthMirrorLock.withLock {
+        try cacheLock.withLock {
+            try deleteFile(at: legacySyncStatus)
             for relative in Self.healthCacheDirectories {
                 for file in try listJSONFiles(in: directoryURL(relative)) {
                     try deleteFile(at: file)
@@ -983,33 +1009,12 @@ public final class CoordinatedContainerFileStore: HealthContainerStore, @uncheck
         }
     }
 
-    public func mirrorHealthCacheToContainer() throws {
-        guard hasSeparateHealthCache else { return }
-        try healthMirrorLock.withLock {
-            guard shouldMirrorHealth else { return }
-            for relative in Self.healthCacheDirectories {
-                let sourceDir = healthDirectoryURL(relative)
-                let destDir = directoryURL(relative)
-                let sourceFiles = try listJSONFiles(in: sourceDir)
-                let sourceNames = Set(sourceFiles.map(\.lastPathComponent))
-                for file in sourceFiles {
-                    guard shouldMirrorHealth else { return }
-                    if let data = try readData(from: file) {
-                        try writeData(data, to: destDir.appendingPathComponent(file.lastPathComponent))
-                    }
-                }
-                for stale in try listJSONFiles(in: destDir) where !sourceNames.contains(stale.lastPathComponent) {
-                    try deleteFile(at: stale)
-                }
-            }
-        }
-    }
-
-    /// One-time v0.7→v0.8 upgrade migration: copies legacy iCloud Health cache into device-local storage,
-    /// then purges iCloud Health files whenever the explicit Mac Health bridge is off.
+    /// Older versions kept the Health timestamp in iCloud even with a separate local cache.
+    /// Import it independently. An existing local timestamp always wins.
     public func migrateLegacyHealthCacheIfNeeded() throws {
+        try requireWritableHealthCache()
         guard hasSeparateHealthCache else { return }
-        try healthMirrorLock.withLock {
+        try cacheLock.withLock {
             let localEmpty = try Self.healthCacheDirectories.allSatisfy {
                 try listJSONFiles(in: healthDirectoryURL($0)).isEmpty
             }
@@ -1024,14 +1029,17 @@ public final class CoordinatedContainerFileStore: HealthContainerStore, @uncheck
                     }
                 }
             }
-            if !shouldMirrorHealth {
-                try purgeMirroredHealthCache()
+            if !fileManager.fileExists(atPath: syncStatusFile.path), let data = try readData(from: legacySyncStatus) {
+                try writeData(data, to: syncStatusFile)
             }
+            try purgeMirroredHealthCache()
         }
     }
 
     public func clearLocalHealthCache() throws {
-        try healthMirrorLock.withLock {
+        try requireWritableHealthCache()
+        try cacheLock.withLock {
+            try deleteFile(at: syncStatusFile)
             for relative in Self.healthCacheDirectories {
                 for file in try listJSONFiles(in: healthDirectoryURL(relative)) {
                     try deleteFile(at: file)

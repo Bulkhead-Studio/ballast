@@ -47,16 +47,20 @@ public extension KeychainStore {
 public final class SecurityKeychainStore: KeychainStore, @unchecked Sendable {
     private let service: String
 
-    public init(service: String = "studio.bulkhead.ballast") {
+    private let accessGroup: String?
+
+    public init(service: String = "studio.bulkhead.ballast", accessGroup: String? = nil) {
+        self.accessGroup = accessGroup
         self.service = service
     }
 
     public func setData(_ data: Data, forAccount account: String) throws {
-        let query: [String: Any] = [
+        var query: [String: Any] = [
             kSecClass as String: kSecClassGenericPassword,
             kSecAttrService as String: service,
             kSecAttrAccount as String: account
         ]
+        query[kSecAttrAccessGroup as String] = accessGroup
 
         let attributes: [String: Any] = [
             kSecValueData as String: data,
@@ -81,13 +85,14 @@ public final class SecurityKeychainStore: KeychainStore, @unchecked Sendable {
     }
 
     public func data(forAccount account: String) throws -> Data? {
-        let query: [String: Any] = [
+        var query: [String: Any] = [
             kSecClass as String: kSecClassGenericPassword,
             kSecAttrService as String: service,
             kSecAttrAccount as String: account,
             kSecReturnData as String: true,
             kSecMatchLimit as String: kSecMatchLimitOne
         ]
+        query[kSecAttrAccessGroup as String] = accessGroup
 
         var item: CFTypeRef?
         let status = SecItemCopyMatching(query as CFDictionary, &item)
@@ -101,11 +106,12 @@ public final class SecurityKeychainStore: KeychainStore, @unchecked Sendable {
     }
 
     public func delete(account: String) throws {
-        let query: [String: Any] = [
+        var query: [String: Any] = [
             kSecClass as String: kSecClassGenericPassword,
             kSecAttrService as String: service,
             kSecAttrAccount as String: account
         ]
+        query[kSecAttrAccessGroup as String] = accessGroup
         let status = SecItemDelete(query as CFDictionary)
         guard status == errSecSuccess || status == errSecItemNotFound else {
             throw KeychainError.unexpectedStatus(status)

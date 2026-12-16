@@ -46,16 +46,13 @@ public struct WorkoutDeltaBatch: Equatable, Sendable {
 public struct HealthKitTelemetryMetadata: Equatable, Sendable {
     public let earliestAuthorizedSampleDate: Date?
     public let limitedAccessTruncatedDays: Int?
-    public let watchConfiguredMaxHeartRateBPM: Double?
 
     public init(
         earliestAuthorizedSampleDate: Date? = nil,
-        limitedAccessTruncatedDays: Int? = nil,
-        watchConfiguredMaxHeartRateBPM: Double? = nil
+        limitedAccessTruncatedDays: Int? = nil
     ) {
         self.earliestAuthorizedSampleDate = earliestAuthorizedSampleDate
         self.limitedAccessTruncatedDays = limitedAccessTruncatedDays
-        self.watchConfiguredMaxHeartRateBPM = watchConfiguredMaxHeartRateBPM
     }
 }
 
@@ -68,6 +65,32 @@ public struct DailyHealthBatch: Sendable {
     public init(summaries: [DailyHealthSummary], bodyTrends: BodyTrendSnapshot? = nil) {
         self.summaries = summaries
         self.bodyTrends = bodyTrends
+    }
+}
+
+/// One discrete Apple Health sample. Keep multiple sessions on the same day separate.
+/// WHY: The one-minute drop is neither a daily average nor a score inferred from workout HR.
+public struct HeartRateRecoveryReading: Identifiable, Hashable, Sendable {
+    public let id: UUID
+    public let date: Date
+    public let bpm: Double
+
+    public init(id: UUID, date: Date, bpm: Double) {
+        self.id = id
+        self.date = date
+        self.bpm = bpm
+    }
+
+    static func snapshot(_ samples: [HKQuantitySample]) -> [Self] {
+        let metric = HealthMetricKind.heartRateRecovery
+        let unit = metric.unit
+        return samples.compactMap { sample in
+            guard sample.quantityType == metric.quantityType,
+                  sample.quantity.is(compatibleWith: unit) else { return nil }
+            let bpm = sample.quantity.doubleValue(for: unit)
+            guard bpm.isFinite, bpm > 0 else { return nil }
+            return Self(id: sample.uuid, date: sample.startDate, bpm: bpm)
+        }
     }
 }
 
@@ -171,10 +194,12 @@ extension NutritionSummary {
         case .off: return nil
         case .points: selected = writers[local]
         case .health:
+            // Before the split, Ballast itself exported Gram totals. Retain those days
+            // without adding them to another writer's values during handover.
             selected = writers.filter { $0.key != local }.min { lhs, rhs in
                 (lhs.value[.dietaryEnergy] == nil ? 1 : 0, -lhs.value.count, lhs.key) <
                     (rhs.value[.dietaryEnergy] == nil ? 1 : 0, -rhs.value.count, rhs.key)
-            }?.value
+            }?.value ?? writers[local]
         }
         guard let values = selected else { return nil }
         let nutrition = Self(energyKcal: values[.dietaryEnergy], proteinGrams: values[.dietaryProtein],
@@ -247,12 +272,7 @@ public actor HealthDeltaSyncEngine {
     private var isSyncing = false
     private var pendingObservers: [CheckedContinuation<Void, Never>] = []
     private var observerDidSync: (@Sendable (SyncRunOutcome) async -> Void)?
-    private var strengthEnricher: (@Sendable ([WorkoutDeltaRecord]) async -> [UUID: HevyWorkoutRecord])?
     private var waitingConnections: [CheckedContinuation<Void, Never>] = []
-
-    public func setStrengthEnricher(_ enricher: (@Sendable ([WorkoutDeltaRecord]) async -> [UUID: HevyWorkoutRecord])?) {
-        self.strengthEnricher = enricher
-    }
 
     public init(
         dataSource: any HealthKitDataSource,
@@ -486,21 +506,12 @@ public actor HealthDeltaSyncEngine {
             try checkSelection(features)
             try containerStore.saveWorkout(workout)
         }
-        // Enrich new strength workouts from Hevy BEFORE firing workout.finished webhooks so receivers get
-        // full Hevy set counts/tonnage and iCloud already has the set log when the AI coach wakes up.
-        let newStrength = workouts.filter { WorkoutActivityCatalog.isStrength($0.activityType) }
-        let enrichedByHealthID: [UUID: HevyWorkoutRecord]
-        if features.strength, !newStrength.isEmpty, let strengthEnricher {
-            enrichedByHealthID = await strengthEnricher(newStrength)
-        } else {
-            enrichedByHealthID = [:]
-        }
         for workout in workouts {
             try checkSelection(features)
             // The dispatcher applies the opt-in date and deduplicates replays by execution UUID.
             // A later failure reading daily data must never strand a finish behind the anchor.
             if let webhookDispatcher,
-               let finish = WorkoutFinish(workout, hevy: enrichedByHealthID[workout.externalUUID]),
+               let finish = WorkoutFinish(workout),
                features.allows(finish) {
                 guard await webhookDispatcher.receive(finish, now: now) else {
                     throw WebhookError.transportFailure("Could not save workout automations. Retry sync after checking storage.")
@@ -708,8 +719,7 @@ public actor HealthDeltaSyncEngine {
             cloudKitSubscriptionActive: cloudKitSubscriptionActive,
             deviceName: deviceName,
             earliestAuthorizedSampleDate: telemetryMetadata?.earliestAuthorizedSampleDate ?? previous.earliestAuthorizedSampleDate,
-            limitedAccessTruncatedDays: telemetryMetadata?.limitedAccessTruncatedDays ?? previous.limitedAccessTruncatedDays,
-            watchConfiguredMaxHeartRateBPM: telemetryMetadata?.watchConfiguredMaxHeartRateBPM ?? previous.watchConfiguredMaxHeartRateBPM
+            limitedAccessTruncatedDays: telemetryMetadata?.limitedAccessTruncatedDays ?? previous.limitedAccessTruncatedDays
         )
     }
 }
@@ -774,6 +784,60 @@ public final class LiveHealthKitDataSource: HealthKitDataSource, @unchecked Send
         let read = BallastHealthKitPermissions.readTypes(for: features)
         guard !read.isEmpty else { return }
         try await store.requestAuthorization(toShare: [], read: read)
+    }
+
+    /// Replace the visible history on each read, including an empty result after deletion.
+    /// INVARIANT: No prompt, daily cache, iCloud mirror or webhook for these readings.
+    public func fetchHeartRateRecovery(since start: Date, through end: Date = Date()) async throws -> [HeartRateRecoveryReading] {
+        let selected = features
+        guard selected.training || selected.recovery, start < end else { return [] }
+        guard isHealthDataAvailable(), let type = HealthMetricKind.heartRateRecovery.quantityType else {
+            throw HealthSyncError.healthKitUnavailable
+        }
+        try Task.checkCancellation()
+        let predicate = HKQuery.predicateForSamples(withStart: start, end: end, options: .strictStartDate)
+        let descriptor = HKSampleQueryDescriptor(
+            predicates: [.quantitySample(type: type, predicate: predicate)],
+            sortDescriptors: [SortDescriptor(\.startDate, order: .forward)]
+        )
+        let samples = try await descriptor.result(for: store)
+        try Task.checkCancellation()
+        guard features == selected else { throw CancellationError() }
+        return HeartRateRecoveryReading.snapshot(samples)
+    }
+
+    /// One device-local snapshot for Today and Train. HealthKit combines overlapping sources.
+    /// INVARIANT: Never prompt, persist or export these dashboard reads.
+    public func fetchStepHistory(through now: Date = .now, timeZone: TimeZone = .current) async throws -> StepHistory {
+        let selected = features
+        guard selected.training || selected.recovery else { return StepHistory(now: now, timeZone: timeZone) }
+        guard isHealthDataAvailable(), let type = HealthMetricKind.steps.quantityType else {
+            throw HealthSyncError.healthKitUnavailable
+        }
+        try Task.checkCancellation()
+        var calendar = Calendar(identifier: .gregorian)
+        calendar.timeZone = timeZone
+        let today = calendar.startOfDay(for: now)
+        guard let start = calendar.date(byAdding: .day, value: 1 - StepHistory.capacity, to: today) else {
+            throw HealthSyncError.queryFailed("Couldn’t determine the step history range.")
+        }
+        let predicate = HKQuery.predicateForSamples(withStart: start, end: now)
+        let query = HKStatisticsCollectionQueryDescriptor(
+            predicate: .quantitySample(type: type, predicate: predicate),
+            options: .cumulativeSum,
+            anchorDate: today,
+            intervalComponents: DateComponents(day: 1)
+        )
+        let collection = try await query.result(for: store)
+        try Task.checkCancellation()
+        guard features == selected else { throw CancellationError() }
+        var totals = [Date: Int]()
+        for bucket in collection.statistics() {
+            guard let value = bucket.sumQuantity()?.doubleValue(for: .count()), value >= 0,
+                  let steps = Int(exactly: value.rounded()) else { continue }
+            totals[bucket.startDate] = steps
+        }
+        return StepHistory(now: now, dailyTotals: totals, timeZone: timeZone)
     }
 
     public func requestMedicationPerObjectAuthorization() async throws {
@@ -966,7 +1030,6 @@ public final class LiveHealthKitDataSource: HealthKitDataSource, @unchecked Send
         guard features.recovery else { return HealthKitTelemetryMetadata() }
         var earliestCap: Date?
         var truncatedDays: Int?
-        var watchMaxHR: Double?
 
         if #available(iOS 27.0, macOS 27.0, watchOS 27.0, *) {
             var coreTypes: Set<HKObjectType> = [HKObjectType.workoutType()]
@@ -986,25 +1049,11 @@ public final class LiveHealthKitDataSource: HealthKitDataSource, @unchecked Send
                     }
                 }
             }
-
-            if let hrType = HealthMetricKind.heartRate.quantityType,
-               let zoneConfig = try? await store.preferredWorkoutZoneConfiguration(for: hrType) {
-                let hrUnit = HealthMetricKind.heartRate.unit
-                let upperBounds = zoneConfig.zones.compactMap { $0.maximum?.doubleValue(for: hrUnit) }
-                let lowerBounds = zoneConfig.zones.compactMap { $0.minimum?.doubleValue(for: hrUnit) }
-                if let topMax = upperBounds.max(), topMax >= 130 && topMax <= 230 {
-                    watchMaxHR = topMax.rounded()
-                } else if let topMin = lowerBounds.max(), topMin >= 120 && topMin <= 215 {
-                    // Zone 5 lower bound is ~90% of Max HR when upper bound is open-ended.
-                    watchMaxHR = min(225, (topMin / 0.90).rounded())
-                }
-            }
         }
 
         return HealthKitTelemetryMetadata(
             earliestAuthorizedSampleDate: earliestCap,
-            limitedAccessTruncatedDays: truncatedDays,
-            watchConfiguredMaxHeartRateBPM: watchMaxHR
+            limitedAccessTruncatedDays: truncatedDays
         )
     }
 

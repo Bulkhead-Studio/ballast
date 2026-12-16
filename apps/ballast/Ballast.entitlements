@@ -27,5 +27,10 @@
 	<array>
 		<string>group.$(BULKHEAD_BUNDLE_ID_PREFIX).gram</string>
 	</array>
+	<key>keychain-access-groups</key>
+	<array>
+		<string>$(AppIdentifierPrefix)$(PRODUCT_BUNDLE_IDENTIFIER)</string>
+		<string>$(AppIdentifierPrefix)$(BULKHEAD_BUNDLE_ID_PREFIX).tare-handoff</string>
+	</array>
 </dict>
 </plist>

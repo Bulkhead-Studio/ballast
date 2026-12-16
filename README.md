@@ -1,5 +1,5 @@
 <p align="center">
-  <img src="assets/ballast-banner.svg" width="820" alt="Ballast by Bulkhead Studio — Strength, running, recovery, nutrition and weight" />
+  <img src="assets/ballast-banner.svg" width="820" alt="Ballast by Bulkhead Studio — Apple Health, WorkoutKit and MCP" />
 </p>
 
 <p align="center">
@@ -9,32 +9,23 @@
   <a href="LICENSE"><img src="https://img.shields.io/badge/License-MIT-efe9df?style=flat-square&labelColor=101116" alt="MIT license" /></a>
 </p>
 
-**Ballast** brings strength planning, running, recovery, nutrition, and smart weigh-ins together on iPhone — delegating live strength execution to **Hevy** and cardio execution to Apple’s native **Watch Workout** app via `WorkoutKit`. Pick what to track at setup — with only **Nutrition → Points** selected, Ballast opens straight to the food log.
+Three native iPhone apps and a Mac menu-bar app share Swift packages and a [design system](packages/BulkheadUI/Sources/BulkheadUI/BulkheadTokens.swift). Install the ones you use.
 
-## Start with Ballast
-
-| Choose | What you can do |
+| App | What it does |
 |---|---|
-| [Strength](apps/ballast/README.md#strength-and-running) | Plan a week, push routines to Hevy’s **Ballast** folder, and auto-pull completed sets, RPE, and muscle volume via HealthKit wake. |
-| [Running](apps/ballast/README.md#strength-and-running) | Schedule structured runs, rides, walks, and swims into Apple’s native Watch Workout app via WorkoutKit and review splits in History. |
-| [Recovery and biology](apps/ballast/README.md#recovery-biology-and-conditions) | Review Apple Health readings, Healthspan velocity, transparent score math, and medical condition episodes. |
-| [Nutrition](apps/ballast/README.md#nutrition-and-smart-scale) | Read dietary totals from Health or track portions in points with widgets and Shortcuts. |
-| [Smart scale](apps/ballast/README.md#nutrition-and-smart-scale) | Pair a compatible Bluetooth scale in a dedicated Weight tab, review unusual weigh-ins, and chart body measurements. |
+| [Ballast](apps/ballast/README.md) | Gives approved [MCP agents](tools/ballast-mcp/README.md) access to Apple Health snapshots and schedules structured workouts in Workout on Apple Watch. |
+| [Ballast for Mac](apps/ballast-mac/README.md) | Pairs with Ballast on iPhone, runs the MCP server and connects local agents. Optionally starts a review after a run. |
+| [Gram](apps/gram/README.md) | Logs portions, meals and goals locally with a widget and Shortcuts. Exports dietary estimates to Health when enabled. |
+| [Tare](apps/tare/README.md) | Pairs with a Bluetooth scale, holds uncertain readings for review and saves measurements in Health. |
 
-[Install Ballast](infra/drydock/README.md) · [Move an existing food log or scale](apps/ballast/README.md#moving-to-ballast) · [Read the app guide](apps/ballast/README.md)
+## Upgrade from the combined app
 
-## Optional connections
+Keep Ballast installed. [Install Gram, update Ballast in place, then install Tare](infra/drydock/README.md). Open Ballast before Tare to transfer settings and held readings. Replace any Ballast nutrition widgets and Shortcuts with Gram’s.
 
-Ballast uses Apple Health and a private iCloud container when available. Bulkhead Studio runs no backend, analytics service, or AI subscription. [See where data goes](SECURITY.md) before enabling any connection.
+Use Apple Health for insights, Fitness and Workout for runs, and your preferred strength app for lifting. If you use Hevy, connect the agent to [Hevy](https://www.hevyapp.com/hevy-mcp/) directly.
 
-- [Ballast MCP](tools/ballast-mcp/README.md) supplies one tool contract for external AI agents over stdio or private Tailscale HTTPS, controlled by one switch on iPhone.
-- [Workout automations](apps/ballast/README.md#external-ai-mcp-and-automations) can notify your own private HTTPS endpoint after a completed lift or run.
+## Privacy and development
 
-## Repository layout
+Gram, GramWidget and Tare run offline. Ballast’s external access starts off. [Review the data boundaries](SECURITY.md) before enabling MCP or workout notifications.
 
-- [`apps/ballast/`](apps/ballast/README.md) — iPhone app, embedded Nutrition/Scale modules, and Nutrition widget.
-- [`tools/ballast-mcp/`](tools/ballast-mcp/README.md) — Swift 6 MCP server (`ballast-mcp`) and shared `BallastMCPCore` tool engine.
-- [`packages/`](packages/) — Local Swift packages (`BulkheadCore`/`BulkheadSignals`, `BulkheadUI`, `BulkheadHealth`).
-- [`infra/drydock/`](infra/drydock/README.md) — Headless Wi-Fi build, signing, and physical-device install tooling.
-
-[Contributor instructions](AGENTS.md) · [Architecture decisions](DECISIONS.md) · [Executable checks](scripts/check-invariants.py) · [Security reporting](SECURITY.md#reporting)
+[Build and test](AGENTS.md) · [Decisions](DECISIONS.md) · [Repository checks](scripts/check-invariants.py) · [Security reporting](SECURITY.md#reporting)

@@ -9,9 +9,14 @@ import WorkoutKit
 private actor FeatureSchedule: WatchWorkoutScheduling {
     let capacity = 10
     var rows: [ScheduledWatchPlanSummary] = []
+    var beforeAuthorization: (@Sendable () async -> Void)?
+    func onAuthorization(_ action: @escaping @Sendable () async -> Void) { beforeAuthorization = action }
 
     nonisolated func isSupported() -> Bool { true }
-    func authorizationState() async -> WatchSchedulerAuthState { .authorized }
+    func authorizationState() async -> WatchSchedulerAuthState {
+        await beforeAuthorization?()
+        return .authorized
+    }
     func requestAuthorization() async -> WatchSchedulerAuthState { .authorized }
     func scheduledPlans() async -> [ScheduledWatchPlanSummary] { rows }
 
@@ -24,6 +29,27 @@ private actor FeatureSchedule: WatchWorkoutScheduling {
     func remove(_ planned: PlannedWatchWorkout) async throws {
         rows.removeAll { $0.id == planned.id && $0.scheduledDate == planned.scheduledFor }
     }
+}
+
+@Test func suspendedSyncCannotRestoreTransferredCalendarOrRevokedGrants() async throws {
+    let dir = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+    defer { try? FileManager.default.removeItem(at: dir) }
+    let store = CoordinatedContainerFileStore(rootURL: dir)
+    let router = BallastCommandRouter(store: store)
+    let watch = FeatureSchedule()
+    let first = WorkoutInboxProcessor(store: store, scheduler: watch, deviceID: UUID())
+    let newOwner = UUID()
+    let second = WorkoutInboxProcessor(store: store, scheduler: FeatureSchedule(), deviceID: newOwner)
+    _ = try router.updateConfig(.init(ballastMCPScope: true, features: .bridge))
+    try await first.setAgentGrant(agentID: "coach", grant: .init(agentID: "coach", capabilities: [.trainingRead]))
+    let stale = try router.calendarData()
+    let previous = try router.trainingCalendar()
+    await watch.onAuthorization { try? await second.claimCalendar() }
+    await #expect(throws: TrainingError.self) { try await first.processInbox() }
+    #expect(throws: TrainingError.self) { try router.persist(previous, replacingData: stale) }
+    let calendar = try router.trainingCalendar()
+    #expect(calendar.ownerID == newOwner)
+    #expect(calendar.agentGrants == nil)
 }
 
 @Test func runningRetractionLeavesOtherWatchOccurrencesAndCalendarIntact() async throws {
@@ -58,8 +84,12 @@ private actor FeatureSchedule: WatchWorkoutScheduling {
     #expect(calendar.entries.first?.delivery == .notApplicable)
     #expect(WatchRunPlan.upcoming(in: calendar, now: now).map(\.id) == [run.id])
 
-    config.features?.running = true
-    try store.saveConfig(config)
+    // The split can enable Health reads for every sport without resuming Watch delivery.
+    let migrated = try router.updateConfig(.init(features: .bridge))
+    #expect(migrated.watchDeliveryEnabled == false)
+    #expect(try await phone.processInbox(now: now).scheduledIDs.isEmpty)
+    #expect(await watch.scheduledPlans() == unmanaged)
+    _ = try router.updateConfig(.init(watchDeliveryEnabled: true))
     #expect(try await phone.processInbox(now: now).scheduledIDs == [run.id])
     #expect(await watch.scheduledPlans().count == unmanaged.count + 1)
 }

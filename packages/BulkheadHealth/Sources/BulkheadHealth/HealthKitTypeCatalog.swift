@@ -311,7 +311,7 @@ public enum BallastHealthKitPermissions: Sendable {
         var metrics = [HealthMetricKind]()
         if features.recovery || features.training {
             types.insert(HKObjectType.workoutType())
-            metrics += [.heartRate, .activeEnergy, .workoutEffortScore, .estimatedWorkoutEffortScore]
+            metrics += [.heartRate, .heartRateRecovery, .steps, .activeEnergy, .workoutEffortScore, .estimatedWorkoutEffortScore]
         }
         if features.recovery || features.running { metrics.append(.distance) }
         if features.running {
@@ -320,7 +320,7 @@ public enum BallastHealthKitPermissions: Sendable {
         if features.nutrition != .off { metrics += dietaryMetrics }
         if features.recovery {
             metrics += [.hrv, .restingHeartRate, .vo2max, .respiratoryRate, .spo2, .wristTemperature,
-                        .sleepingBreathingDisturbances, .steps, .basalEnergy, .exerciseTime,
+                        .sleepingBreathingDisturbances, .basalEnergy, .exerciseTime,
                         .weight, .bodyFatPercentage, .bmi, .leanBodyMass, .waistCircumference]
         }
         for metric in metrics {
@@ -393,7 +393,7 @@ public enum BallastHealthKitPermissions: Sendable {
             list.append((sleep, .hourly))
         }
         for metric: HealthMetricKind in [
-            .hrv, .restingHeartRate, .dietaryEnergy,
+            .hrv, .restingHeartRate, .heartRateRecovery, .steps, .dietaryEnergy,
             .weight, .bodyFatPercentage, .bmi, .leanBodyMass, .waistCircumference
         ] {
             if let qt = metric.quantityType {

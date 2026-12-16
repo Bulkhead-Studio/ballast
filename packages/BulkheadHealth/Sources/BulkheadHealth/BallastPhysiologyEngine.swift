@@ -1,5 +1,5 @@
 // BallastPhysiologyEngine — Pure, auditable on-device scoring for Recovery, Sleep, Strain,
-// Energy Bank, Daytime Stress, Health Monitor, Healthspan, Daily Timeline, and Cardio PRs.
+// Energy Bank, Daytime Stress, Health Monitor, Daily Timeline, and Cardio PRs.
 // INVARIANT: 100% deterministic, Codable, Sendable, hardware-agnostic, zero network/HealthKit singletons.
 // Never mixes RMSSD and SDNN inside one z-score baseline series; uses circular midnight math for bedtimes.
 // WHY: Single source of truth shared identically by Ballast iOS, AppIntents, FoundationModels, and ballast-mcp.
@@ -441,61 +441,6 @@ public struct EnergyBankAssessment: Codable, Equatable, Sendable {
     }
 }
 
-// MARK: - Healthspan / Longevity Trajectory
-
-public struct HealthspanPillar: Codable, Equatable, Identifiable, Sendable {
-    public var id: String { name }
-    public let name: String
-    public let current30d: Double
-    public let prior60d: Double?
-    public let unit: String
-    public let deltaPercent: Double?
-    public let direction: DriverDirection
-    public let summary: String
-
-    public init(
-        name: String,
-        current30d: Double,
-        prior60d: Double? = nil,
-        unit: String,
-        deltaPercent: Double? = nil,
-        direction: DriverDirection,
-        summary: String
-    ) {
-        self.name = name
-        self.current30d = current30d
-        self.prior60d = prior60d
-        self.unit = unit
-        self.deltaPercent = deltaPercent
-        self.direction = direction
-        self.summary = summary
-    }
-}
-
-public struct HealthspanAssessment: Codable, Equatable, Sendable {
-    /// Transparent velocity index in [-1.0, +1.0]: negative = improving/slowing biological drift,
-    /// 0.0 = steady, positive = slipping relative to trailing 30/90d baseline.
-    public let paceIndex: Double
-    public let paceLabel: String
-    public let daysAnalyzed: Int
-    public let pillars: [HealthspanPillar]
-    public let formulaVersion: String
-
-    public init(
-        paceIndex: Double,
-        paceLabel: String,
-        daysAnalyzed: Int,
-        pillars: [HealthspanPillar],
-        formulaVersion: String = "ballast.healthspan.v1"
-    ) {
-        self.paceIndex = paceIndex
-        self.paceLabel = paceLabel
-        self.daysAnalyzed = daysAnalyzed
-        self.pillars = pillars
-        self.formulaVersion = formulaVersion
-    }
-}
-
 // MARK: - Unified Timeline & Cardio PRs
 
 public struct TimelineEntry: Codable, Equatable, Identifiable, Sendable {
@@ -560,7 +505,6 @@ public struct BallastCockpitSnapshot: Codable, Equatable, Sendable {
     public let stress: DaytimeStressAssessment?
     public let energyBank: EnergyBankAssessment
     public let healthMonitor: HealthMonitorReport
-    public let healthspan: HealthspanAssessment?
     public let bodyComposition: BodyCompositionSummary?
     public let nutrition: NutritionSummary?
     public let timeline: [TimelineEntry]
@@ -580,7 +524,6 @@ public struct BallastCockpitSnapshot: Codable, Equatable, Sendable {
         stress: DaytimeStressAssessment?,
         energyBank: EnergyBankAssessment,
         healthMonitor: HealthMonitorReport,
-        healthspan: HealthspanAssessment?,
         bodyComposition: BodyCompositionSummary?,
         nutrition: NutritionSummary?,
         timeline: [TimelineEntry],
@@ -598,7 +541,6 @@ public struct BallastCockpitSnapshot: Codable, Equatable, Sendable {
         self.stress = stress
         self.energyBank = energyBank
         self.healthMonitor = healthMonitor
-        self.healthspan = healthspan
         self.bodyComposition = bodyComposition
         self.nutrition = nutrition
         self.timeline = timeline
@@ -726,7 +668,6 @@ public struct DailyTrendPoint: Codable, Equatable, Identifiable, Sendable {
 public struct BallastTrendsReport: Codable, Equatable, Sendable {
     public let daysRequested: Int
     public let points: [DailyTrendPoint]
-    public let healthspan: HealthspanAssessment?
     public let personalRecords: [CardioPersonalRecord]
     public let sleepRegularityIndex: Double?
     public let latestACWR: EWMAACWRAssessment?
@@ -736,7 +677,6 @@ public struct BallastTrendsReport: Codable, Equatable, Sendable {
     public init(
         daysRequested: Int,
         points: [DailyTrendPoint],
-        healthspan: HealthspanAssessment?,
         personalRecords: [CardioPersonalRecord],
         sleepRegularityIndex: Double? = nil,
         latestACWR: EWMAACWRAssessment? = nil,
@@ -744,7 +684,6 @@ public struct BallastTrendsReport: Codable, Equatable, Sendable {
     ) {
         self.daysRequested = daysRequested
         self.points = points
-        self.healthspan = healthspan
         self.personalRecords = personalRecords
         self.sleepRegularityIndex = sleepRegularityIndex
         self.latestACWR = latestACWR
@@ -777,7 +716,6 @@ public struct BallastPhysiologyEngine: Sendable {
         dailySummaries: [DailyHealthSummary],
         workouts: [WorkoutDeltaRecord],
         journalEntries: [JournalEntry] = [],
-        includeHealthspan: Bool = true,
         limitedAccessWarning: String? = nil,
         generatedAt: Date = Date()
     ) -> BallastCockpitSnapshot {
@@ -816,10 +754,6 @@ public struct BallastPhysiologyEngine: Sendable {
             stressScore: stressAssessment?.score
         )
 
-        let healthspan = includeHealthspan
-            ? evaluateHealthspan(allAscendingSummaries: summariesThroughTarget)
-            : nil
-
         let dayJournal = journalEntries.first { $0.day == targetDay }
         let timeline = buildTimeline(
             day: targetDay,
@@ -839,7 +773,6 @@ public struct BallastPhysiologyEngine: Sendable {
             stress: stressAssessment,
             energyBank: energyBank,
             healthMonitor: scores.monitor,
-            healthspan: healthspan,
             bodyComposition: targetSummary?.bodyComposition,
             nutrition: targetSummary?.nutrition,
             timeline: timeline,
@@ -944,8 +877,7 @@ public struct BallastPhysiologyEngine: Sendable {
         let cockpit = evaluateCockpit(
             targetDay: targetDay,
             dailySummaries: dailySummaries,
-            workouts: workouts,
-            includeHealthspan: false
+            workouts: workouts
         )
         return Self.explanation(for: cockpit)
     }
@@ -979,8 +911,7 @@ public struct BallastPhysiologyEngine: Sendable {
     public func evaluateTrends(
         days: Int,
         dailySummaries: [DailyHealthSummary],
-        workouts: [WorkoutDeltaRecord],
-        includeHealthspan: Bool = true
+        workouts: [WorkoutDeltaRecord]
     ) -> BallastTrendsReport {
         let sortedAscending = dailySummaries.sorted { $0.day < $1.day }
         let windowCount = max(1, days)
@@ -1033,7 +964,6 @@ public struct BallastPhysiologyEngine: Sendable {
                 exerciseMinutes: summary.activity?.exerciseMinutes
             )
         }
-        let healthspan = includeHealthspan ? evaluateHealthspan(allAscendingSummaries: sortedAscending) : nil
         let vitals = vitalsOutlierDiscovery ? sortedAscending.last.flatMap {
             BallastVitalsTrendEngine(ending: $0.day, includingEndDay: true, ascending: sortedAscending)?.report(days: windowCount)
         } : nil
@@ -1052,7 +982,6 @@ public struct BallastPhysiologyEngine: Sendable {
         return BallastTrendsReport(
             daysRequested: windowCount,
             points: points,
-            healthspan: healthspan,
             personalRecords: prs,
             sleepRegularityIndex: sri,
             latestACWR: latestACWR,
@@ -1843,126 +1772,6 @@ public struct BallastPhysiologyEngine: Sendable {
             strainDrain: strainDrain,
             stressDrain: stressDrain,
             stateLabel: stateLabel
-        )
-    }
-
-    // MARK: - Healthspan / Longevity Velocity
-
-    private func evaluateHealthspan(allAscendingSummaries: [DailyHealthSummary]) -> HealthspanAssessment? {
-        guard allAscendingSummaries.count >= 7 else { return nil }
-        let recent30 = Array(allAscendingSummaries.suffix(30))
-        let priorWindow = allAscendingSummaries.count > 30
-            ? Array(allAscendingSummaries.dropLast(30).suffix(60))
-            : []
-
-        var pillars: [HealthspanPillar] = []
-        var velocitySignals: [Double] = []
-
-        // 1. VO2max (higher is better)
-        if let curVO2 = mean(recent30.compactMap { $0.recovery?.vo2Max }) {
-            let prevVO2 = mean(priorWindow.compactMap { $0.recovery?.vo2Max })
-            let deltaPct = prevVO2.flatMap { $0 > 0 ? ((curVO2 - $0) / $0) * 100.0 : nil }
-            let signal = deltaPct.map { max(-1.0, min(1.0, -$0 / 5.0)) } ?? (curVO2 >= 42 ? -0.3 : 0.1)
-            velocitySignals.append(signal)
-            pillars.append(HealthspanPillar(
-                name: "vo2max",
-                current30d: round1(curVO2),
-                prior60d: prevVO2.map(round1),
-                unit: "mL/kg/min",
-                deltaPercent: deltaPct.map(round1),
-                direction: signal < -0.1 ? .positive : (signal > 0.1 ? .negative : .neutral),
-                summary: String(format: "30d VO2max %.1f mL/kg/min", curVO2)
-            ))
-        }
-
-        // 2. Resting Heart Rate (lower is better)
-        if let curRHR = mean(recent30.compactMap { $0.recovery?.restingHeartRateBPM }) {
-            let prevRHR = mean(priorWindow.compactMap { $0.recovery?.restingHeartRateBPM })
-            let deltaPct = prevRHR.flatMap { $0 > 0 ? ((curRHR - $0) / $0) * 100.0 : nil }
-            let signal = deltaPct.map { max(-1.0, min(1.0, $0 / 5.0)) } ?? (curRHR <= 58 ? -0.3 : 0.1)
-            velocitySignals.append(signal)
-            pillars.append(HealthspanPillar(
-                name: "resting_heart_rate",
-                current30d: round1(curRHR),
-                prior60d: prevRHR.map(round1),
-                unit: "bpm",
-                deltaPercent: deltaPct.map(round1),
-                direction: signal < -0.1 ? .positive : (signal > 0.1 ? .negative : .neutral),
-                summary: String(format: "30d RHR %.1f bpm", curRHR)
-            ))
-        }
-
-        // 3. Weekly Exercise Volume (target >= 150 min/week WHO guideline)
-        let recentEx = recent30.compactMap { $0.activity?.exerciseMinutes }
-        if !recentEx.isEmpty {
-            let weeklyMin = (recentEx.reduce(0, +) / Double(recentEx.count)) * 7.0
-            let prevEx = priorWindow.compactMap { $0.activity?.exerciseMinutes }
-            let prevWeekly = prevEx.isEmpty ? nil : (prevEx.reduce(0, +) / Double(prevEx.count)) * 7.0
-            let deltaPct = prevWeekly.flatMap { $0 > 0 ? ((weeklyMin - $0) / $0) * 100.0 : nil }
-            let signal = weeklyMin >= 180 ? -0.6 : (weeklyMin >= 150 ? -0.2 : 0.5)
-            velocitySignals.append(signal)
-            pillars.append(HealthspanPillar(
-                name: "weekly_exercise",
-                current30d: round1(weeklyMin),
-                prior60d: prevWeekly.map(round1),
-                unit: "min/wk",
-                deltaPercent: deltaPct.map(round1),
-                direction: signal < -0.1 ? .positive : (signal > 0.1 ? .negative : .neutral),
-                summary: String(format: "%.0f active min/week (target 150+)", weeklyMin)
-            ))
-        }
-
-        // 4. Sleep Duration Adherence
-        if let curSleep = mean(recent30.compactMap { $0.sleep?.totalHours }) {
-            let prevSleep = mean(priorWindow.compactMap { $0.sleep?.totalHours })
-            let deltaPct = prevSleep.flatMap { $0 > 0 ? ((curSleep - $0) / $0) * 100.0 : nil }
-            let deficit = sleepGoalHours - curSleep
-            let signal = max(-1.0, min(1.0, deficit / 1.5))
-            velocitySignals.append(signal)
-            pillars.append(HealthspanPillar(
-                name: "sleep_duration",
-                current30d: round2(curSleep),
-                prior60d: prevSleep.map(round2),
-                unit: "hrs/night",
-                deltaPercent: deltaPct.map(round1),
-                direction: signal < -0.1 ? .positive : (signal > 0.15 ? .negative : .neutral),
-                summary: String(format: "30d sleep avg %.2fh vs %.1fh goal", curSleep, sleepGoalHours)
-            ))
-        }
-
-        // 5. Body Composition (Body Fat % trend when available from Tare/HealthKit)
-        if let curBF = mean(recent30.compactMap { $0.bodyComposition?.bodyFatPercent }) {
-            let prevBF = mean(priorWindow.compactMap { $0.bodyComposition?.bodyFatPercent })
-            let deltaPct = prevBF.flatMap { $0 > 0 ? ((curBF - $0) / $0) * 100.0 : nil }
-            let signal = deltaPct.map { max(-1.0, min(1.0, $0 / 6.0)) } ?? 0.0
-            velocitySignals.append(signal)
-            pillars.append(HealthspanPillar(
-                name: "body_fat",
-                current30d: round1(curBF),
-                prior60d: prevBF.map(round1),
-                unit: "%",
-                deltaPercent: deltaPct.map(round1),
-                direction: signal < -0.1 ? .positive : (signal > 0.1 ? .negative : .neutral),
-                summary: String(format: "30d body fat avg %.1f%%", curBF)
-            ))
-        }
-
-        guard !velocitySignals.isEmpty else { return nil }
-        let paceIndex = round2(max(-1.0, min(1.0, velocitySignals.reduce(0, +) / Double(velocitySignals.count))))
-        let paceLabel: String
-        if paceIndex <= -0.25 {
-            paceLabel = "Improving"
-        } else if paceIndex >= 0.25 {
-            paceLabel = "Slipping"
-        } else {
-            paceLabel = "Steady"
-        }
-
-        return HealthspanAssessment(
-            paceIndex: paceIndex,
-            paceLabel: paceLabel,
-            daysAnalyzed: allAscendingSummaries.count,
-            pillars: pillars
         )
     }
 

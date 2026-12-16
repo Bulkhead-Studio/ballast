@@ -15,12 +15,6 @@ extension TrainingError {
 }
 
 extension TrainingBatch {
-    // External MCP edits apply automatically by default; opt-in approval gates every batch.
-    func needsReview(grantID: UUID?, coveredByProgramme: Bool = false, requireApproval: Bool = false) -> Bool {
-        if requireApproval { return true }
-        return grantID == nil && !coveredByProgramme
-    }
-
     func digest(agentID: String, grantID: UUID? = nil) throws -> String {
         let encoder = JSONEncoder()
         encoder.outputFormatting = [.sortedKeys, .withoutEscapingSlashes]
@@ -32,7 +26,8 @@ extension TrainingBatch {
         return SHA256.hash(data: binding + data).map { String(format: "%02x", $0) }.joined()
     }
 
-    func expanded() throws -> [TrainingAction] {
+    /// The Mac's pending view and iPhone commit must derive identical weekly occurrence IDs.
+    public func expanded() throws -> [TrainingAction] {
         guard (1...512).contains(actions.count) else {
             throw TrainingError.invalid("actions", "Choose between 1 and 512 changes.")
         }
@@ -117,28 +112,13 @@ extension TrainingSlot {
 
 extension TrainingCalendar {
     static let agentActions = ["program", "put", "move", "skip", "cancel"]
-    static let delegableActions = ["put", "move"]
-
-    func validateTrainingGrant(_ grantID: UUID?, agentID: String?, now: Date, config: BallastConfig? = nil) throws {
-        guard let grantID else { return }
-        let resolved: AgentGrant?
-        if let agentID, let config {
-            resolved = effectiveAgentGrant(agentID, config: config, now: now)
-        } else if let agentID {
-            resolved = activeAgentGrant(agentID, now: now)
-        } else {
-            resolved = nil
-        }
-        guard let current = resolved, current.id == grantID,
-              current.allows(.trainingRead, now: now), current.allows(.trainingWrite, now: now) else {
-            throw TrainingError(code: "forbidden", field: "grant", message: "Training access changed or expired.")
-        }
-    }
 
     func applying(_ batch: TrainingBatch, agentID: String?, now: Date, workouts: [WorkoutDeltaRecord] = [],
                   grantID: UUID? = nil, config: BallastConfig? = nil) throws
         -> (calendar: Self, preview: TrainingPreview) {
-        try validateTrainingGrant(grantID, agentID: agentID, now: now, config: config)
+        if let agentID {
+            try checkTrainingAccess(batch, config: config, agentID: agentID, grantID: grantID, now: now)
+        }
         guard revision == batch.baseRevision else {
             throw TrainingError.conflict("baseRevision", "Calendar changed. Refresh and review the new revision.")
         }
@@ -146,24 +126,7 @@ extension TrainingCalendar {
         var preview = TrainingPreview(digest: try batch.digest(agentID: agentID ?? "", grantID: grantID), baseRevision: revision)
         let actions = try batch.expanded()
         var changedPrograms = Set<UUID>()
-        var authorized = agentID != nil && grant?.agentID == agentID
-        if let definitions = batch.customExercises {
-            // A programme grant never delegates permanent library additions.
-            authorized = false
-            let used = Set(actions.filter { $0.kind == .put }.flatMap { $0.slot?.exercises.compactMap(\.variantID) ?? [] })
-            guard (1...64).contains(definitions.count), definitions.allSatisfy({ used.contains($0.id) }) else {
-                throw TrainingError.invalid("customExercises", "Include each new exercise in a proposed strength session.")
-            }
-            // An undone creation can leave a cancelled occurrence pointing to its old UUID.
-            let occupied = Set(entries.flatMap { $0.slot.exercises.compactMap { $0.variantID?.lowercased() } })
-            guard !definitions.contains(where: { occupied.contains($0.id.lowercased()) }) else {
-                throw TrainingError.conflict("customExercises", "A session already references that exercise ID. Use a fresh UUID.")
-            }
-            var library = strengthLibrary
-            library.custom.append(contentsOf: definitions)
-            try library.validate(previous: strengthLibrary)
-            next.library = library
-        }
+        guard batch.customExercises == nil else { throw TrainingError.sportDisabled }
         for action in actions where action.kind == .program {
             guard let program = action.program, changedPrograms.insert(program.id).inserted,
                   !program.name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty, program.name.count <= 120,
@@ -171,7 +134,6 @@ extension TrainingCalendar {
                   TimeZone(identifier: program.timeZone) != nil else {
                 throw TrainingError.invalid("program", "Check the program name, date, time zone and length (1–52 weeks).")
             }
-            authorized = false
             if let i = next.programs.firstIndex(where: { $0.id == program.id }) {
                 next.programs[i] = program
             } else { next.programs.append(program) }
@@ -243,16 +205,6 @@ extension TrainingCalendar {
                 entry.suppressAutoLink = true
                 entry.status = entry.watchCompleted || entry.lift?.finishedAt != nil ? .completed : .planned
             }
-            if let grant {
-                let covered = [prior?.slot, entry.slot].compactMap { $0 }.allSatisfy { slot in
-                    guard slot.programID == grant.programID, slot.day <= grant.throughDay,
-                          let zone = TimeZone(identifier: slot.timeZone) else { return false }
-                    if slot.time == nil { return slot.day >= BulkheadHealthCodec.dayString(from: now, timeZone: zone) }
-                    return slot.date.map { $0 > now } ?? false
-                }
-                authorized = authorized && covered && Self.delegableActions.contains(action.kind.rawValue)
-                    && grant.actions.contains(action.kind.rawValue)
-            } else { authorized = false }
             entry.delivery = entry.status == .planned && entry.slot.watchPlan != nil ? .pending : .notApplicable
             preview.affectedIDs.append(id)
             if let index { next.entries[index] = entry } else { next.entries.append(entry) }
@@ -273,12 +225,7 @@ extension TrainingCalendar {
         }.count
         next.revision += 1
         next.undo = TrainingUndo(revision: next.revision, programs: programs, before: original, created: created)
-        if batch.customExercises != nil { next.undo?.previousLibrary = strengthLibrary }
-        preview.requiresApproval = batch.needsReview(
-            grantID: grantID,
-            coveredByProgramme: authorized,
-            requireApproval: agentID != nil && (config?.scopes.requireAgentApproval ?? false)
-        )
+        preview.requiresApproval = agentID != nil && (config?.scopes.requireAgentApproval ?? false)
         return (next, preview)
     }
 

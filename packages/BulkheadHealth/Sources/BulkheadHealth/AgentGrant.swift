@@ -3,22 +3,27 @@
 // WHY: The Mac authenticates a connection, while the writing app decides whether it can still act.
 
 import Foundation
-import CryptoKit
 
 public enum AgentCapability: String, CaseIterable, Codable, Hashable, Sendable {
     case privateAccess, trainingRead, trainingWrite, strengthRead, recoveryRead, workoutsRead, bodyRead
     case nutritionRead, nutritionWrite, journalRead, journalWrite, settingsRead, settingsWrite, sync, medicationsRead
 
+    // Retained enum cases decode older calendars. New grants are limited to this list.
+    public static let bridge: Set<Self> = [
+        .privateAccess, .trainingRead, .trainingWrite, .workoutsRead, .recoveryRead,
+        .bodyRead, .nutritionRead, .medicationsRead, .settingsRead, .sync
+    ]
+
     public var title: String {
         switch self {
         case .privateAccess: "Private HTTP"
         case .trainingRead: "Training calendar"
-        case .trainingWrite: "Manage training"
+        case .trainingWrite: "Schedule workouts"
         case .strengthRead: "Strength log and gyms"
         case .recoveryRead: "Recovery and sleep"
         case .workoutsRead: "Recorded workouts"
         case .bodyRead: "Body measurements"
-        case .nutritionRead: "Nutrition and targets"
+        case .nutritionRead: "Dietary totals"
         case .nutritionWrite: "Manage nutrition"
         case .journalRead: "Read journal"
         case .journalWrite: "Write journal"
@@ -34,11 +39,11 @@ public enum AgentCapability: String, CaseIterable, Codable, Hashable, Sendable {
         case .privateAccess: "Share selected tools with this client on your own Apple devices. Keep hosted AI and public endpoints off."
         case .trainingRead: "Read programs, prescriptions, training outcomes and Watch delivery."
         case .strengthRead: "Read variants, gym inventory and actual sets, including effort. Requires training calendar and strength sharing."
-        case .trainingWrite: "Create, reschedule, skip or cancel sessions and programs without further review. Manual pins stay protected."
+        case .trainingWrite: "Create, reschedule, skip or cancel WorkoutKit sessions. Approval settings and manual pins still apply."
         case .recoveryRead: "Read readiness, activity, strain, sleep, vitals, health alerts, cycle context and trends."
         case .workoutsRead: "Read workout history, effort, heart rate, intervals and records."
         case .bodyRead: "Read Apple Health measurements and trends. The scale handles the original samples."
-        case .nutritionRead: "Read daily totals, this agent’s meal entries and nutrition targets."
+        case .nutritionRead: "Read daily dietary totals from Apple Health."
         case .nutritionWrite: "Log meals. With read access, correct this agent’s meals and update nutrition targets."
         case .journalRead: "Read check-ins, notes and tags. Associations also require the corresponding health permission."
         case .journalWrite: "Add tags. With read access, edit or remove tags and notes."
@@ -55,7 +60,9 @@ public struct AgentGrant: Codable, Equatable, Sendable, Identifiable {
     public let agentID: String
     public internal(set) var capabilities: Set<AgentCapability>
     public let expiresAt: Date?
-    /// Only the managing phone binds an in-app grant to a provider.
+    // Each grant travels with its own marker. iCloud may deliver the new config before the calendar.
+    public internal(set) var bridgePrepared: Bool?
+    /// Kept for decoding the former in-app grant.
     public internal(set) var provider: BallastAIMode?
 
     public init(id: UUID = UUID(), agentID: String, capabilities: Set<AgentCapability>, expiresAt: Date? = nil) {
@@ -63,18 +70,6 @@ public struct AgentGrant: Codable, Equatable, Sendable, Identifiable {
         self.agentID = agentID
         self.capabilities = capabilities
         self.expiresAt = expiresAt
-    }
-
-    /// Deterministic full-access grant synthesized when the phone enables single-switch Ballast MCP mode.
-    public static func openMCP(agentID: String) -> AgentGrant {
-        var bytes = Array(SHA256.hash(data: Data("ballast.open-mcp.\(agentID)".utf8)).prefix(16))
-        bytes[6] = bytes[6] & 0x0f | 0x80
-        bytes[8] = bytes[8] & 0x3f | 0x80
-        let stableID = UUID(uuid: (
-            bytes[0], bytes[1], bytes[2], bytes[3], bytes[4], bytes[5], bytes[6], bytes[7],
-            bytes[8], bytes[9], bytes[10], bytes[11], bytes[12], bytes[13], bytes[14], bytes[15]
-        ))
-        return AgentGrant(id: stableID, agentID: agentID, capabilities: Set(AgentCapability.allCases), expiresAt: nil)
     }
 
     public func allows(_ capability: AgentCapability, now: Date = Date()) -> Bool {

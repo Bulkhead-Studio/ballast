@@ -203,7 +203,7 @@ private struct FeatureFixture {
     #expect(NutritionSummary.select(writers: writers, local: "local", mode: .points) ==
             .init(energyKcal: 1400, proteinGrams: 88, waterMilliliters: 1300))
     #expect(NutritionSummary.select(writers: writers, local: "local", mode: .off) == nil)
-    #expect(NutritionSummary.select(writers: ["local": [.dietaryEnergy: 100]], local: "local", mode: .health) == nil)
+    #expect(NutritionSummary.select(writers: ["local": [.dietaryEnergy: 100]], local: "local", mode: .health) == .init(energyKcal: 100))
 }
 
 @Test func disabledFeaturesRequestNoUnrelatedHealthTypes() {
@@ -216,6 +216,44 @@ private struct FeatureFixture {
     #expect(!recovery.contains(HKQuantityType(.dietaryProtein)) && !recovery.contains(HKQuantityType(.runningSpeed)))
     #expect(recovery.contains(HKQuantityType(.bodyMass)))
     #expect(BallastHealthKitPermissions.readTypes(for: .init(recovery: false, strength: false, running: false, scale: true)).isEmpty)
+}
+
+@Test func heartRateRecoveryFollowsTrainingAndRecoveryReadAccess() {
+    let type = HKQuantityType(.heartRateRecoveryOneMinute)
+    for features in [
+        BallastFeatures(recovery: false, strength: true, running: false),
+        BallastFeatures(recovery: false, strength: false, running: true),
+        BallastFeatures(recovery: true, strength: false, running: false)
+    ] {
+        #expect(BallastHealthKitPermissions.readTypes(for: features).contains(type))
+    }
+    for nutrition in BallastFeatures.Nutrition.allCases {
+        let local = BallastFeatures(recovery: false, strength: false, running: false, scale: true, nutrition: nutrition)
+        #expect(!BallastHealthKitPermissions.readTypes(for: local).contains(type))
+    }
+    #expect(!BallastHealthKitPermissions.phase2StrengthWriteTypes().contains(type))
+    let observed = BallastHealthKitPermissions.observedSampleTypes().filter { $0.type == type }
+    #expect(observed.count == 1 && observed.first?.frequency == .hourly)
+}
+
+@Test func heartRateRecoveryKeepsEachReadingAndReflectsHealthDeletions() throws {
+    let type = HKQuantityType(.heartRateRecoveryOneMinute)
+    let unit = HKUnit.count().unitDivided(by: .minute())
+    try #require(type.is(compatibleWith: unit))
+    let start = Date(timeIntervalSince1970: 1_790_000_000)
+    func sample(_ type: HKQuantityType, _ bpm: Double, _ offset: TimeInterval) -> HKQuantitySample {
+        let date = start.addingTimeInterval(offset)
+        return HKQuantitySample(type: type, quantity: HKQuantity(unit: unit, doubleValue: bpm), start: date, end: date)
+    }
+    let first = sample(type, 25.5, 0)
+    let second = sample(type, 32, 3600)
+    let pulse = sample(HKQuantityType(.heartRate), 127, 1800)
+    let readings = HeartRateRecoveryReading.snapshot([first, pulse, second])
+    #expect(readings.map(\.id) == [first.uuid, second.uuid])
+    #expect(readings.map(\.date) == [first.startDate, second.startDate])
+    #expect(readings.map(\.bpm) == [25.5, 32])
+    #expect(HeartRateRecoveryReading.snapshot([first]).map(\.id) == [first.uuid])
+    #expect(HeartRateRecoveryReading.snapshot([]).isEmpty)
 }
 
 @Test func failedQueueWriteKeepsHealthAnchorAndAllowsImmediateReplay() async throws {
@@ -360,4 +398,15 @@ private struct FeatureFixture {
     #expect(result.status.lastError == nil)
     #expect(Set(result.syncedWorkouts.map(\.id)) == Set([ride.id, swim.id]))
     #expect(await receiver.received.isEmpty)
+}
+
+@Test func bridgeReadsEveryRecordedSportWithoutEnablingStrengthPlanning() throws {
+    let f = FeatureFixture()
+    let bridge = try JSONDecoder().decode(BallastFeatures.self, from: JSONEncoder().encode(BallastFeatures.bridge))
+    let old = BallastFeatures(strength: false, nutrition: .health)
+    let strength = f.workout("functional_strength")
+    #expect(!old.includes(strength))
+    #expect(bridge.includes(strength))
+    #expect(bridge.includes(f.workout("tennis")))
+    #expect(!bridge.allows(.init(day: "2027-03-08", title: "Lift", activity: "strength_training")))
 }

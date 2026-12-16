@@ -43,6 +43,14 @@ private struct Fixture {
     var store: CoordinatedContainerFileStore { .init(rootURL: dir) }
     var router: BallastCommandRouter { .init(store: store) }
     func cleanup() { try? FileManager.default.removeItem(at: dir) }
+    let device = UUID()
+
+    func grant(_ name: String = "coach", approval: Bool = true) async throws -> UUID {
+        _ = try router.updateConfig(.init(ballastMCPScope: true, requireAgentApprovalScope: approval))
+        let phone = WorkoutInboxProcessor(store: store, scheduler: Watch(), deviceID: device)
+        let issued = try await phone.setAgentGrant(agentID: name, grant: .init(agentID: name, capabilities: [.trainingRead, .trainingWrite]))
+        return try #require(issued?.id)
+    }
     let program = TrainingProgram(name: "Eight weeks", startDay: "2027-03-08", timeZone: "America/New_York", weeks: 8)
     func run(_ day: String, time: String = "07:00") -> TrainingSlot {
         TrainingSlot(programID: program.id, day: day, time: time, timeZone: program.timeZone, title: "Easy",
@@ -53,44 +61,40 @@ private struct Fixture {
         for day in ["2027-03-08", "2027-03-10", "2027-03-13"] {
             actions.append(.put(run(day), repeatWeeks: 8))
         }
-        for day in ["2027-03-08", "2027-03-12"] {
-            actions.append(.put(TrainingSlot(programID: program.id, day: day, time: "18:00", timeZone: program.timeZone,
-                title: "Lift", activity: "strength_training", exercises: [StrengthExercise(name: "Squat")]), repeatWeeks: 8))
-        }
         return TrainingBatch(id: UUID(), baseRevision: 0, actions: actions)
     }
     var now: Date { run("2027-03-08",time: "06:00").date! }
 }
 
-@Test func mixedBlockPublishesOnceWithApprovalAndSurvivesReplay() async throws {
+@Test func runningBlockPublishesOnceWithApprovalAndSurvivesReplay() async throws {
     let f = Fixture()
     defer { f.cleanup() }
+    let grant = try await f.grant()
     let batch = f.block
-    let preview = try f.router.trainingPreview(batch, agentID: "coach")
-    #expect(preview.created == 40)
+    let preview = try f.router.trainingPreview(batch, agentID: "coach", grantID: grant)
+    #expect(preview.created == 24)
     #expect(try f.router.trainingCalendar().entries.isEmpty)
-    let queued = try await f.router.submitTraining(batch, digest: preview.digest, agentID: "coach")
+    let queued = try await f.router.submitTraining(batch, digest: preview.digest, agentID: "coach", grantID: grant)
     #expect(queued.status == "queued")
     let watch = Watch()
-    let actor = WorkoutInboxProcessor(store: f.store, scheduler: watch)
+    let actor = WorkoutInboxProcessor(store: f.store, scheduler: watch, deviceID: f.device)
     _ = try await actor.processInbox(now: f.now)
     #expect(await watch.submitted.isEmpty)
     try await actor.review(batch.id, digest: preview.digest, approve: true, now: f.now)
     let saved = try f.router.trainingCalendar()
     #expect(saved.revision == 1)
-    #expect(Set(saved.entries.map(\.id)).count == 40)
-    #expect(saved.entries.filter { $0.slot.activity == "strength_training" }.count == 16)
+    #expect(Set(saved.entries.map(\.id)).count == 24)
     #expect(saved.entries.filter { $0.delivery == .scheduled }.count == 3)
-    let receipt = try await f.router.submitTraining(batch, digest: preview.digest, agentID: "coach")
+    let receipt = try await f.router.submitTraining(batch, digest: preview.digest, agentID: "coach", grantID: grant)
     #expect(receipt.status == "accepted")
-    _ = try await WorkoutInboxProcessor(store: f.store, scheduler: watch).processInbox(now: f.now)
+    _ = try await WorkoutInboxProcessor(store: f.store, scheduler: watch, deviceID: f.device).processInbox(now: f.now)
     #expect(await watch.submitted.count == 3)
     #expect(try f.router.trainingCalendar().revision == 1)
     let next = f.run("2027-03-15",time:"06:00").date!
     _ = try await actor.processInbox(now: next)
     #expect(await watch.rows.count == 3)
     #expect(await watch.removed.count == 3)
-    #expect(try f.router.trainingCalendar().entries.count == 40)
+    #expect(try f.router.trainingCalendar().entries.count == 24)
     let first = saved.entries.first { $0.slot.day == "2027-03-08" && $0.slot.activity == "running" }!
     let repeatRun = saved.entries.first { $0.slot.day == "2027-03-15" && $0.slot.activity == "running" }!
     #expect(repeatRun.slot.date!.timeIntervalSince(first.slot.date!) == 167 * 3600)
@@ -135,17 +139,18 @@ private struct Fixture {
 @Test func staleEditsPinsCancellationAndAmbiguousDatesFailAtomically() async throws {
     let f = Fixture()
     defer { f.cleanup() }
+    let grant = try await f.grant()
     let a = f.run("2027-03-08")
-    let actor = WorkoutInboxProcessor(store:f.store, scheduler:Watch())
+    let actor = WorkoutInboxProcessor(store:f.store, scheduler: Watch(), deviceID: f.device)
     try await actor.save([.program(f.program),.put(a)], baseRevision:0, now:f.now)
     let edit = TrainingBatch(id:UUID(),baseRevision:1,actions:[.skip(a.id)])
-    let preview = try f.router.trainingPreview(edit,agentID:"coach")
-    _ = try await f.router.submitTraining(edit,digest:preview.digest,agentID:"coach")
+    let preview = try f.router.trainingPreview(edit,agentID:"coach", grantID: grant)
+    _ = try await f.router.submitTraining(edit,digest:preview.digest,agentID:"coach", grantID: grant)
     var moved = a
     moved.day = "2027-03-11"
     try await actor.save([.put(moved)],baseRevision:1,now:f.now)
     #expect(try f.router.trainingReceipt(id:edit.id,agentID:"coach")?.status == "rejected")
-    #expect(throws:TrainingError.self) { try f.router.trainingPreview(TrainingBatch(id:UUID(),baseRevision:2,actions:[.skip(a.id)]),agentID:"coach") }
+    #expect(throws:TrainingError.self) { try f.router.trainingPreview(TrainingBatch(id:UUID(),baseRevision:2,actions:[.skip(a.id)]),agentID:"coach", grantID: grant) }
     for day in ["2027-03-14","2027-11-07","2027-02-30"] {
         var invalid = f.run(day,time:day == "2027-11-07" ? "01:30":"02:30")
         invalid.programID = nil
@@ -191,7 +196,7 @@ private struct Fixture {
 @Test func previewEstimatesOnlyNextSevenDaysAndPrioritizesUpcomingSessions() async throws {
     let f = Fixture()
     defer { f.cleanup() }
-    let preview = try TrainingCalendar().applying(f.block, agentID: "coach", now: f.now).preview
+    let preview = try TrainingCalendar().applying(f.block, agentID: nil, now: f.now).preview
     #expect(preview.watchChanges == 3)
     let watch = Watch(1)
     let actor = WorkoutInboxProcessor(store: f.store, scheduler: watch)
@@ -203,21 +208,21 @@ private struct Fixture {
 @Test func revisionsAndScopedDelegationProtectManualDecisions() async throws {
     let f = Fixture()
     defer { f.cleanup() }
+    let grant = try await f.grant(approval: false)
     let watch = Watch()
-    let actor = WorkoutInboxProcessor(store: f.store, scheduler: watch)
+    let actor = WorkoutInboxProcessor(store: f.store, scheduler: watch, deviceID: f.device)
     let first = f.run("2027-03-08")
     try await actor.save([.program(f.program), .put(first)], baseRevision: 0, now: f.now)
-    let grant = TrainingGrant(agentID:"coach", programID:f.program.id, throughDay:"2027-03-15", actions:["move"])
-    try await actor.setGrant(grant)
     let change = TrainingBatch(id: UUID(), baseRevision: 1, actions: [.move(first.id, day: "2027-03-09", time: nil)])
-    #expect(try f.router.trainingPreview(change, agentID: "other").requiresApproval)
-    let preview = try f.router.trainingPreview(change, agentID:"coach")
+    #expect(throws: TrainingError.self) { try f.router.trainingPreview(change, agentID: "other", grantID: grant) }
+    let preview = try f.router.trainingPreview(change, agentID:"coach", grantID: grant)
     #expect(!preview.requiresApproval)
-    _ = try await f.router.submitTraining(change, digest:preview.digest, agentID:"coach")
+    _ = try await f.router.submitTraining(change, digest:preview.digest, agentID:"coach", grantID: grant)
     _ = try await actor.processInbox(now:f.now)
     #expect(try f.router.trainingReceipt(id:change.id,agentID:"coach")?.status == "accepted")
+    _ = try f.router.updateConfig(.init(requireAgentApprovalScope: true))
     let beyond = TrainingBatch(id:UUID(),baseRevision:2,actions:[.move(first.id,day:"2027-03-18",time:nil)])
-    #expect(try f.router.trainingPreview(beyond,agentID:"coach").requiresApproval)
+    #expect(try f.router.trainingPreview(beyond,agentID:"coach", grantID: grant).requiresApproval)
     try await actor.revert(baseRevision:2)
     let saved = try f.router.trainingCalendar()
     #expect(saved.revision == 3 && saved.entries.first?.slot == first)
@@ -281,19 +286,20 @@ private struct Fixture {
 @Test func declineReplayAndConcurrentApprovalsCannotOverwriteManualIntent() async throws {
     let f = Fixture()
     defer { f.cleanup() }
+    let grant = try await f.grant()
     let watch = Watch()
-    let actor = WorkoutInboxProcessor(store:f.store,scheduler:watch)
+    let actor = WorkoutInboxProcessor(store:f.store,scheduler: watch, deviceID: f.device)
     let batch = f.block
-    let preview = try f.router.trainingPreview(batch,agentID:"coach")
-    _ = try await f.router.submitTraining(batch,digest:preview.digest,agentID:"coach")
+    let preview = try f.router.trainingPreview(batch,agentID:"coach", grantID: grant)
+    _ = try await f.router.submitTraining(batch,digest:preview.digest,agentID:"coach", grantID: grant)
     try await actor.review(batch.id,digest:preview.digest,approve:false,now:f.now)
-    let replay = try await f.router.submitTraining(batch,digest:preview.digest,agentID:"coach")
+    let replay = try await f.router.submitTraining(batch,digest:preview.digest,agentID:"coach", grantID: grant)
     #expect(replay.status == "rejected")
     #expect(try f.router.trainingRequests().isEmpty)
     let conflicting = TrainingBatch(id:batch.id,baseRevision:0,actions:[.program(f.program)])
-    let alternate = try f.router.trainingPreview(conflicting,agentID:"coach")
+    let alternate = try f.router.trainingPreview(conflicting,agentID:"coach", grantID: grant)
     await #expect(throws:TrainingError.self) {
-        try await f.router.submitTraining(conflicting,digest:alternate.digest,agentID:"coach")
+        try await f.router.submitTraining(conflicting,digest:alternate.digest,agentID:"coach", grantID: grant)
     }
     await withTaskGroup(of: Bool.self) { group in
         for _ in 0..<5 {
@@ -309,8 +315,9 @@ private struct Fixture {
 @Test func liftInMixedWeekSurvivesReconnectWithoutMovingFixedRun() async throws {
     let f = Fixture()
     defer { f.cleanup() }
+    let grant = try await f.grant()
     let watch = Watch()
-    let phone = WorkoutInboxProcessor(store: f.store, scheduler: watch)
+    let phone = WorkoutInboxProcessor(store: f.store, scheduler: watch, deviceID: f.device)
     var library = StrengthLibrary()
     let rack = GymStation(gym: "East", name: "Rack", kind: .dumbbell, weights: [20, 25])
     library.stations = [rack]
@@ -341,14 +348,14 @@ private struct Fixture {
     try await phone.performLift(first, now: f.now)
     let failed = SetPerformance(segments: [.init(load: 20, count: 6, partials: 1, misses: 1)], effort: .rpe(9.5))
     try await phone.performLift(.init(sessionID: lift.id, revision: 3, action: .record(failed)), now: f.now)
-    let reboot = WorkoutInboxProcessor(store: f.store, scheduler: watch)
+    let reboot = WorkoutInboxProcessor(store: f.store, scheduler: watch, deviceID: f.device)
     let saved = try f.router.trainingCalendar()
     let log = try #require(saved.entries.first { $0.id == lift.id }?.lift)
     #expect(log.rows.map(\.performance) == [ordinary, failed])
     #expect(log.restUntil == f.now.addingTimeInterval(60))
     #expect(log.next?.round == 3)
     #expect(throws: TrainingError.self) {
-        try f.router.trainingPreview(.init(id: UUID(), baseRevision: 4, actions: [.skip(lift.id)]), agentID: "coach")
+        try f.router.trainingPreview(.init(id: UUID(), baseRevision: 4, actions: [.skip(lift.id)]), agentID: "coach", grantID: grant)
     }
     try await reboot.performLift(.init(sessionID: lift.id, revision: 4, action: .record(ordinary)))
     try await reboot.performLift(.init(sessionID: lift.id, revision: 5, action: .finish(effort: 7)))
@@ -480,22 +487,21 @@ private struct Fixture {
 @Test func reviewedAmendmentCommitsOnlyOneCopyAndReplaysAsRevised() async throws {
     let f = Fixture()
     defer { f.cleanup() }
-    let actor = WorkoutInboxProcessor(store: f.store, scheduler: Watch())
+    let grant = try await f.grant("trainer")
+    let actor = WorkoutInboxProcessor(store: f.store, scheduler: Watch(), deviceID: f.device)
     let fixed = f.run("2027-03-13")
     try await actor.save([.program(f.program), .put(fixed)], baseRevision: 0, pinNew: true, now: f.now)
-    let lift = TrainingSlot(programID: f.program.id, day: "2027-03-11", timeZone: fixed.timeZone,
-        title: "Upper", activity: "strength_training", exercises: [.init(name: "Press", minReps: 10)])
+    let tempo = f.run("2027-03-11")
     let run = f.run("2027-03-14")
-    let request = TrainingBatch(id: UUID(), baseRevision: 1, actions: [.put(lift, repeatWeeks: 3), .put(run)])
-    let digest = try f.router.trainingPreview(request, agentID: "trainer").digest
-    _ = try await f.router.submitTraining(request, digest: digest, agentID: "trainer")
+    let request = TrainingBatch(id: UUID(), baseRevision: 1, actions: [.put(tempo, repeatWeeks: 3), .put(run)])
+    let digest = try f.router.trainingPreview(request, agentID: "trainer", grantID: grant).digest
+    _ = try await f.router.submitTraining(request, digest: digest, agentID: "trainer", grantID: grant)
     let original = try #require(f.router.trainingRequests().first)
     let current = try f.router.trainingCalendar()
     var draft = try TrainingProposal(original, in: current)
     let second = try #require(draft.proposed.values.first { $0.day == "2027-03-18" })
     var edited = second
-    edited.exercises[0].minReps = 9
-    edited.exercises[0].maxReps = 9
+    edited.goal = .init(goalKind: .timeSeconds, goalValue: 900)
     try draft.replaceTarget(edited, in: current)
     var redirected = edited
     redirected.day = "2027-03-19"
@@ -508,29 +514,32 @@ private struct Fixture {
     #expect(saved.revision == 2 && saved.canUndo)
     #expect(saved.entries.first { $0.id == second.id }?.slot == edited)
     #expect(saved.entries.filter(\.pinned).map(\.id) == [fixed.id, second.id])
-    #expect(saved.entries.filter { $0.slot.seriesID == lift.id }.map { $0.slot.exercises[0].minReps } == [10, 9, 10])
+    #expect(saved.entries.filter { $0.slot.seriesID == tempo.id }.map { $0.slot.goal?.goalValue } == [1200, 900, 1200])
     #expect(saved.entries.first { $0.id == fixed.id }?.slot == fixed)
     #expect(saved.entries.allSatisfy { $0.lift == nil })
-    let receipt = try await f.router.submitTraining(request, digest: digest, agentID: "trainer")
+    let receipt = try await f.router.submitTraining(request, digest: digest, agentID: "trainer", grantID: grant)
     #expect(receipt.status == "revised" && receipt.digest == digest)
     #expect(receipt.appliedDigest != nil && receipt.appliedDigest != digest)
     #expect(try f.router.trainingRequests().isEmpty)
     try await actor.revert(baseRevision: 2)
-    _ = try await f.router.submitTraining(request, digest: digest, agentID: "trainer")
+    _ = try await f.router.submitTraining(request, digest: digest, agentID: "trainer", grantID: grant)
     let after = try f.router.trainingCalendar()
     #expect(after.entries.filter { $0.status == .planned }.map(\.slot) == [fixed])
-    #expect(after.revision == 3 && after.receipts == [receipt])
+    #expect(after.revision == 3 && after.receipts == saved.receipts)
+    #expect(receipt.message == nil)
+    #expect(try f.router.trainingReceipt(id: request.id, agentID: "trainer") == receipt)
 }
 
 @Test func reviewedRunCannotOverwriteNewerCalendarOrChangeOtherDates() async throws {
     let f = Fixture()
     defer { f.cleanup() }
-    let phone = WorkoutInboxProcessor(store: f.store, scheduler: Watch())
+    let grant = try await f.grant()
+    let phone = WorkoutInboxProcessor(store: f.store, scheduler: Watch(), deviceID: f.device)
     let run = f.run("2027-03-09")
     try await phone.save([.program(f.program), .put(run)], baseRevision: 0, now: f.now)
     let batch = TrainingBatch(id: UUID(), baseRevision: 1, actions: [.move(run.id, day: "2027-03-11", time: nil)])
-    let digest = try f.router.trainingPreview(batch, agentID: "coach").digest
-    _ = try await f.router.submitTraining(batch, digest: digest, agentID: "coach")
+    let digest = try f.router.trainingPreview(batch, agentID: "coach", grantID: grant).digest
+    _ = try await f.router.submitTraining(batch, digest: digest, agentID: "coach", grantID: grant)
     let request = try #require(f.router.trainingRequests().first)
     let snapshot = try f.router.trainingCalendar()
     var draft = try TrainingProposal(request, in: snapshot)
@@ -543,42 +552,6 @@ private struct Fixture {
     let saved = try f.router.trainingCalendar()
     #expect(saved.entries.first?.slot == run && saved.entries.first?.pinned == true)
     #expect(saved.receipts.last?.status == "rejected")
-}
-
-@Test func delegationExcludesElapsedTimesAndRequiresReviewForCancellations() async throws {
-    let f = Fixture()
-    defer { f.cleanup() }
-    let actor = WorkoutInboxProcessor(store: f.store, scheduler: Watch())
-    let run = f.run("2027-03-08", time: "09:00")
-    try await actor.save([.program(f.program), .put(run)], baseRevision: 0, now: f.now)
-    let wrong = TrainingGrant(agentID: "coach", programID: f.program.id, throughDay: "2027-03-12",
-                              actions: ["put", "move", "cancel"])
-    await #expect(throws: TrainingError.self) { try await actor.setGrant(wrong) }
-    // A grant from an earlier calendar cannot broaden the current phone's permissions.
-    var calendar = try f.router.trainingCalendar()
-    calendar.grant = wrong
-    for action in [TrainingAction.cancel(run.id), .move(run.id, day: run.day, time: "03:00"),
-                   .put(f.run("2027-03-08", time: "02:00"))] {
-        let batch = TrainingBatch(id: UUID(), baseRevision: 1, actions: [action])
-        #expect(try calendar.applying(batch, agentID: "coach", now: f.now).preview.requiresApproval)
-    }
-    let eligible = TrainingBatch(id: UUID(), baseRevision: 1, actions: [.move(run.id, day: run.day, time: "10:00")])
-    #expect(try !calendar.applying(eligible, agentID: "coach", now: f.now).preview.requiresApproval)
-    #expect(try calendar.applying(eligible, agentID: "coach", now: f.now.addingTimeInterval(3.5 * 3600)).preview.requiresApproval)
-}
-
-@Test func undoingProgrammeCreationRevokesItsDelegation() async throws {
-    let f = Fixture()
-    defer { f.cleanup() }
-    let actor = WorkoutInboxProcessor(store: f.store, scheduler: Watch())
-    try await actor.save([.program(f.program)], baseRevision: 0, now: f.now)
-    try await actor.setGrant(.init(agentID: "coach", programID: f.program.id, throughDay: "2027-03-12", actions: ["put"]))
-    try await actor.revert(baseRevision: 1)
-    #expect(try f.router.trainingCalendar().grant == nil)
-    try await actor.save([.program(f.program)], baseRevision: 2, now: f.now)
-    let batch = TrainingBatch(id: UUID(), baseRevision: 3, actions: [.put(f.run("2027-03-10"))])
-    let calendar = try f.router.trainingCalendar()
-    #expect(try calendar.applying(batch, agentID: "coach", now: f.now).preview.requiresApproval)
 }
 
 @Test func watchReplaysOfflineWorkThroughThePhoneWriterExactlyOnce() async throws {
@@ -659,52 +632,4 @@ private struct Fixture {
     #expect(saved.entries.first { $0.id == fixed.id } == original.entries.first { $0.id == fixed.id })
     #expect(saved.suggestion(for: press)?.load != 25)
     #expect(await watch.submitted == [fixed.id])
-}
-
-@Test func statusGrantsBelongToOnePhoneAndExpireIndependentlyOfEdits() async throws {
-    let f = Fixture()
-    defer { f.cleanup() }
-    let owner = WorkoutInboxProcessor(store: f.store, scheduler: Watch(), deviceID: UUID())
-    let other = WorkoutInboxProcessor(store: f.store, scheduler: Watch(), deviceID: UUID())
-    let now = f.now
-    #expect(!f.router.canReadChangeStatus(agentID: "coach", now: now))
-    try await owner.setStatusAccess(agentID: "coach", allowed: true, now: now)
-    #expect(f.router.canReadChangeStatus(agentID: "coach", now: now))
-    #expect(!f.router.canReadChangeStatus(agentID: "coach", now: now.addingTimeInterval(-1)))
-    #expect(!f.router.canReadChangeStatus(agentID: "coach", now: now.addingTimeInterval(86400)))
-    #expect(!f.router.canReadChangeStatus(agentID: "other", now: now))
-    #expect(try f.router.trainingCalendar().revision == 0)
-    #expect(try f.router.trainingCalendar().grant == nil)
-    await #expect(throws: TrainingError.self) { try await other.setStatusAccess(agentID: "other", allowed: true) }
-    await #expect(throws: TrainingError.self) { try await owner.setStatusAccess(agentID: "bad id", allowed: true) }
-
-    try await owner.setStatusAccess(agentID: "other", allowed: true, now: now)
-    try await owner.setStatusAccess(agentID: "coach", allowed: false, now: now)
-    #expect(!f.router.canReadChangeStatus(agentID: "coach", now: now))
-    #expect(f.router.canReadChangeStatus(agentID: "other", now: now))
-    _ = try f.router.updateConfig(.init(ballastMCPScope: false))
-    #expect(!f.router.canReadChangeStatus(agentID: "other", now: now))
-    await #expect(throws: TrainingError.self) { try await owner.setStatusAccess(agentID: "coach", allowed: true) }
-    _ = try f.router.updateConfig(.init(ballastMCPScope: true))
-    try await other.claimCalendar()
-    #expect(!f.router.canReadChangeStatus(agentID: "other", now: now))
-}
-
-@Test func remoteStatusRequiresReadableSyncedState() async throws {
-    let f = Fixture()
-    defer { f.cleanup() }
-    let owner = WorkoutInboxProcessor(store: f.store, scheduler: Watch(), deviceID: UUID())
-    try await owner.setStatusAccess(agentID: "reader", allowed: true)
-    #expect(f.router.canReadChangeStatus(agentID: "reader"))
-    #expect(!f.router.canReadChangeStatus(agentID: "Reader"))
-    for path in ["config/ballast-config.json", "training/calendar.json"] {
-        let file = f.dir.appendingPathComponent(path)
-        let data = try Data(contentsOf: file)
-        try FileManager.default.removeItem(at: file)
-        #expect(!f.router.canReadChangeStatus(agentID: "reader"))
-        try Data("{".utf8).write(to: file)
-        #expect(!f.router.canReadChangeStatus(agentID: "reader"))
-        try data.write(to: file)
-        #expect(f.router.canReadChangeStatus(agentID: "reader"))
-    }
 }

@@ -1,10 +1,9 @@
 // WorkoutStorageAndMuscleTests — Verifies HealthKit deletion sync, device-local Health cache isolation,
 // generic multi-sport workout supplements, and muscle-group fractional volume calculations.
-// INVARIANT: Apple Health stays source of truth; Health samples never enter iCloud unless explicitly bridged.
+// INVARIANT: Apple Health stays source of truth; Health snapshots stay off iCloud even with MCP enabled.
 // WHY: Proves deletion propagation, §5.1.3 storage boundaries, and derived strength math against real files.
 
 import Foundation
-import Synchronization
 import Testing
 @testable import BulkheadHealth
 
@@ -145,7 +144,7 @@ private actor SpyWebhookTransport: WebhookTransport {
         try? FileManager.default.removeItem(at: local)
     }
 
-    let store = CoordinatedContainerFileStore(rootURL: icloud, healthCacheURL: local, mirrorHealthToContainer: { false })
+    let store = CoordinatedContainerFileStore(rootURL: icloud, healthCacheURL: local)
     let anchors = InMemoryAnchorStore()
     let router = BallastCommandRouter(store: store)
     let spy = SpyWebhookTransport()
@@ -205,7 +204,7 @@ private actor SpyWebhookTransport: WebhookTransport {
     try legacyWriter.saveDailySummary(DailyHealthSummary(day: "2026-12-10", recovery: .init(hrvSDNNMs: 62)))
 
     // Upgrade to v0.8 split store with Mac bridge OFF (default).
-    let upgraded = CoordinatedContainerFileStore(rootURL: icloud, healthCacheURL: local, mirrorHealthToContainer: { false })
+    let upgraded = CoordinatedContainerFileStore(rootURL: icloud, healthCacheURL: local)
     try upgraded.migrateLegacyHealthCacheIfNeeded()
 
     // Local device cache now holds all migrated records; iCloud holds ZERO Health files!
@@ -216,7 +215,7 @@ private actor SpyWebhookTransport: WebhookTransport {
 }
 #endif
 
-@Test func separateHealthCacheKeepsAppleHealthOutOfICloudUntilExplicitlyBridged() throws {
+@Test func separateHealthCacheKeepsAppleHealthOutOfICloudEvenWithMCPEnabled() throws {
     let icloud = FileManager.default.temporaryDirectory.appendingPathComponent("ballast-ic-\(UUID().uuidString)")
     let local = FileManager.default.temporaryDirectory.appendingPathComponent("ballast-lc-\(UUID().uuidString)")
     defer {
@@ -224,12 +223,8 @@ private actor SpyWebhookTransport: WebhookTransport {
         try? FileManager.default.removeItem(at: local)
     }
 
-    let mirrorFlag = Mutex(false)
-    let store = CoordinatedContainerFileStore(
-        rootURL: icloud,
-        healthCacheURL: local,
-        mirrorHealthToContainer: { mirrorFlag.withLock { $0 } }
-    )
+    let store = CoordinatedContainerFileStore(rootURL: icloud, healthCacheURL: local)
+    try store.saveConfig(.init(scopes: .init(ballastMCP: true, macHealthBridge: true)))
     let now = Date()
     let workoutID = UUID()
     let workout = WorkoutDeltaRecord(
@@ -255,20 +250,11 @@ private actor SpyWebhookTransport: WebhookTransport {
     #expect(try store.loadWorkouts(since: nil, activityType: nil, limit: nil).count == 1)
     #expect(try store.loadDailySummaries(days: nil, exactDay: nil).count == 1)
 
-    // Opt-in Mac bridge mirrors cleanly to iCloud.
-    mirrorFlag.withLock { $0 = true }
-    try store.mirrorHealthCacheToContainer()
-    #expect(try icloudReader.loadWorkouts(since: nil, activityType: nil, limit: nil).count == 1)
-    #expect(try icloudReader.loadDailySummaries(days: nil, exactDay: nil).count == 1)
-
-    // Deleting a workout removes it from BOTH local cache and iCloud mirror.
     let deleted = try store.deleteWorkouts(matchingIDs: [workoutID])
     #expect(deleted == [workoutID])
     #expect(try store.loadWorkouts(since: nil, activityType: nil, limit: nil).isEmpty)
     #expect(try icloudReader.loadWorkouts(since: nil, activityType: nil, limit: nil).isEmpty)
 
-    // Disabling Mac bridge purges all remaining mirrored Health data from iCloud while keeping local intact!
-    mirrorFlag.withLock { $0 = false }
     try store.purgeMirroredHealthCache()
     #expect(try icloudReader.loadDailySummaries(days: nil, exactDay: nil).isEmpty)
     #expect(try icloudReader.loadBodyTrends() == nil)
@@ -347,7 +333,7 @@ private actor SpyWebhookTransport: WebhookTransport {
     let slot = TrainingSlot(day: "2026-12-10", title: "Push", activity: "strength_training", exercises: [bench])
     var calendar = TrainingCalendar()
     calendar.entries = [.init(slot: slot)]
-    let now = Date()
+    let now = try #require(BulkheadHealthCodec.date(fromDayString: "2026-12-11"))
     try calendar.performLift(.init(sessionID: slot.id, revision: 0, action: .start), now: now)
     // Record warmup (must NOT count toward volume!)
     let warmupTarget = try #require(calendar.entries[0].lift?.next)
@@ -365,6 +351,9 @@ private actor SpyWebhookTransport: WebhookTransport {
     try calendar.performLift(.init(sessionID: slot.id, revision: calendar.revision, action: .skipSet(set3.id)), now: now)
 
     let report = MuscleVolumeEngine.weeklyVolume(calendar: calendar, fromDay: "2026-12-07", throughDay: "2026-12-13")
+    let history = PerformedStrength(calendar: calendar, fromDay: "2026-12-07", throughDay: "2026-12-13")
+    #expect(history.days["2026-12-11"]?.sets == 2)
+    #expect(history.days[slot.day] == nil)
     #expect(report.totalPlannedSets == 3)
     #expect(report.totalPerformedSets == 2)
     let chest = try #require(report.performed.first { $0.muscle == .chest })

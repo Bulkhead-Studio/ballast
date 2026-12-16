@@ -153,7 +153,7 @@ import Foundation
     var new = slot
     new.id = UUID()
     #expect(throws: TrainingError.self) {
-        try calendar.applying(.init(id: UUID(), baseRevision: 0, actions: [.put(new)]), agentID: "coach", now: Date())
+        try calendar.applying(.init(id: UUID(), baseRevision: 0, actions: [.put(new)]), agentID: nil, now: Date())
     }
 }
 

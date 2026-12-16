@@ -14,6 +14,33 @@ public struct VitalsBaseline: Codable, Equatable, Sendable, Identifiable {
     public let median: Double?
 }
 
+extension BallastCommandRouter {
+    /// A reference for the selected day, never including that day or any later reading.
+    /// Use the same disjoint HRV sources and optional outlier exclusions as recovery.
+    public func vitalsBaselines(before day: String) throws -> [VitalsBaseline] {
+        guard BulkheadHealthCodec.isValidDayString(day) else { throw BallastCommandError.invalidDay(day) }
+        let history = try store.loadDailySummaries(days: 82, throughDay: day).filter { $0.day < day }
+        let prior = history.prefix(60)
+        func baseline(_ name: String, _ values: [Double]) -> VitalsBaseline? {
+            guard let reference = RobustBaseline.compute(metric: name, values: values, minSigmaFloor: 0) else { return nil }
+            return VitalsBaseline(metric: name, sampleCount: reference.sampleCount, withheldCount: 0, median: reference.median)
+        }
+        var details: [VitalsBaseline]
+        if try getConfig().vitalsOutlierDiscovery {
+            details = BallastVitalsTrendEngine(ending: day, includingEndDay: false, ascending: history.reversed())?
+                .calibration().details ?? []
+        } else {
+            details = NightlyVital.allCases.compactMap { metric in
+                baseline(metric.rawValue, prior.compactMap { metric.value($0.recovery) })
+            }
+        }
+        if let sleep = baseline("sleep_hours", prior.compactMap({ $0.sleep?.totalHours })) {
+            details.append(sleep)
+        }
+        return details
+    }
+}
+
 public struct VitalsTrendReport: Codable, Equatable, Sendable {
     public let throughDay: String
     public let series: [VitalsTrendSeries]

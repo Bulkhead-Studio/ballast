@@ -46,8 +46,8 @@ private struct DelegatedTraining {
     let owner = f.phone()
     try await owner.setAgentGrant(agentID: "coach", grant: f.draft)
     let grant = try #require(f.router.agentGrant(agentID: "coach"))
-    let slot = TrainingSlot(programID: f.program.id, day: f.program.startDay, timeZone: "UTC", title: "Lift",
-                            activity: "strength_training", exercises: [StrengthExercise(name: "Row")])
+    let slot = TrainingSlot(programID: f.program.id, day: f.program.startDay, time: "08:00", timeZone: "UTC",
+                            title: "Tempo", goal: .init(goalKind: .timeSeconds, goalValue: 1200))
     var second = slot
     second.id = UUID()
     let create = TrainingBatch(id: UUID(), baseRevision: 0, actions: [.program(f.program), .put(slot), .put(second)])
@@ -88,9 +88,9 @@ private struct DelegatedTraining {
     try await owner.setAgentGrant(agentID: "coach", grant: f.draft)
     let replacement = try #require(f.router.agentGrant(agentID: "coach"))
     #expect(replacement.id != original.id)
-    #expect(try f.router.trainingRequests().count == 1)
+    #expect(try f.router.trainingRequests().isEmpty)
     #expect(try f.router.trainingCalendar().revision == 0)
-    #expect(try f.router.trainingPreview(batch, agentID: "coach").requiresApproval)
+    #expect(throws: TrainingError.self) { try f.router.trainingPreview(batch, agentID: "coach") }
     #expect(try f.router.trainingPreview(batch, agentID: "coach", grantID: replacement.id).digest != old.digest)
     await #expect(throws: TrainingError.self) {
         try await f.router.submitTraining(batch, digest: old.digest, agentID: "coach", grantID: replacement.id)
@@ -108,14 +108,11 @@ private struct DelegatedTraining {
     let owner = f.phone(), other = f.phone()
     let expiry = Date.now.addingTimeInterval(300)
     let draft = AgentGrant(agentID: "coach", capabilities: f.draft.capabilities, expiresAt: expiry)
-    try await owner.setStatusAccess(agentID: "coach", allowed: true)
     try await owner.setAgentGrant(agentID: "coach", grant: draft)
-    #expect(!f.router.canReadChangeStatus(agentID: "coach"))
     let grant = try #require(f.router.agentGrant(agentID: "coach"))
     #expect(f.router.agentGrant(agentID: "Coach") == nil)
     #expect(f.router.agentGrant(agentID: "coach", now: expiry) == nil)
     await #expect(throws: TrainingError.self) { try await other.setAgentGrant(agentID: "coach", grant: nil) }
-    await #expect(throws: TrainingError.self) { try await owner.setStatusAccess(agentID: "coach", allowed: true) }
     let batch = f.create
     try await f.queue(batch, as: grant)
     _ = try await owner.processInbox(now: expiry)
@@ -153,22 +150,223 @@ private struct DelegatedTraining {
     #expect(try f.router.trainingCalendar().receipts.first?.status == "rejected")
 }
 
-@Test func newPermissionsReplaceProgrammeAccessWithoutPromotingPendingProposals() async throws {
+@Test func legacyProposalsAndMixedBatchesAreRejectedBeforeReviewOrCommit() async throws {
     let f = DelegatedTraining()
     defer { f.cleanup() }
     let phone = f.phone()
     try await phone.save([.program(f.program)], baseRevision: 0)
     let old = TrainingGrant(agentID: "coach", programID: f.program.id, throughDay: "2027-03-20", actions: ["put"])
-    try await phone.setGrant(old)
-    let batch = TrainingBatch(id: UUID(), baseRevision: 1, actions: [.program(f.program)])
-    let preview = try f.router.trainingPreview(batch, agentID: "coach")
-    #expect(preview.requiresApproval)
-    _ = try await f.router.submitTraining(batch, digest: preview.digest, agentID: "coach")
-    try await phone.setAgentGrant(agentID: "coach", grant: f.draft)
+    var legacy = try f.router.trainingCalendar()
+    legacy.grant = old
+    legacy.statusAccessGrantedAt = ["coach": .now]
+    try f.router.persist(legacy)
+    _ = try f.router.updateConfig(.init(ballastMCPScope: true))
+    #expect(f.router.agentGrant(agentID: "coach") == nil)
+    #expect(throws: TrainingError.self) { try f.router.trainingReceipt(id: UUID(), agentID: "coach") }
+    let run = TrainingSlot(day: f.program.startDay, time: "08:00", timeZone: "UTC", title: "Tempo",
+                           goal: .init(goalKind: .timeSeconds, goalValue: 1200))
+    let lift = TrainingSlot(day: f.program.startDay, timeZone: "UTC", title: "Lift",
+                            activity: "strength_training", exercises: [.init(name: "Row")])
+    let unbound = TrainingBatch(id: UUID(), baseRevision: 1, actions: [.put(run)])
+    #expect(throws: TrainingError.self) { try f.router.trainingPreview(unbound, agentID: "coach") }
+    let issued = try await phone.setAgentGrant(agentID: "coach", grant: f.draft)
+    let grant = try #require(issued)
+    _ = try f.router.updateConfig(.init(requireAgentApprovalScope: true))
+    let mixed = TrainingBatch(id: UUID(), baseRevision: 1, actions: [.put(run), .put(lift)])
+    for (batch, id) in [(unbound, nil as UUID?), (mixed, grant.id)] {
+        let digest = try batch.digest(agentID: "coach", grantID: id)
+        let request = TrainingRequest(batch: batch, agentID: "coach", digest: digest, submittedAt: .now, grantID: id)
+        let url = f.directory.appendingPathComponent("training/requests/\(batch.id.uuidString.lowercased()).json")
+        try f.store.writeJSON(request, to: url, immutable: true)
+        #expect(throws: TrainingError.self) { try f.router.trainingPreview(batch, agentID: "coach", grantID: id) }
+    }
+    #expect(try f.router.trainingReviewMailbox().requests.isEmpty)
     _ = try await phone.processInbox()
-    #expect(try f.router.trainingCalendar().grant == nil)
-    #expect(try f.router.trainingReceipt(id: batch.id, agentID: "coach")?.status == "queued")
-    await #expect(throws: TrainingError.self) { try await phone.setGrant(old) }
-    try await phone.setAgentGrant(agentID: "coach", grant: nil)
-    #expect(try f.router.trainingCalendar().grant == nil)
+    let saved = try f.router.trainingCalendar()
+    #expect(saved.grant == nil && saved.entries.isEmpty && saved.revision == 1)
+    #expect(Set(saved.receipts.filter { $0.status == "rejected" }.map(\.id)) == [mixed.id, unbound.id])
+}
+
+@Test func oldFeatureChoicesStillRestrictBroaderSavedGrants() async throws {
+    let f = DelegatedTraining()
+    defer { f.cleanup() }
+    let phone = f.phone()
+    let draft = AgentGrant(agentID: "coach", capabilities: AgentCapability.bridge)
+    try await phone.setAgentGrant(agentID: "coach", grant: draft)
+    _ = try f.router.updateConfig(.init(openMCPAccessScope: true, features: .init(recovery: false, running: false)))
+    let grant = try #require(f.router.agentGrant(agentID: "coach"))
+    #expect(grant.capabilities == [.privateAccess, .settingsRead, .workoutsRead, .sync])
+    #expect(f.router.agentGrant(agentID: "stranger") == nil)
+    #expect(throws: TrainingError.self) { try f.router.trainingPreview(f.create, agentID: "coach", grantID: grant.id) }
+}
+
+@Test func phoneMigrationPreservesExplicitIDsAndNeverExpandsPausedGrants() async throws {
+    let f = DelegatedTraining()
+    defer { f.cleanup() }
+    let owner = f.phone()
+    try await owner.claimCalendar()
+    let now = Date(timeIntervalSince1970: 1_800_000_000)
+    let expiry = now.addingTimeInterval(3600)
+    let old = AgentGrant(agentID: "coach", capabilities: Set(AgentCapability.allCases), expiresAt: expiry)
+    let expired = AgentGrant(agentID: "expired", capabilities: [.trainingRead], expiresAt: now)
+    let embedded = AgentGrant(agentID: AgentGrant.builtInID, capabilities: [.trainingRead])
+    let meals = AgentGrant(agentID: "meals", capabilities: [.nutritionRead, .privateAccess])
+    var calendar = try f.router.trainingCalendar()
+    calendar.agentGrants = [old.agentID: old, expired.agentID: expired, meals.agentID: meals, embedded.agentID: embedded]
+    try f.router.persist(calendar)
+    _ = try f.router.updateConfig(.init(ballastMCPScope: true, features: .init(strength: false, nutrition: .off)))
+    _ = try f.router.recordAction(.refresh, grant: old, now: now)
+    _ = try f.router.updateConfig(.init(ballastMCPScope: false))
+    await #expect(throws: TrainingError.self) { try await f.phone().prepareBridgeGrants(now: now) }
+    #expect(try f.router.trainingCalendar() == calendar)
+    try await owner.prepareBridgeGrants(now: now)
+    let prepared = try f.router.trainingCalendar()
+    #expect(prepared.ownerID == calendar.ownerID && prepared.revision == calendar.revision)
+    #expect(prepared.agentGrants?.count == 1)
+    #expect(f.router.agentGrant(agentID: "coach", now: now) == nil)
+    try await owner.prepareBridgeGrants(now: now)
+    #expect(try f.router.trainingCalendar() == prepared)
+    _ = try f.router.updateConfig(.init(ballastMCPScope: true, features: .bridge))
+    let retained = try #require(f.router.agentGrant(agentID: "coach", now: now))
+    #expect(retained.id == old.id && retained.expiresAt == expiry)
+    #expect(retained.capabilities == AgentCapability.bridge.subtracting([.nutritionRead, .workoutsRead]))
+    #expect(try f.router.recentActivity(for: retained).map(\.action) == [.refresh])
+    #expect(f.router.agentGrant(agentID: "coach", now: expiry) == nil)
+    // The Mac can see the new config before the narrowed calendar has arrived.
+    try f.router.persist(calendar)
+    #expect(f.router.agentGrant(agentID: "coach", now: now) == nil)
+}
+
+@Test func migratedAllSportReadersKeepRecordedStrengthWithoutGettingDietaryTotals() async throws {
+    let f = DelegatedTraining()
+    defer { f.cleanup() }
+    let phone = f.phone()
+    _ = try f.router.updateConfig(.init(ballastMCPScope: true, features: .init(nutrition: .off)))
+    try await phone.setAgentGrant(agentID: "coach", grant: .init(agentID: "coach", capabilities: [.workoutsRead, .nutritionRead]))
+    try await phone.prepareBridgeGrants()
+    _ = try f.router.updateConfig(.init(features: .bridge))
+    #expect(f.router.agentGrant(agentID: "coach")?.capabilities == [.workoutsRead])
+}
+
+@Test func lateCalendarRecoversOnlyTheOriginalGrantAndCannotReplayARevocation() async throws {
+    let f = DelegatedTraining()
+    defer { f.cleanup() }
+    let owner = UUID()
+    let phone = WorkoutInboxProcessor(store: f.store, scheduler: OfflineScheduler(), deviceID: owner)
+    _ = try f.router.updateConfig(.init(ballastMCPScope: true, features: .init(strength: false)))
+    try await phone.prepareBridgeGrants()
+    _ = try f.router.updateConfig(.init(features: .bridge))
+    _ = try f.router.updateConfig(.init(features: .bridge, sleepGoalHours: 8))
+    let old = AgentGrant(agentID: "coach", capabilities: Set(AgentCapability.allCases))
+    var late = TrainingCalendar()
+    late.ownerID = owner
+    late.agentGrants = [old.agentID: old]
+    try f.router.persist(late)
+    #expect(f.router.agentGrant(agentID: old.agentID) == nil)
+    try await phone.prepareBridgeGrants()
+    let retained = try #require(f.router.agentGrant(agentID: old.agentID))
+    #expect(retained.id == old.id)
+    #expect(retained.capabilities == AgentCapability.bridge.subtracting([.nutritionRead, .workoutsRead]))
+    let updated = try await phone.setAgentGrant(agentID: old.agentID, grant: .init(
+        agentID: old.agentID, capabilities: [.nutritionRead, .workoutsRead]))
+    try await phone.prepareBridgeGrants()
+    #expect(f.router.agentGrant(agentID: old.agentID) == updated)
+    try await phone.setAgentGrant(agentID: old.agentID, grant: nil)
+    try f.router.persist(late)
+    try await phone.prepareBridgeGrants()
+    #expect(f.router.agentGrant(agentID: old.agentID) == nil)
+}
+
+@Test func backgroundProcessingMigratesALateCalendarBeforeDecidingAQueuedRequest() async throws {
+    let f = DelegatedTraining()
+    defer { f.cleanup() }
+    let owner = UUID()
+    let phone = WorkoutInboxProcessor(store: f.store, scheduler: OfflineScheduler(), deviceID: owner)
+    _ = try f.router.updateConfig(.init(ballastMCPScope: true, features: .init(strength: false)))
+    var late = TrainingCalendar()
+    late.ownerID = owner
+    late.agentGrants = [f.draft.agentID: f.draft]
+    try f.router.persist(late)
+    let batch = f.create
+    try await f.queue(batch, as: f.draft)
+    _ = try f.router.updateConfig(.init(features: .bridge))
+    _ = try await phone.processInbox()
+    let calendar = try f.router.trainingCalendar()
+    #expect(calendar.receipts.first { $0.id == batch.id }?.status == "accepted")
+    #expect(calendar.programs == [f.program])
+}
+
+@Test func missingPriorSourcesNeverImplyHealthAccessOrRestrictNewGrants() async throws {
+    let f = DelegatedTraining()
+    defer { f.cleanup() }
+    let owner = UUID()
+    let phone = WorkoutInboxProcessor(store: f.store, scheduler: OfflineScheduler(), deviceID: owner)
+    _ = try f.router.updateConfig(.init(ballastMCPScope: true, features: .bridge))
+    let old = AgentGrant(agentID: "old", capabilities: AgentCapability.bridge)
+    var new = AgentGrant(agentID: "new", capabilities: [.workoutsRead, .nutritionRead])
+    new.bridgePrepared = true
+    var calendar = TrainingCalendar()
+    calendar.ownerID = owner
+    calendar.agentGrants = [old.agentID: old, new.agentID: new]
+    try f.router.persist(calendar)
+    try await phone.prepareBridgeGrants()
+    #expect(f.router.agentGrant(agentID: old.agentID)?.capabilities == [.settingsRead, .privateAccess])
+    #expect(f.router.agentGrant(agentID: new.agentID) == new)
+    let first = try f.router.calendarData()
+    let config = try f.router.getConfig()
+    try await phone.prepareBridgeGrants(now: .now.addingTimeInterval(120))
+    #expect(try f.router.calendarData() == first)
+    #expect(try f.router.getConfig() == config)
+}
+
+@Test func watchDeliveryKeepsThePriorOptOutUntilExplicitlyChanged() throws {
+    let f = DelegatedTraining()
+    defer { f.cleanup() }
+    _ = try f.router.updateConfig(.init(features: .init(running: false)))
+    _ = try f.router.updateConfig(.init(features: .bridge))
+    #expect(try f.router.getConfig().watchDeliveryEnabled == false)
+    _ = try f.router.updateConfig(.init(watchDeliveryEnabled: true))
+    _ = try f.router.updateConfig(.init(features: .bridge))
+    #expect(try f.router.getConfig().watchDeliveryEnabled == true)
+    let fresh = BallastConfig()
+    #expect(fresh.applying(.init(features: .bridge)).watchDeliveryEnabled == nil)
+    let runner = fresh.applying(.init(features: .init(running: true)))
+    #expect(runner.applying(.init(features: .bridge)).watchDeliveryEnabled == nil)
+}
+
+@Test func anOwnedCalendarWithNoGrantsCannotBeReplacedByOlderPermissions() async throws {
+    let f = DelegatedTraining()
+    defer { f.cleanup() }
+    let phone = f.phone()
+    _ = try f.router.updateConfig(.init(ballastMCPScope: true, features: .init()))
+    try await phone.claimCalendar()
+    try await phone.prepareBridgeGrants()
+    _ = try f.router.updateConfig(.init(features: .bridge))
+    var stale = try f.router.trainingCalendar()
+    stale.agentGrants = [f.draft.agentID: f.draft]
+    try f.router.persist(stale)
+    try await phone.prepareBridgeGrants()
+    #expect(f.router.agentGrant(agentID: f.draft.agentID) == nil)
+}
+
+@Test func freshGrantChangesAndTransferClosePendingMigrationBeforeLegacyArrival() async throws {
+    for transfer in [false, true] {
+        let f = DelegatedTraining()
+        defer { f.cleanup() }
+        let phone = f.phone()
+        _ = try f.router.updateConfig(.init(ballastMCPScope: true, features: .init()))
+        try await phone.prepareBridgeGrants()
+        _ = try f.router.updateConfig(.init(features: .bridge))
+        if transfer {
+            try await phone.claimCalendar()
+        } else {
+            try await phone.setAgentGrant(agentID: f.draft.agentID, grant: f.draft)
+            try await phone.setAgentGrant(agentID: f.draft.agentID, grant: nil)
+        }
+        var stale = try f.router.trainingCalendar()
+        stale.agentGrants = [f.draft.agentID: f.draft]
+        try f.router.persist(stale)
+        _ = try await phone.processInbox()
+        #expect(f.router.agentGrant(agentID: f.draft.agentID) == nil)
+    }
 }

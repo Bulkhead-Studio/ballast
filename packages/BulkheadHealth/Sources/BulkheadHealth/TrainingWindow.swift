@@ -44,8 +44,9 @@ struct TrainingWindow {
     let router: BallastCommandRouter
     let scheduler: any WatchWorkoutScheduling
 
-    func reconcile(_ original: TrainingCalendar, access: WatchSchedulerAuthState,
+    func reconcile(_ original: TrainingCalendar, snapshot: Data?, access: WatchSchedulerAuthState,
                    rows: [ScheduledWatchPlanSummary], now: Date, runningEnabled: Bool) async throws -> InboxSyncReport {
+        var snapshot = snapshot
         if !scheduler.isSupported() {
             var calendar = original
             calendar.authorization = WatchSchedulerAuthState.unsupported.rawValue
@@ -83,14 +84,14 @@ struct TrainingWindow {
                 }
                 if calendar != original || !removed.isEmpty {
                     calendar.lastReconciledAt = now
-                    try router.persist(calendar)
+                    try router.persist(calendar, replacingData: snapshot)
                 }
                 return InboxSyncReport(scheduledIDs: [], cancelledIDs: Array(gone), failedIDs: failures)
             }
             if !original.submitted.isEmpty {
                 calendar.submitted = [:]
             }
-            if calendar != original { try router.persist(calendar) }
+            if calendar != original { try router.persist(calendar, replacingData: snapshot) }
             return InboxSyncReport()
         }
 
@@ -113,7 +114,7 @@ struct TrainingWindow {
             }
         }
         guard access == .authorized else {
-            if calendar != original { try router.persist(calendar) }
+            if calendar != original { try router.persist(calendar, replacingData: snapshot) }
             return InboxSyncReport()
         }
         let targets = desired.values.sorted { ($0.scheduledFor, $0.id.uuidString) < ($1.scheduledFor, $1.id.uuidString) }
@@ -146,7 +147,9 @@ struct TrainingWindow {
         let toAdd = targets.filter { !remaining.contains($0.id) && !$0.hasPassed(now) }.prefix(max(0, scheduler.capacity - current.count))
         for plan in toAdd { calendar.submitted[plan.id.uuidString] = plan }
         // Retain the exact parameters across process death, including same-minute prescription edits.
-        if calendar.submitted != original.submitted { try router.persist(calendar) }
+        if calendar.submitted != original.submitted {
+            snapshot = try router.persist(calendar, replacingData: snapshot)
+        }
         var attempted = Set<UUID>()
         for plan in toAdd {
             try Task.checkCancellation()
@@ -178,13 +181,13 @@ struct TrainingWindow {
         if calendar != original || !attempted.isEmpty || !removed.isEmpty ||
             now.timeIntervalSince(calendar.lastReconciledAt ?? .distantPast) >= 900 {
             calendar.lastReconciledAt = now
-            try router.persist(calendar)
+            try router.persist(calendar, replacingData: snapshot)
         }
         return InboxSyncReport(scheduledIDs: confirmed, cancelledIDs: Array(gone), failedIDs: failures)
     }
 }
 
-private extension ScheduledWatchPlanSummary {
+public extension ScheduledWatchPlanSummary {
     func matches(_ target: PlannedWatchWorkout) -> Bool {
         guard !isComplete, id == target.id, let scheduledDate,
               Calendar.current.isDate(scheduledDate, equalTo: target.scheduledFor, toGranularity: .minute) else { return false }

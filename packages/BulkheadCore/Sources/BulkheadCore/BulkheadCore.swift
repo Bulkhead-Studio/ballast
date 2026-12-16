@@ -1,15 +1,17 @@
 // BulkheadCore — Shared zero-dependency primitives (identifiers, Keychain, container paths).
 // INVARIANT: Strictly local, Sendable, zero network calls, zero third-party dependencies.
-// WHY: Shared across Ballast, its extensions, and ballast-mcp without cross-repo tag churn.
+// WHY: Shared across Ballast, Gram, Tare and ballast-mcp without cross-repo tag churn.
 
 import Foundation
 
 public enum BulkheadVessel: String, CaseIterable, Codable, Sendable {
-    case ballast
+    case ballast, gram, tare
 
     public var displayName: String {
         switch self {
         case .ballast: "Ballast"
+        case .gram: "Gram"
+        case .tare: "Tare"
         }
     }
 }

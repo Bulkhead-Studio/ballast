@@ -162,7 +162,7 @@ private final class LookbackSpyHealthDataSource: HealthKitDataSource, @unchecked
 }
 #endif
 
-// MARK: - Recovery, Cycle-Aware Health Monitor, Strain, Energy Bank, Healthspan & Journal Tests
+// MARK: - Recovery, Cycle-Aware Health Monitor, Strain, Energy Bank & Journal Tests
 
 private func buildBaselineHistory(
     days: Int,
@@ -274,7 +274,7 @@ private func buildBaselineHistory(
     #expect(peakCockpit.strain.whoopScale >= 10.0)
     #expect(peakCockpit.energyBank.currentLevel < peakCockpit.energyBank.morningStartLevel)
     #expect(peakCockpit.personalRecords.contains { $0.category == "fastest_10k_pace" })
-    #expect(peakCockpit.healthspan != nil)
+    #expect(!String(decoding: try JSONEncoder().encode(peakCockpit), as: UTF8.self).contains("paceIndex"))
 
     // 2. Luteal cycle shift (+0.50°C wrist temp + slight RHR rise) -> cycleExpected, NOT false illness alert!
     let lutealDay = DailyHealthSummary(
@@ -400,8 +400,8 @@ private func buildBaselineHistory(
     let updated = try router.updateConfig(BallastConfigPatch(sleepGoalHours: 8))
     #expect(!updated.scopes.journal)
     let points = PlannedGramMeal(id: id, dateString: "2026-12-09", proteinPoints: 1, label: "Lunch")
-    _ = try router.logGramMeal(points)
-    #expect(try router.listGramMeals() == [points])
+    try router.store.saveGramMeal(points)
+    #expect(try router.store.loadGramMeals(status: nil) == [points])
     let status = try router.syncStatus()
     #expect(status.config.sleepGoalHours == 8)
     #expect(status.pendingGramMealsOnDisk == 1)
@@ -579,8 +579,7 @@ private func buildBaselineHistory(
     let cockpit = engine.evaluateCockpit(
         targetDay: "2026-12-28",
         dailySummaries: history,
-        workouts: workouts,
-        includeHealthspan: false
+        workouts: workouts
     )
 
     let acwr = try #require(cockpit.strain.acwr)
@@ -606,8 +605,7 @@ private func buildBaselineHistory(
     try store.saveSyncStatus(SyncStatusRecord(
         lastSuccessAt: now,
         earliestAuthorizedSampleDate: now.addingTimeInterval(-10 * 86400),
-        limitedAccessTruncatedDays: 10,
-        watchConfiguredMaxHeartRateBPM: 186
+        limitedAccessTruncatedDays: 10
     ))
     try store.saveMedicationsSnapshot(MedicationsSnapshot(
         updatedAt: now,
@@ -743,4 +741,17 @@ private func buildBaselineHistory(
     #expect(narrowedPoint.bedtimeMinutesFromMidnight == -45.0)
     #expect(narrowedPoint.weightKg == nil)
     #expect(narrowedPoint.energyKcal == nil)
+}
+
+@Test func oldZoneCeilingIsIgnoredAndExplicitSettingsSurviveUpgrade() throws {
+    let stale = Data(#"{"watchConfiguredMaxHeartRateBPM":171,"limitedAccessTruncatedDays":12}"#.utf8)
+    let status = try JSONDecoder().decode(SyncStatusRecord.self, from: stale)
+    #expect(status.limitedAccessTruncatedDays == 12)
+    let encoded = try JSONEncoder().encode(status)
+    #expect(!String(decoding: encoded, as: UTF8.self).contains("watchConfiguredMaxHeartRateBPM"))
+    let configured = BallastConfig(sleepGoalHours: 8.25, maxHeartRateBPM: 183)
+    let updated = try JSONDecoder().decode(BallastConfig.self, from: JSONEncoder().encode(configured))
+    #expect(updated.maxHeartRateBPM == 183)
+    let reset = updated.applying(.init(resetMaxHeartRate: true))
+    #expect(reset.maxHeartRateBPM == nil && reset.sleepGoalHours == 8.25)
 }

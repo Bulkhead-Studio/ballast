@@ -12,11 +12,12 @@ private let versionField = "io.modelcontextprotocol/protocolVersion"
 private let capabilitiesField = "io.modelcontextprotocol/clientCapabilities"
 
 private func message(_ method: String, version: String = version, includeCapabilities: Bool = true,
-                     name: String? = nil) throws -> Data {
+                     name: String? = nil, arguments: ToolFields? = nil) throws -> Data {
     var meta: [String: JSONValue] = [versionField: .string(version)]
     if includeCapabilities { meta[capabilitiesField] = .object([:]) }
     var params: [String: JSONValue] = ["_meta": .object(meta)]
     if let name { params["name"] = .string(name) }
+    if let arguments { params["arguments"] = .object(arguments) }
     return try JSONEncoder().encode(JSONValue.object([
         "jsonrpc": .string("2.0"), "id": .string("test"), "method": .string(method), "params": .object(params)
     ]))
@@ -100,24 +101,24 @@ private func message(_ method: String, version: String = version, includeCapabil
     _ = try await check(message("tools/list", version: "2099-01-01"), "Mcp-Protocol-Version: 2099-01-01\r\n" + method,
                         status: 400, code: -32022)
     _ = try await check(message("unknown"), header + "Mcp-Method: unknown\r\n", status: 404, code: -32601)
-    let call = try message("tools/call", name: "get_ballast_config")
+    let call = try message("tools/call", name: "get_sync_status", arguments: ["include_config": .bool(true)])
     let metadata = header + "Mcp-Method: tools/call\r\n"
     for invalid in ["", "Mcp-Name: get_workouts\r\n", "Mcp-Name: =?base64?!?=\r\n"] {
         _ = try await check(call, metadata + invalid, status: 400, code: -32020)
     }
-    let toolHeaders = metadata + "Mcp-Name: get_ballast_config\r\n"
+    let toolHeaders = metadata + "Mcp-Name: get_sync_status\r\n"
     _ = try await check(call, toolHeaders, status: 200, code: -32602)
     let phone = try await grantAccess(store, agentID: "test", capabilities: [.privateAccess, .settingsRead])
     let granted = try await check(list, header + method, status: 200)
     let tools = try #require(granted.result?.objectValue?["tools"]?.arrayValue)
-    #expect(tools.contains { $0.objectValue?["name"] == .string("get_ballast_config") })
-    let encoded = Data("get_ballast_config".utf8).base64EncodedString()
+    #expect(tools.map { $0.objectValue?["name"] } == [.string("get_sync_status")])
+    let encoded = Data("get_sync_status".utf8).base64EncodedString()
     for headers in [toolHeaders, metadata + "Mcp-Name: =?base64?\(encoded)?=\r\n"] {
         let response = try await check(call, headers, status: 200)
         let result = try #require(response.result?.objectValue)
         #expect(result["resultType"] == .string("complete"))
         #expect(result["isError"] == .bool(false))
-        #expect(result["structuredContent"]?.objectValue?["sleepGoalHours"] != nil)
+        #expect(result["structuredContent"]?.objectValue?["config"]?.objectValue?["sleepGoalHours"] != nil)
     }
     _ = try await phone.setAgentGrant(agentID: "test", grant: nil)
     _ = try await check(call, toolHeaders, status: 200, code: -32602)

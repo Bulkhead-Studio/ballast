@@ -65,8 +65,14 @@ extension BallastCommandRouter {
     @discardableResult
     public func recordAction(_ action: AgentActivity.Action, grant: AgentGrant,
                              id: UUID = UUID(), now: Date = Date()) throws -> AgentActivity {
+        let permission: AgentCapability
+        switch action {
+        case .programme, .schedule, .cancel: permission = .trainingWrite
+        case .refresh: permission = .sync
+        default: throw TrainingError.invalid("action", "This command has been retired.")
+        }
         guard let current = agentGrant(agentID: grant.agentID, now: now), current.id == grant.id,
-              action != .refresh || current.allows(.sync, now: now) else {
+              current.allows(permission, now: now) else {
             throw TrainingError.invalid("grant", "Agent permission changed.")
         }
         let previous = try recentActivity(for: current)
@@ -95,34 +101,11 @@ extension BallastCommandRouter {
         let calendar = try trainingCalendar()
         guard calendar.ownerID == deviceID else { return false }
         let started = try store.loadSyncStatus()?.lastSyncStartedAt ?? .distantPast
-        let explicitGrants = calendar.agentGrants ?? [:]
-        var explicitGrantIDs = Set<UUID>()
-        for (agent, grant) in explicitGrants {
-            explicitGrantIDs.insert(grant.id)
-            guard calendar.activeAgentGrant(agent, now: now)?.allows(.sync, now: now) == true,
-                  config.permitsAgent(agent), agent != AgentGrant.builtInID || grant.provider == config.aiMode,
-                  grant.limited(to: config).allows(.sync, now: now),
+        for agent in (calendar.agentGrants ?? [:]).keys {
+            guard let grant = calendar.effectiveAgentGrant(agent, config: config, now: now),
+                  grant.allows(.sync, now: now),
                   let items = try? recentActivity(for: grant) else { continue }
             if items.contains(where: { $0.action == .refresh && $0.date > started && $0.date <= now }) { return true }
-        }
-        // Under single-switch Open MCP, clients use deterministic RFC 9562 v8 synthetic grant IDs outside calendar.agentGrants.
-        if config.scopes.ballastMCP && config.scopes.openMCPAccess &&
-            AgentGrant.openMCP(agentID: "open").limited(to: config).allows(.sync, now: now) {
-            let activityDir = store.rootURL.appendingPathComponent("config/agent-activity", isDirectory: true)
-            if FileManager.default.fileExists(atPath: activityDir.path),
-               let files = try? trainingFiles.listJSONFiles(in: activityDir) {
-                let decoder = BulkheadHealthCodec.makeDecoder()
-                for targetURL in files {
-                    let stem = targetURL.deletingPathExtension().lastPathComponent
-                    guard let fileGrantID = UUID(uuidString: stem),
-                          !explicitGrantIDs.contains(fileGrantID),
-                          (fileGrantID.uuid.6 & 0xf0) == 0x80,
-                          (fileGrantID.uuid.8 & 0xc0) == 0x80 else { continue }
-                    guard let data = try? trainingFiles.readData(from: targetURL),
-                          let items = try? decoder.decode([AgentActivity].self, from: data) else { continue }
-                    if items.contains(where: { $0.action == .refresh && $0.date > started && $0.date <= now }) { return true }
-                }
-            }
         }
         return false
     }

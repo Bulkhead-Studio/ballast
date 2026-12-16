@@ -1,4 +1,4 @@
-// TrainingAccess — Apply the user's sport switches to calendar reads and edits.
+// TrainingAccess — Keep WorkoutKit scheduling separate from recorded Apple Health sports.
 // INVARIANT: Check the original and proposed occurrence, including every expanded repeat.
 // WHY: A replacement can change sport, and a queued edit can outlive either switch.
 
@@ -6,13 +6,18 @@ import Foundation
 
 extension BallastFeatures {
     public func allows(_ slot: TrainingSlot) -> Bool {
-        slot.isStrength ? strength : running
+        if self == .bridge {
+            switch HealthActivityTypeMapper.activityType(from: slot.activity) {
+            case .running, .walking, .cycling, .swimming: return true
+            default: return false
+            }
+        }
+        return slot.isStrength ? strength : running
     }
 }
 
 extension TrainingError {
     static let sportDisabled = Self(code: "disabled", field: "activity", message: "This sport is disabled in Ballast.")
-    static let strengthPrivate = Self(code: "disabled", field: "strength_scope", message: "Strength sharing is off.")
 }
 
 extension TrainingCalendar {
@@ -35,42 +40,38 @@ extension TrainingCalendar {
         }
     }
 
-    func effectiveAgentGrant(_ agentID: String, config: BallastConfig, now: Date = Date()) -> AgentGrant? {
-        guard config.permitsAgent(agentID) else { return nil }
-        // Under single-switch Open MCP, external clients use unified feature-scoped access
-        // so legacy narrow explicit grants cannot permanently lock out upgraded users.
-        if agentID != AgentGrant.builtInID,
-           Self.validAgentID(agentID),
-           config.scopes.ballastMCP,
-           config.scopes.openMCPAccess {
-            return AgentGrant.openMCP(agentID: agentID).limited(to: config)
-        }
-        if let explicit = activeAgentGrant(agentID, now: now) {
-            guard agentID != AgentGrant.builtInID || explicit.provider == config.aiMode else { return nil }
-            return explicit.limited(to: config)
-        }
-        return nil
+    public func effectiveAgentGrant(_ agentID: String, config: BallastConfig, now: Date = Date()) -> AgentGrant? {
+        guard config.permitsAgent(agentID), let grant = activeAgentGrant(agentID, now: now),
+              config.features != .bridge || grant.bridgePrepared == true else { return nil }
+        return grant.limited(to: config)
     }
 
-    func checkTrainingAccess(_ batch: TrainingBatch, config: BallastConfig, agentID: String,
+    func checkTrainingAccess(_ batch: TrainingBatch, config: BallastConfig?, agentID: String,
                              grantID: UUID?, now: Date = Date()) throws {
-        let grant = effectiveAgentGrant(agentID, config: config, now: now)
-        if agentID == AgentGrant.builtInID {
-            guard let grant, grant.id == grantID, grant.provider == config.aiMode, config.aiMode != .off else {
-                throw TrainingError.invalid("grant", "Review assistant permissions for this provider.")
-            }
+        // Reject unbound and retired in-app proposals even when an older calendar
+        // contains an automatic programme grant or a user reviews a stale proposal.
+        guard let grantID, agentID != AgentGrant.builtInID else {
+            throw TrainingError.invalid("grant", "Request a new preview with the current agent permissions.")
         }
-        let delegated = grantID == nil || (grant?.id == grantID && grant?.allows(.strengthRead, now: now) == true)
-        let features = config.features ?? BallastFeatures()
-        try checkSports(batch, for: features, sharingStrength: features.strength && config.scopes.strength && delegated)
+        let current: AgentGrant?
+        if let config {
+            current = effectiveAgentGrant(agentID, config: config, now: now)
+        } else {
+            // A local review draft works on a snapshot. Commit always rechecks the synced config.
+            current = activeAgentGrant(agentID, now: now)
+        }
+        guard let current, current.id == grantID, current.allows(.trainingRead, now: now),
+              current.allows(.trainingWrite, now: now) else {
+            throw TrainingError(code: "forbidden", field: "grant", message: "Training access changed or expired.")
+        }
+        try checkSports(batch, for: .bridge)
     }
 
-    func checkSports(_ batch: TrainingBatch, for features: BallastFeatures, sharingStrength: Bool = true) throws {
+    func checkSports(_ batch: TrainingBatch, for features: BallastFeatures) throws {
         guard features.training, features.strength || batch.customExercises == nil else {
             throw TrainingError.sportDisabled
         }
-        guard sharingStrength || batch.customExercises == nil else { throw TrainingError.strengthPrivate }
-        guard !features.strength || !features.running || !sharingStrength else { return }
+        guard !features.strength || !features.running else { return }
         let restricted = Set(entries.compactMap { features.allows($0.slot) ? nil : $0.slot.programID })
         let visible = Set(entries.compactMap { features.allows($0.slot) ? $0.slot.programID : nil })
         for action in try batch.expanded() {
@@ -86,12 +87,6 @@ extension TrainingCalendar {
             }
             // Changing programme dates can invalidate hidden sessions and disclose their names.
             if let program = action.program, restricted.contains(program.id) { throw TrainingError.sportDisabled }
-            if !sharingStrength && (action.kind == .put || action.kind == .move) {
-                let exercises = (action.slot?.exercises ?? []) + (prior?.exercises ?? [])
-                if exercises.contains(where: { $0.stationID != nil || $0.variantID.flatMap(UUID.init(uuidString:)) != nil }) {
-                    throw TrainingError.strengthPrivate
-                }
-            }
         }
     }
 }

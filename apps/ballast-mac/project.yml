@@ -1,0 +1,102 @@
+name: BallastMac
+options:
+  deploymentTarget:
+    macOS: "26.0"
+  createIntermediateGroups: true
+configFiles:
+  Debug: ../../Config/Base.xcconfig
+  Release: ../../Config/Base.xcconfig
+packages:
+  BulkheadCore:
+    path: ../../packages/BulkheadCore
+  BulkheadHealth:
+    path: ../../packages/BulkheadHealth
+  BallastMCP:
+    path: ../../tools/ballast-mcp
+settings:
+  base:
+    SWIFT_VERSION: "6.0"
+    SWIFT_STRICT_CONCURRENCY: complete
+    MARKETING_VERSION: "2.0.0"
+    CURRENT_PROJECT_VERSION: "31"
+    MACOSX_DEPLOYMENT_TARGET: "26.0"
+    GENERATE_INFOPLIST_FILE: YES
+    ENABLE_HARDENED_RUNTIME: YES
+    CODE_SIGN_IDENTITY: "Apple Development"
+targets:
+  BallastMac:
+    productName: Ballast
+    type: application
+    platform: macOS
+    sources:
+      - path: Sources
+      - path: Resources/AgentSkills
+        type: folder
+      - path: ../ballast/Sources/Views/OpenWater.swift
+      - path: ../ballast/Resources/Assets.xcassets
+      - path: ../ballast/Resources/PrivacyInfo.xcprivacy
+    dependencies:
+      - package: BulkheadHealth
+      - package: BallastMCP
+        product: BallastMCPCore
+      - target: ballast-mcp
+        embed: true
+        codeSign: true
+        copy:
+          destination: executables
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: $(BULKHEAD_BUNDLE_ID_PREFIX).ballast.mac
+        PRODUCT_NAME: Ballast
+        PRODUCT_MODULE_NAME: BallastMac
+        GENERATE_INFOPLIST_FILE: NO
+        INFOPLIST_FILE: Resources/Info.plist
+        ASSETCATALOG_COMPILER_APPICON_NAME: ""
+        COMBINE_HIDPI_IMAGES: YES
+    postBuildScripts:
+      - name: Package Ballast icon
+        path: package-icon.sh
+        inputFiles:
+          - $(SRCROOT)/../ballast/Resources/Assets.xcassets/AppIcon.appiconset/AppIcon-Light.png
+        outputFiles:
+          - $(TARGET_BUILD_DIR)/$(UNLOCALIZED_RESOURCES_FOLDER_PATH)/Ballast.icns
+          - $(DERIVED_FILE_DIR)/Ballast.iconset
+    scheme:
+      testTargets:
+        - BallastMacTests
+        - BallastMacUITests
+  ballast-mcp:
+    productName: ballast-mcp
+    type: tool
+    platform: macOS
+    sources:
+      - path: ../../tools/ballast-mcp/Sources/ballast-mcp
+    dependencies:
+      - package: BulkheadCore
+      - package: BulkheadHealth
+      - package: BallastMCP
+        product: BallastMCPCore
+    settings:
+      base:
+        PRODUCT_NAME: ballast-mcp
+        PRODUCT_BUNDLE_IDENTIFIER: $(BULKHEAD_BUNDLE_ID_PREFIX).ballast.mac.worker
+        SKIP_INSTALL: YES
+  BallastMacTests:
+    type: bundle.unit-test
+    platform: macOS
+    sources: [Tests]
+    dependencies:
+      - target: BallastMac
+      - package: BulkheadHealth
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: $(BULKHEAD_BUNDLE_ID_PREFIX).ballast.mac.tests
+  BallastMacUITests:
+    type: bundle.ui-testing
+    platform: macOS
+    sources: [UITests]
+    dependencies:
+      - target: BallastMac
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: $(BULKHEAD_BUNDLE_ID_PREFIX).ballast.mac.uitests

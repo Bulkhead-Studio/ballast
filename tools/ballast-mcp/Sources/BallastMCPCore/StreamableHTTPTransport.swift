@@ -12,7 +12,7 @@ public final class StreamableHTTPTransport: Sendable {
     private let queue = DispatchQueue(label: "studio.bulkhead.ballast-mcp.http")
     private let slots = DispatchSemaphore(value: 32)
 
-    public init(store: any HealthContainerStore, agentID: String, port: UInt16,
+    public init(store: (any HealthContainerStore)?, agentID: String, port: UInt16,
                 tokenFile: URL?, origin: String?, oauthFile: URL? = nil,
                 nudge: (any CloudKitPushCoordinating)? = nil) throws {
         endpoint = try PrivateEndpoint(store: store, agentID: agentID, tokenFile: tokenFile, origin: origin,
