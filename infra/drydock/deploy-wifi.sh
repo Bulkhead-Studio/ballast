@@ -210,17 +210,34 @@ if [[ "$BUILD_CONFIG" == "Release" ]]; then
   XCODEBUILD_EXTRA_ARGS+=(CODE_SIGN_IDENTITY="Apple Development")
 fi
 
+use_satellites() {
+  [[ "${SATELLITES_DISABLE:-0}" != "1" ]] && command -v satellites >/dev/null 2>&1
+}
+
+run_heavy_xcodebuild() {
+  if use_satellites; then
+    satellites heavy-slot -- satellites capped-run --time "${DRYDOCK_BUILD_TIMEOUT:-3600}" -- xcodebuild "$@"
+  else
+    xcodebuild "$@"
+  fi
+}
+
 cd "$REPO_ROOT/$APP_DIR"
 
+DERIVED_DATA_PATH=".build/ios"
+if use_satellites; then
+  DERIVED_DATA_PATH="$(satellites build-folder)"
+fi
+
 xcodegen generate
-xcodebuild -scheme "$SCHEME" -configuration "$BUILD_CONFIG" \
+run_heavy_xcodebuild -scheme "$SCHEME" -configuration "$BUILD_CONFIG" \
   -destination 'generic/platform=iOS' \
-  -derivedDataPath .build/ios \
+  -derivedDataPath "$DERIVED_DATA_PATH" \
   -allowProvisioningUpdates \
   ${XCODEBUILD_EXTRA_ARGS[@]+"${XCODEBUILD_EXTRA_ARGS[@]}"} \
   build
 
-APP_BUNDLE=".build/ios/Build/Products/${BUILD_CONFIG}-iphoneos/${SCHEME}.app"
+APP_BUNDLE="$DERIVED_DATA_PATH/Build/Products/${BUILD_CONFIG}-iphoneos/${SCHEME}.app"
 INFO_PLIST="$APP_BUNDLE/Info.plist"
 if [[ ! -f "$INFO_PLIST" ]]; then
   echo "drydock: built app bundle missing Info.plist: $INFO_PLIST" >&2
