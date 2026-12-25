@@ -5,9 +5,7 @@
 ## Commands
 
 ```sh
-./scripts/check-invariants.py && ./scripts/check-invariants.py --self-test
-./scripts/check-docs.sh && ./scripts/check-private.sh
-for pkg in packages/BulkheadCore packages/BulkheadUI packages/BulkheadHealth tools/ballast-mcp; do (cd "$pkg" && swift test) || exit 1; done
+./scripts/verify.sh                    # invariants, self-test, docs, private, 4 SwiftPM suites (--sim adds iOS Simulator)
 ./infra/drydock/deploy-wifi.sh apps/gram Gram --release
 ./infra/drydock/deploy-wifi.sh apps/ballast Ballast --release
 ./infra/drydock/deploy-wifi.sh apps/tare Tare --release
