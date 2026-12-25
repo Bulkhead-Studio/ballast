@@ -2,6 +2,10 @@
 
 Older pre-split decisions (2026-12-09 through 2026-12-15, through combined-app commit `dc15b1b`) are archived verbatim in [DECISIONS-ARCHIVE.md](DECISIONS-ARCHIVE.md).
 
+## 2026-12-25 · Default-on Mac login item
+
+- [LoginItem](apps/ballast-mac/Sources/LoginItem.swift) registers `SMAppService.mainApp` automatically once paired for copies installed in `/Applications` or `~/Applications`, while honoring explicit opt-out in Settings and surfacing off, `requiresApproval`, or non-Applications states across the menu bar popover, onboarding, Settings, and Connectors. Because [RippleIPC](tools/ballast-mcp/Sources/BallastMCPCore/RippleIPC.swift) intentionally fails closed with an empty tool list when the menu-bar app is closed, leaving login launch buried as an opt-in toggle silently broke scheduled agents after a Mac reboot. *Rejected:* leaving launch-at-login opt-in only, relaxing `RippleIPC` fail-closed behavior, or auto-registering ephemeral DerivedData/Downloads builds into Background Task Management.
+
 ## 2026-12-16 · Seven MCP tools
 
 - [Discovery and execution](tools/ballast-mcp/Sources/BallastMCPCore/ToolAccess.swift) share the phone’s current grant and scoped schemas. Keep recorded workouts, status and sync distinct. Consolidate [Health queries](tools/ballast-mcp/Sources/BallastMCPCore/HealthRead.swift) and [calendar reads](tools/ballast-mcp/Sources/BallastMCPCore/TrainingTools.swift) by view. Named tools per report duplicated choices and an unrestricted query language would weaken permission checks. Agents interpret the measured values and baselines.

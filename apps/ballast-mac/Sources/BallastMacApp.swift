@@ -35,6 +35,7 @@ final class BallastDelegate: NSObject, NSApplicationDelegate {
 
     func applicationDidFinishLaunching(_ notification: Notification) { model.start() }
     func applicationDidBecomeActive(_ notification: Notification) {
+        model.refreshLoginStatus()
         Task { await model.reload() }
     }
 

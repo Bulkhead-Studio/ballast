@@ -62,6 +62,16 @@ struct ConnectorView: View {
                 Button("Install Ballast skill") { Task { await model.installSkill() } }
                     .accessibilityIdentifier("ripple.skill")
             }
+            if model.status.active != nil && model.login != .enabled {
+                Button { model.enableLogin() } label: {
+                    Label(
+                        model.login == .requiresApproval ? "Allow Ballast in Login Items"
+                            : !model.loginItem.isInstalled ? "Move Ballast to Applications for login"
+                            : "Turn on Open at login",
+                        systemImage: model.login == .requiresApproval ? "exclamationmark.triangle" : "macwindow"
+                    )
+                }.accessibilityIdentifier("ripple.connectors.login")
+            }
         }
         .font(.callout).disabled(changing)
         .task { await model.scanClients() }
@@ -81,6 +91,7 @@ struct ConnectorView: View {
     }
 
     private func copyT3(_ grant: AgentGrant) {
+        model.ensureLoginForAgent()
         let request = """
         Connect the installed Ballast app to T3 Code. Check t3_mcp_servers_read first. \
         Use t3_mcp_server_update for this environment with name ballast, command \(worker.path), \
@@ -124,6 +135,7 @@ struct RunSetup: View {
               model.clients[choice.client] == .installed(choice.grant.agentID),
               model.status.grants.contains(choice.grant) else { return }
         model.after.select(choice.grant, client: choice.client, pairing: choice.pairing)
+        model.ensureLoginForAgent()
     }
 
     var body: some View {

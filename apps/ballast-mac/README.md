@@ -9,7 +9,7 @@ The wave in the menu bar runs the [MCP server](../../tools/ballast-mcp/README.md
 3. On iPhone, choose **Pair a Mac**. Confirm **Codes match** only if you see the same code. Invitations last ten minutes. When the Mac shows **iPhone paired**, add or edit a named agent on iPhone. If the first transfer needs another attempt, tap **Sync now**.
 4. Click **Agent access → Connect an agent** on Mac. Choose a client and its matching grant. Codex and Antigravity use their installed CLIs. For T3 Code, paste **Copy setup** into the agent. Restart the client to refresh its tools.
 
-A locked or unreachable iPhone can delay an update. The Mac can answer from an encrypted snapshot for up to seven days. A refresh request leaves the last successful time intact. Pause blocks agent access locally. Quit stops the service. Open at login is optional.
+A locked or unreachable iPhone can delay an update. The Mac can answer from an encrypted snapshot for up to seven days. A refresh request leaves the last successful time intact. Pause blocks agent access locally. Quit stops the service. Copies in Applications enable Open at login once paired so MCP survives restarts; turn it off anytime in Settings or approve in System Settings → Login Items if blocked.
 
 ## After a run
 

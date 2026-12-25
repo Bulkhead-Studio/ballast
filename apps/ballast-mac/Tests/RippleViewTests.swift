@@ -3,6 +3,7 @@
 // WHY: Layout and selection should be testable without connecting to any real agent.
 import XCTest
 import SwiftUI
+import ServiceManagement
 import BulkheadHealth
 @testable import BallastMac
 
@@ -89,6 +90,28 @@ final class RippleViewTests: XCTestCase {
                 attachment.lifetime = .keepAlways
                 add(attachment)
             }
+        }
+    }
+
+    func testLoginWarningSurfacesFitPopoverBounds() {
+        let cases: [(SMAppService.Status, Bool)] = [
+            (.notRegistered, true),
+            (.requiresApproval, true),
+            (.notFound, false)
+        ]
+        for (status, installed) in cases {
+            let model = RippleModel(fixture: true, loginItem: LoginItem.fixture(status: status, isInstalled: installed))
+            for page: RippleView.Page in [.home, .settings, .clients] {
+                let view = NSHostingView(rootView: RippleView(model: model, page: page))
+                view.setFrameSize(view.fittingSize)
+                view.layoutSubtreeIfNeeded()
+                XCTAssertEqual(view.bounds.width, 280, accuracy: 1)
+                XCTAssertGreaterThan(view.bounds.height, 120)
+                XCTAssertLessThan(view.bounds.height, 350)
+            }
+            let onboarding = NSHostingView(rootView: RippleView(model: model, firstLaunch: true))
+            XCTAssertEqual(onboarding.fittingSize.width, 280, accuracy: 1)
+            XCTAssertLessThan(onboarding.fittingSize.height, 320)
         }
     }
 }

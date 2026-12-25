@@ -43,7 +43,10 @@ struct RippleView: View {
         .frame(width: 280)
         .background { background.opacity(opaque ? 1 : scheme == .dark ? 0.87 : 0.78) }
         .tint(tide)
-        .onAppear { Task { await model.reload() } }
+        .onAppear {
+            model.refreshLoginStatus()
+            Task { await model.reload() }
+        }
         .onDisappear { page = .home }
         .onChange(of: model.status.pairing) { _, _ in page = .home }
         .onChange(of: model.receipt) { _, stamp in
@@ -96,7 +99,7 @@ struct RippleView: View {
                     if firstLaunch {
                         Label("iPhone paired", systemImage: "checkmark.circle.fill")
                             .font(.title2.bold()).foregroundStyle(tide).frame(maxWidth: .infinity)
-                        intro("Look for the wave in your menu bar to check sync and manage agent access.")
+                        firstLaunchLoginStatus
                         actionButton("Done", "done", action: model.finishSetup)
                     } else { paired }
                 }
@@ -186,10 +189,59 @@ struct RippleView: View {
                     Task { await model.sync() }
                 }.disabled(model.busy || !model.status.enabled)
             }.padding(.trailing, -7)
+            if model.status.active != nil && model.login != .enabled {
+                loginBanner
+            }
             if model.after.running || model.after.result != nil {
                 row(model.after.running ? "Reviewing run…" : "View run review", "figure.run", .afterRun)
             }
         }.padding(.horizontal, 17)
+    }
+
+    @ViewBuilder private var firstLaunchLoginStatus: some View {
+        switch model.login {
+        case .enabled:
+            intro("Opens at login so agents stay connected. Look for the wave in your menu bar.")
+        case .requiresApproval:
+            intro("Allow Ballast in Login Items so agents stay connected after restart.")
+            Button("Open Login Items") { model.enableLogin() }
+                .buttonStyle(.glass).frame(maxWidth: .infinity).padding(.bottom, 6)
+                .accessibilityIdentifier("ripple.firstLaunchLogin")
+        default:
+            if model.loginItem.isInstalled {
+                intro("Turn on Open at login so agents stay connected after restart.")
+                Button("Turn on Open at login") { model.enableLogin() }
+                    .buttonStyle(.glass).frame(maxWidth: .infinity).padding(.bottom, 6)
+                    .accessibilityIdentifier("ripple.firstLaunchLogin")
+            } else {
+                intro("Move Ballast to Applications so it can open at login. Look for the wave in your menu bar.")
+            }
+        }
+    }
+
+    private var loginBanner: some View {
+        let needsApproval = model.login == .requiresApproval
+        let uninstalled = !needsApproval && !model.loginItem.isInstalled
+        let title = needsApproval ? "Allow in Login Items"
+            : uninstalled ? "Move to Applications for login"
+            : "Open at login is off"
+        let symbol = needsApproval ? "exclamationmark.triangle.fill"
+            : uninstalled ? "folder.badge.questionmark"
+            : "exclamationmark.circle"
+        let actionLabel = needsApproval ? "Open" : uninstalled ? "Info" : "Turn on"
+        return Button { model.enableLogin() } label: {
+            HStack(spacing: 8) {
+                Image(systemName: symbol)
+                    .frame(width: 17)
+                    .foregroundStyle(needsApproval ? Color.orange : tide)
+                    .accessibilityHidden(true)
+                Text(title).lineLimit(1)
+                Spacer(minLength: 4)
+                Text(actionLabel)
+                    .font(.caption.weight(.medium))
+                    .foregroundStyle(needsApproval ? Color.orange : tide)
+            }.frame(height: 30).contentShape(Rectangle())
+        }.buttonStyle(.plain).accessibilityIdentifier("ripple.loginBanner")
     }
 
     @ViewBuilder private var timestamp: some View {
@@ -231,9 +283,28 @@ struct RippleView: View {
             switch page {
             case .settings:
                 heading("Settings")
-                Toggle(isOn: Binding(get: { model.login == .enabled }, set: { _ in model.toggleLogin() })) {
-                    Label(model.login == .requiresApproval ? "Allow in Login Items" : "Open at login", systemImage: "macwindow")
-                }.toggleStyle(.switch).controlSize(.small).accessibilityIdentifier("ripple.login")
+                if model.login == .requiresApproval {
+                    Button { model.enableLogin() } label: {
+                        HStack {
+                            Label("Allow in Login Items", systemImage: "exclamationmark.triangle.fill")
+                                .foregroundStyle(.orange)
+                            Spacer()
+                            Image(systemName: "arrow.up.forward").font(.caption.bold()).foregroundStyle(.secondary)
+                        }.frame(minHeight: 24).contentShape(Rectangle())
+                    }.buttonStyle(.plain).accessibilityIdentifier("ripple.login")
+                    Text("Turn on Ballast in System Settings → Login Items so agents stay connected after restart.")
+                        .font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+                } else {
+                    Toggle(isOn: Binding(get: { model.login == .enabled }, set: { _ in model.toggleLogin() })) {
+                        Label("Open at login", systemImage: "macwindow")
+                    }.toggleStyle(.switch).controlSize(.small).accessibilityIdentifier("ripple.login")
+                    if model.login != .enabled {
+                        Text(model.loginItem.isInstalled
+                             ? "Agents lose MCP access after a restart until you reopen Ballast."
+                             : "Move Ballast to Applications to open at login.")
+                            .font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+                    }
+                }
                 if model.status.pairing != nil {
                     row("Paired iPhone", "iphone", .phone)
                     row("Agent access", "person.2", .agents)

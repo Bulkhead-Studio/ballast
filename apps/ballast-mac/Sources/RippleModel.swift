@@ -15,7 +15,8 @@ final class RippleModel {
     var issue: String?
     var notice: String?
     var paused = false
-    var login = SMAppService.mainApp.status
+    let loginItem: LoginItem
+    var login: SMAppService.Status { loginItem.status }
     var clients: [ClientSetup.Client: ClientSetup.State] = [:]
     var hasSkill = false
     var receipt: Date?
@@ -37,8 +38,9 @@ final class RippleModel {
     private let pauseKey = "ballast.agents.paused"
     private let fixture: Bool
 
-    init(fixture: Bool = false) {
+    init(fixture: Bool = false, loginItem: LoginItem? = nil) {
         self.fixture = fixture
+        self.loginItem = loginItem ?? (fixture ? LoginItem.fixture() : LoginItem())
         if fixture {
             setup.resumeExistingLink()
             clients = [.codex: .available, .agy: .installed("AGY")]
@@ -68,7 +70,7 @@ final class RippleModel {
         guard !fixture, !started else { return }
         started = true
         Task {
-            if Bundle.main.bundleURL.deletingLastPathComponent().lastPathComponent == "Applications" {
+            if loginItem.isInstalled {
                 await installSkill()
             }
             // An upgrade with a saved identity must reopen its receiver without a setup prompt.
@@ -150,7 +152,9 @@ final class RippleModel {
     private enum ConnectionError: Error { case iCloud, worker }
 
     func reload(_ action: MacBridge.Action = .inspect) async {
-        guard !fixture, !shuttingDown, setup.phase == .ready else { return }
+        guard !fixture, !shuttingDown else { return }
+        loginItem.refresh()
+        guard setup.phase == .ready else { return }
         if case .unpair = action {
             unpairing = true
             access.setOpen(false)
@@ -174,7 +178,7 @@ final class RippleModel {
                 Task { await reload() }
             }
         }
-        login = SMAppService.mainApp.status
+        loginItem.refresh()
         do {
             let bridge = try await connect()
             let updated = try await bridge.perform(action)
@@ -184,6 +188,7 @@ final class RippleModel {
             if case .unpair = action { unpairing = false }
             status = updated
             issue = nil
+            if updated.pairing != nil { loginItem.ensureDefaultOn() }
             if canUse != (access.ticket != nil) { access.setOpen(canUse) }
             if unpairing { after.suspend() }
             else { after.update(grants: status.grants, pairing: status.active, paused: paused) }
@@ -278,18 +283,22 @@ final class RippleModel {
         await reload(status.request.map(MacBridge.Action.cancel) ?? .refresh)
     }
 
+    func refreshLoginStatus() {
+        guard !fixture else { return }
+        loginItem.refresh()
+    }
+
+    func ensureLoginForAgent() {
+        guard !fixture else { return }
+        loginItem.ensureDefaultOn()
+    }
+
+    func enableLogin() {
+        notice = loginItem.enable()
+    }
+
     func toggleLogin() {
-        guard !fixture else { login = login == .enabled ? .notRegistered : .enabled; return }
-        let service = SMAppService.mainApp
-        do {
-            switch service.status {
-            case .enabled: try service.unregister()
-            case .requiresApproval: SMAppService.openSystemSettingsLoginItems()
-            default: try service.register()
-            }
-            login = service.status
-            if login == .requiresApproval { SMAppService.openSystemSettingsLoginItems() }
-        } catch { notice = "Check Ballast under System Settings → Login Items." }
+        notice = loginItem.toggle()
     }
 
     func scanClients() async {
@@ -303,6 +312,7 @@ final class RippleModel {
             if let agent {
                 guard canUse, status.grants.contains(agent) else { throw RippleLinkError.changed }
                 try await ClientSetup.connect(client, agentID: agent.agentID)
+                loginItem.ensureDefaultOn()
             } else {
                 try await ClientSetup.disconnect(client)
                 if after.client == client, let pairing = status.pairing { after.select(nil, client: nil, pairing: pairing) }
