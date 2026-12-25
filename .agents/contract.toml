@@ -9,6 +9,7 @@ managed = true
 [docs]
 agents_max_lines = 40
 agents_max_bytes = 4096
+decisions_max_bytes = 20480
 required_root_docs = ["README.md", "AGENTS.md", "CLAUDE.md", "DECISIONS.md", "SECURITY.md"]
 forbid_docs_dir = true
 nested_readme_max_lines = 60
@@ -25,3 +26,4 @@ check_bare_skills_dir = true
 dir = "scripts"
 sync_check_docs = true
 sync_check_private = true
+god_file_max_lines = 2000
