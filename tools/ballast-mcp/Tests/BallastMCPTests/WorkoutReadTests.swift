@@ -120,25 +120,13 @@ private func callTool(_ server: BallastMCPServer, name: String, args: ToolFields
         durationSeconds: 3000,
         sourceName: "Hevy"
     ))
-    try store.saveHevyWorkout(HevyWorkoutRecord(
-        id: "hevy-1",
-        title: "Upper Bench",
-        startTime: start,
-        endTime: end,
-        exercises: [
-            HevyLoggedExercise(
-                index: 0,
-                title: "Bench Press (Barbell)",
-                exerciseTemplateId: "tpl-bench",
-                sets: [
-                    HevyLoggedSet(index: 0, type: .warmup, weightKg: 40, reps: 8),
-                    HevyLoggedSet(index: 1, type: .normal, weightKg: 90, reps: 6, rpe: 8.0),
-                    HevyLoggedSet(index: 2, type: .normal, weightKg: 90, reps: 6, rpe: 8.5)
-                ]
-            )
-        ],
-        linkedHealthWorkoutID: hkID
-    ))
+    // Seed a legacy pre-split Hevy workout file on disk to prove MCP never reads or joins it.
+    let legacyHevyDir = dir.appendingPathComponent("training/hevy/workouts", isDirectory: true)
+    try FileManager.default.createDirectory(at: legacyHevyDir, withIntermediateDirectories: true)
+    let legacyHevyJSON = """
+    {"id":"hevy-1","title":"Upper Bench","startTime":"2026-12-14T13:00:00Z","endTime":"2026-12-14T13:50:00Z","linkedHealthWorkoutID":"\(hkID.uuidString)","exercises":[{"index":0,"title":"Bench Press (Barbell)","exerciseTemplateId":"tpl-bench","sets":[{"index":0,"type":"warmup","weightKg":40,"reps":8},{"index":1,"type":"normal","weightKg":90,"reps":6,"rpe":8.0}]}]}
+    """
+    try Data(legacyHevyJSON.utf8).write(to: legacyHevyDir.appendingPathComponent("2026-12-14_hevy-1.json"))
 
     try await grantAccess(store)
     let server = BallastMCPServer(store: store)

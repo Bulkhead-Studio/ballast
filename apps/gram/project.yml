@@ -12,8 +12,6 @@ configFiles:
   Release: ../../Config/Base.xcconfig
 
 packages:
-  BulkheadCore:
-    path: ../../packages/BulkheadCore
   BulkheadUI:
     path: ../../packages/BulkheadUI
 
@@ -36,8 +34,6 @@ targets:
           - "Info.plist"
           - "Gram.entitlements"
     dependencies:
-      - package: BulkheadCore
-        product: BulkheadCore
       - package: BulkheadUI
         product: BulkheadUI
       - target: GramWidget
@@ -66,8 +62,6 @@ targets:
       - path: Gram/Shared
       - path: Gram/Extensions
     dependencies:
-      - package: BulkheadCore
-        product: BulkheadCore
       - package: BulkheadUI
         product: BulkheadUI
     settings:
@@ -87,8 +81,6 @@ targets:
       - path: GramTests
     dependencies:
       - target: Gram
-      - package: BulkheadCore
-        product: BulkheadCore
       - package: BulkheadUI
         product: BulkheadUI
     settings:

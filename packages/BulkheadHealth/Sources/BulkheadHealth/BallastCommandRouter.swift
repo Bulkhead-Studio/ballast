@@ -27,7 +27,6 @@ public struct BallastSyncStatusEnvelope: Codable, Equatable, Sendable {
     public let workoutsOnDisk: Int
     public let dailyDaysOnDisk: Int
     public let plannedWorkoutsOnDisk: Int
-    public let pendingGramMealsOnDisk: Int
     public let journalDaysOnDisk: Int
     public let config: BallastConfig
     public let status: SyncStatusRecord?
@@ -37,7 +36,6 @@ public struct BallastSyncStatusEnvelope: Codable, Equatable, Sendable {
         workoutsOnDisk: Int,
         dailyDaysOnDisk: Int,
         plannedWorkoutsOnDisk: Int,
-        pendingGramMealsOnDisk: Int,
         journalDaysOnDisk: Int,
         config: BallastConfig,
         status: SyncStatusRecord?
@@ -46,7 +44,6 @@ public struct BallastSyncStatusEnvelope: Codable, Equatable, Sendable {
         self.workoutsOnDisk = workoutsOnDisk
         self.dailyDaysOnDisk = dailyDaysOnDisk
         self.plannedWorkoutsOnDisk = plannedWorkoutsOnDisk
-        self.pendingGramMealsOnDisk = pendingGramMealsOnDisk
         self.journalDaysOnDisk = journalDaysOnDisk
         self.config = config
         self.status = status
@@ -243,146 +240,8 @@ public struct BallastCommandRouter: Sendable {
         )
     }
 
-    // MARK: - Medical Conditions & Active Episodes
-
-    private static let maxConditionsCount = 64
-    private static let maxEpisodesPerCondition = 256
-    private static let maxConditionNotesLength = 2000
-
     private static func wholeSeconds(_ date: Date) -> Date {
         Date(timeIntervalSince1970: floor(date.timeIntervalSince1970))
-    }
-
-    public func healthConditions() throws -> HealthConditionsSnapshot {
-        try store.loadHealthConditions() ?? .empty
-    }
-
-    @discardableResult
-    public func saveHealthConditions(
-        _ snapshot: HealthConditionsSnapshot,
-        replacing previous: HealthConditionsSnapshot? = nil,
-        now: Date = Date()
-    ) throws -> HealthConditionsSnapshot {
-        var next = snapshot
-        next.updatedAt = Self.wholeSeconds(now)
-        if let previous {
-            try store.saveHealthConditions(next, replacing: previous)
-        } else {
-            try store.saveHealthConditions(next)
-        }
-        return next
-    }
-
-    @discardableResult
-    public func upsertHealthCondition(
-        id: UUID = UUID(),
-        name: String,
-        kind: HealthConditionKind = .chronic,
-        notes: String? = nil,
-        now: Date = Date()
-    ) throws -> HealthConditionsSnapshot {
-        let stamped = Self.wholeSeconds(now)
-        let trimmed = name.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !trimmed.isEmpty, trimmed.count <= 120 else {
-            throw TrainingError.invalid("name", "Condition name must be 1–120 characters.")
-        }
-        let cleanNotes = notes?.trimmingCharacters(in: .whitespacesAndNewlines)
-        if let cleanNotes, cleanNotes.count > Self.maxConditionNotesLength {
-            throw TrainingError.invalid("notes", "Condition notes must be at most \(Self.maxConditionNotesLength) characters.")
-        }
-        let previous = try store.loadHealthConditions()
-        var snapshot = previous ?? .empty
-        let resolvedNotes = (cleanNotes?.isEmpty == false) ? cleanNotes : nil
-        if let index = snapshot.conditions.firstIndex(where: { $0.id == id || $0.name.caseInsensitiveCompare(trimmed) == .orderedSame }) {
-            snapshot.conditions[index].name = trimmed
-            snapshot.conditions[index].kind = kind
-            if notes != nil { snapshot.conditions[index].notes = resolvedNotes }
-            snapshot.conditions[index].updatedAt = stamped
-        } else {
-            guard snapshot.conditions.count < Self.maxConditionsCount else {
-                throw TrainingError.invalid("conditions", "Track up to \(Self.maxConditionsCount) conditions.")
-            }
-            snapshot.conditions.append(HealthCondition(id: id, name: trimmed, kind: kind, notes: resolvedNotes, updatedAt: stamped))
-        }
-        snapshot.updatedAt = stamped
-        try store.saveHealthConditions(snapshot, replacing: previous)
-        return snapshot
-    }
-
-    @discardableResult
-    public func deleteHealthCondition(id: UUID, now: Date = Date()) throws -> HealthConditionsSnapshot {
-        let stamped = Self.wholeSeconds(now)
-        let previous = try store.loadHealthConditions()
-        var snapshot = previous ?? .empty
-        snapshot.conditions.removeAll { $0.id == id }
-        snapshot.updatedAt = stamped
-        try store.saveHealthConditions(snapshot, replacing: previous)
-        return snapshot
-    }
-
-    @discardableResult
-    public func setConditionEpisode(
-        conditionID: UUID? = nil,
-        conditionName: String? = nil,
-        kind: HealthConditionKind = .chronic,
-        active: Bool,
-        severity: EpisodeSeverity = .moderate,
-        notes: String? = nil,
-        now: Date = Date()
-    ) throws -> HealthConditionsSnapshot {
-        let stamped = Self.wholeSeconds(now)
-        let cleanNotes = notes?.trimmingCharacters(in: .whitespacesAndNewlines)
-        if let cleanNotes, cleanNotes.count > Self.maxConditionNotesLength {
-            throw TrainingError.invalid("notes", "Episode notes must be at most \(Self.maxConditionNotesLength) characters.")
-        }
-        let previous = try store.loadHealthConditions()
-        var snapshot = previous ?? .empty
-        let idx: Int
-        if let conditionID, let found = snapshot.conditions.firstIndex(where: { $0.id == conditionID }) {
-            idx = found
-        } else if let conditionName {
-            let trimmed = conditionName.trimmingCharacters(in: .whitespacesAndNewlines)
-            guard !trimmed.isEmpty, trimmed.count <= 120 else {
-                throw TrainingError.invalid("condition", "Supply a condition name or ID.")
-            }
-            if let found = snapshot.conditions.firstIndex(where: { $0.name.caseInsensitiveCompare(trimmed) == .orderedSame }) {
-                idx = found
-            } else {
-                guard snapshot.conditions.count < Self.maxConditionsCount else {
-                    throw TrainingError.invalid("conditions", "Track up to \(Self.maxConditionsCount) conditions.")
-                }
-                snapshot.conditions.append(HealthCondition(name: trimmed, kind: kind, updatedAt: stamped))
-                idx = snapshot.conditions.count - 1
-            }
-        } else {
-            throw TrainingError.invalid("condition", "Supply a condition ID or name.")
-        }
-
-        let resolvedNotes = (cleanNotes?.isEmpty == false) ? cleanNotes : nil
-
-        if active {
-            if let activeIdx = snapshot.conditions[idx].episodes.firstIndex(where: { $0.isActive }) {
-                snapshot.conditions[idx].episodes[activeIdx].severity = severity
-                if notes != nil { snapshot.conditions[idx].episodes[activeIdx].notes = resolvedNotes }
-            } else {
-                snapshot.conditions[idx].episodes.insert(
-                    ConditionEpisode(startedAt: stamped, endedAt: nil, severity: severity, notes: resolvedNotes),
-                    at: 0
-                )
-                if snapshot.conditions[idx].episodes.count > Self.maxEpisodesPerCondition {
-                    snapshot.conditions[idx].episodes = Array(snapshot.conditions[idx].episodes.prefix(Self.maxEpisodesPerCondition))
-                }
-            }
-        } else {
-            for eIdx in snapshot.conditions[idx].episodes.indices where snapshot.conditions[idx].episodes[eIdx].isActive {
-                snapshot.conditions[idx].episodes[eIdx].endedAt = stamped
-                if let resolvedNotes { snapshot.conditions[idx].episodes[eIdx].notes = resolvedNotes }
-            }
-        }
-        snapshot.conditions[idx].updatedAt = stamped
-        snapshot.updatedAt = stamped
-        try store.saveHealthConditions(snapshot, replacing: previous)
-        return snapshot
     }
 
     // MARK: - Raw HealthKit Deltas & Sync Status
@@ -457,7 +316,7 @@ public struct BallastCommandRouter: Sendable {
         )
     }
 
-    // MARK: - Generic Workout Supplements, Unified View & Muscle Volume
+    // MARK: - Generic Workout Supplements
 
     public func workoutSupplements() throws -> [UUID: WorkoutSupplement] {
         let items = try store.loadWorkoutSupplements()
@@ -479,48 +338,6 @@ public struct BallastCommandRouter: Sendable {
         return clean.isEmpty ? nil : clean
     }
 
-    public func unifiedWorkout(for health: WorkoutDeltaRecord, calendar: TrainingCalendar? = nil) throws -> UnifiedWorkout {
-        let resolvedCalendar = try calendar ?? trainingCalendar()
-        let entry = resolvedCalendar.entries.first { $0.workoutID == health.externalUUID || $0.lift?.id == health.externalUUID }
-            ?? health.trainingPlanID.flatMap { planID in resolvedCalendar.entries.first { $0.id == planID } }
-        let supplement = try store.loadWorkoutSupplement(workoutID: health.externalUUID)
-        return UnifiedWorkout(health: health, entry: entry, supplement: supplement, library: resolvedCalendar.strengthLibrary)
-    }
-
-    public func hevyState() throws -> HevySyncState? {
-        try store.loadHevyState()
-    }
-
-    public func hevyWorkouts(since: Date? = nil, limit: Int? = nil) throws -> [HevyWorkoutRecord] {
-        try store.loadHevyWorkouts(since: since, limit: limit)
-    }
-
-    public func hevyWorkout(id: String) throws -> HevyWorkoutRecord? {
-        try store.loadHevyWorkout(id: id)
-    }
-
-    public func hevyWorkout(linkedHealthWorkoutID: UUID) throws -> HevyWorkoutRecord? {
-        try store.loadHevyWorkout(linkedHealthWorkoutID: linkedHealthWorkoutID)
-    }
-
-    public func weeklyMuscleVolume(
-        fromDay: String,
-        throughDay: String,
-        programID: UUID? = nil
-    ) throws -> WeeklyMuscleVolumeReport {
-        let calendar = try trainingCalendar()
-        let hevyWorkouts = (try? store.loadHevyWorkouts(since: nil, limit: nil)) ?? []
-        let hevyTemplates = (try? store.loadHevyState())?.templatesByID ?? [:]
-        return MuscleVolumeEngine.weeklyVolume(
-            calendar: calendar,
-            hevyWorkouts: hevyWorkouts,
-            hevyTemplates: hevyTemplates,
-            fromDay: fromDay,
-            throughDay: throughDay,
-            programID: programID
-        )
-    }
-
     public func dailySummaries(days: Int? = 7, exactDay: String? = nil) throws -> [DailyHealthSummary] {
         if let exactDay, !exactDay.isEmpty {
             guard BulkheadHealthCodec.isValidDayString(exactDay) else {
@@ -539,7 +356,6 @@ public struct BallastCommandRouter: Sendable {
             workoutsOnDisk: try store.countWorkouts(),
             dailyDaysOnDisk: try store.countDailySummaries(),
             plannedWorkoutsOnDisk: try trainingCalendar().entries.filter { $0.status == .planned }.count,
-            pendingGramMealsOnDisk: try store.loadGramMeals(status: .pending).count,
             journalDaysOnDisk: config.scopes.journal ? try store.countJournalEntries() : 0,
             config: config,
             status: status

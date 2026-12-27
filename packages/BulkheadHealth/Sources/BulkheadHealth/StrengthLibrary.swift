@@ -4,6 +4,95 @@
 
 import Foundation
 
+public enum MuscleGroup: String, CaseIterable, Codable, Hashable, Sendable, Identifiable {
+    case chest
+    case frontDelts = "front_delts"
+    case sideDelts = "side_delts"
+    case rearDelts = "rear_delts"
+    case triceps
+    case lats
+    case upperBack = "upper_back"
+    case traps
+    case biceps
+    case forearms
+    case quads
+    case hamstrings
+    case glutes
+    case adductors
+    case calves
+    case lowerBack = "lower_back"
+    case core
+
+    public var id: String { rawValue }
+
+    public enum Region: String, CaseIterable, Codable, Hashable, Sendable {
+        case push, pull, legs, core
+
+        public var displayName: String {
+            switch self {
+            case .push: "Push"
+            case .pull: "Pull"
+            case .legs: "Legs"
+            case .core: "Core"
+            }
+        }
+    }
+
+    public var region: Region {
+        switch self {
+        case .chest, .frontDelts, .sideDelts, .triceps: .push
+        case .lats, .upperBack, .rearDelts, .traps, .biceps, .forearms: .pull
+        case .quads, .hamstrings, .glutes, .adductors, .calves, .lowerBack: .legs
+        case .core: .core
+        }
+    }
+
+    public var displayName: String {
+        switch self {
+        case .chest: "Chest"
+        case .frontDelts: "Front Delts"
+        case .sideDelts: "Side Delts"
+        case .rearDelts: "Rear Delts"
+        case .triceps: "Triceps"
+        case .lats: "Lats"
+        case .upperBack: "Upper Back"
+        case .traps: "Traps"
+        case .biceps: "Biceps"
+        case .forearms: "Forearms"
+        case .quads: "Quads"
+        case .hamstrings: "Hamstrings"
+        case .glutes: "Glutes"
+        case .adductors: "Adductors"
+        case .calves: "Calves"
+        case .lowerBack: "Lower Back"
+        case .core: "Core"
+        }
+    }
+
+    /// Search aliases so querying "shoulders", "back", "arms", "legs" or "abs" matches naturally.
+    public var searchTokens: [String] {
+        switch self {
+        case .chest: ["chest", "pecs", "pectorals"]
+        case .frontDelts: ["front delts", "shoulders", "delts", "anterior delts"]
+        case .sideDelts: ["side delts", "lateral delts", "shoulders", "delts"]
+        case .rearDelts: ["rear delts", "posterior delts", "shoulders", "delts"]
+        case .triceps: ["triceps", "arms"]
+        case .lats: ["lats", "back"]
+        case .upperBack: ["upper back", "back", "rhomboids", "mid back"]
+        case .traps: ["traps", "trapezius", "upper back"]
+        case .biceps: ["biceps", "arms"]
+        case .forearms: ["forearms", "grip", "arms"]
+        case .quads: ["quads", "quadriceps", "legs"]
+        case .hamstrings: ["hamstrings", "hams", "legs"]
+        case .glutes: ["glutes", "legs", "hips"]
+        case .adductors: ["adductors", "inner thigh", "legs"]
+        case .calves: ["calves", "legs"]
+        case .lowerBack: ["lower back", "erectors", "back"]
+        case .core: ["core", "abs", "abdominals"]
+        }
+    }
+}
+
 public enum LiftEquipment: String, CaseIterable, Codable, Sendable {
     case dumbbell, barbell, stack, assistance, bodyweight
 }

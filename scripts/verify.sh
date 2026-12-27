@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Single fail-closed verification entrypoint for Ballast.
-# Owns: repository gates (invariants, self-tests, docs, private) + all 4 SwiftPM test suites.
+# Owns: repository gates (invariants, self-tests, docs, private, dead-code) + all 4 SwiftPM test suites.
 # Optional flags:
 #   --self-test   Run fast gate negative-control self-tests and CLI fail-closed check (gates only)
 #   --sim         Also generate & run iOS Simulator tests (Ballast, Gram, Tare)
@@ -20,7 +20,8 @@ Run all Ballast repository gates and SwiftPM test suites fail-closed:
   2. ./scripts/check-invariants.py
   3. ./scripts/check-docs.sh
   4. ./scripts/check-private.sh
-  5. swift test in packages/BulkheadCore, packages/BulkheadUI,
+  5. ./scripts/check-dead-code.sh
+  6. swift test in packages/BulkheadCore, packages/BulkheadUI,
      packages/BulkheadHealth, and tools/ballast-mcp
 
 Options:
@@ -84,7 +85,7 @@ cd "$ROOT"
 if [ "$SELF_TEST_ONLY" -eq 1 ]; then
     require_cmd python3
     require_cmd bash
-    TOTAL=4
+    TOTAL=5
     run_step "verify.sh rejects unknown flag (fail-closed)" bash -c '
         if "$1" --definitely-invalid-flag >/dev/null 2>&1; then
             echo "expected non-zero exit on unknown flag" >&2
@@ -95,6 +96,7 @@ if [ "$SELF_TEST_ONLY" -eq 1 ]; then
     run_step "check-invariants.py --self-test" ./scripts/check-invariants.py --self-test
     run_step "check-docs.sh --self-test" ./scripts/check-docs.sh --self-test
     run_step "check-private.sh --self-test" ./scripts/check-private.sh --self-test
+    run_step "check-dead-code.sh --self-test" ./scripts/check-dead-code.sh --self-test
     printf '\nverify: PASS (%d/%d self-test checks)\n' "$STEP" "$TOTAL"
     exit 0
 fi
@@ -110,7 +112,7 @@ PACKAGES=(
     "tools/ballast-mcp"
 )
 
-TOTAL=$((4 + ${#PACKAGES[@]}))
+TOTAL=$((5 + ${#PACKAGES[@]}))
 if [ "$WITH_SIM" -eq 1 ]; then
     require_cmd xcodegen
     require_cmd xcodebuild
@@ -121,6 +123,7 @@ run_step "check-invariants.py --self-test" ./scripts/check-invariants.py --self-
 run_step "check-invariants.py" ./scripts/check-invariants.py
 run_step "check-docs.sh" ./scripts/check-docs.sh
 run_step "check-private.sh" ./scripts/check-private.sh
+run_step "check-dead-code.sh" ./scripts/check-dead-code.sh
 
 for pkg in "${PACKAGES[@]}"; do
     run_step "swift test ($pkg)" bash -c 'cd "$1" && swift test' _ "$ROOT/$pkg"

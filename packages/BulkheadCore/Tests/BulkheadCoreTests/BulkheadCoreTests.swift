@@ -6,7 +6,6 @@ import Testing
     #expect(BulkheadVessel.ballast.displayName == "Ballast")
     #expect(BulkheadContainerLayout.schemaVersion == 1)
     #expect(BulkheadContainerLayout.ubiquityContainerIdentifier() == "iCloud.studio.bulkhead.dev.ballast")
-    #expect(BulkheadContainerLayout.gramMealsInboxDirectory == "inbox/gram-meals")
     #expect(BulkheadContainerLayout.journalDirectory == "journal")
     #expect(BulkheadContainerLayout.configDirectory == "config")
 }

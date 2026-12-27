@@ -34,7 +34,7 @@ public struct WorkoutFinish: Codable, Equatable, Sendable, Identifiable {
         self.tonnageKg = tonnageKg
     }
 
-    public init?(_ workout: WorkoutDeltaRecord, hevy: HevyWorkoutRecord? = nil) {
+    public init?(_ workout: WorkoutDeltaRecord) {
         guard workout.end > workout.start else { return nil }
         let kind: Sport
         switch workout.activityType {
@@ -46,11 +46,8 @@ public struct WorkoutFinish: Codable, Equatable, Sendable, Identifiable {
             id: workout.externalUUID,
             finishedAt: workout.end,
             sport: kind,
-            sessionID: hevy?.linkedSessionID ?? workout.trainingPlanID,
-            hevyWorkoutID: hevy?.id,
-            title: hevy?.title ?? workout.brandName,
-            workingSets: hevy?.workingSetCount,
-            tonnageKg: hevy.map { ($0.totalTonnageKg * 10.0).rounded() / 10.0 }
+            sessionID: workout.trainingPlanID,
+            title: workout.brandName
         )
     }
 
@@ -58,22 +55,6 @@ public struct WorkoutFinish: Codable, Equatable, Sendable, Identifiable {
         guard let log = entry.lift, let end = log.finishedAt, entry.status == .completed,
               log.rows.contains(where: { $0.performance != nil }) else { return nil }
         self.init(id: log.id, finishedAt: end, sport: .strength, sessionID: entry.id, title: entry.slot.title)
-    }
-
-    public static func from(hevy: HevyWorkoutRecord, healthWorkoutID: UUID? = nil) -> WorkoutFinish? {
-        guard let executionID = healthWorkoutID ?? hevy.linkedHealthWorkoutID ?? UUID(uuidString: hevy.id) else {
-            return nil
-        }
-        return WorkoutFinish(
-            id: executionID,
-            finishedAt: hevy.endTime,
-            sport: .strength,
-            sessionID: hevy.linkedSessionID,
-            hevyWorkoutID: hevy.id,
-            title: hevy.title,
-            workingSets: hevy.workingSetCount,
-            tonnageKg: (hevy.totalTonnageKg * 10.0).rounded() / 10.0
-        )
     }
 }
 

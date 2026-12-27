@@ -13,7 +13,6 @@ from __future__ import annotations
 import argparse
 import ast
 import json
-import os
 import plistlib
 import re
 import shutil
@@ -93,6 +92,16 @@ def check_private(root: Path) -> tuple[str, str]:
     return "pass", r.stdout.strip()
 
 
+def check_dead_code(root: Path) -> tuple[str, str]:
+    gate = root / "scripts" / "check-dead-code.sh"
+    if not gate.is_file():
+        return "fail", "missing scripts/check-dead-code.sh -> run `aos gates sync`"
+    r = run_cmd(["bash", str(gate), "--root", str(root)])
+    if r.returncode != 0:
+        return "fail", (r.stdout + "\n" + r.stderr).strip()
+    return "pass", r.stdout.strip()
+
+
 def check_makefile_fail_closed(root: Path) -> tuple[str, str]:
     mk = root / "Makefile"
     if not mk.is_file():
@@ -144,9 +153,9 @@ def check_xcconfig_override_order(root: Path) -> tuple[str, str]:
 OFFLINE_MODULES = {
     "apps/tare/Sources": {"BulkheadCore", "BulkheadSignals", "BulkheadUI", "Charts", "CoreBluetooth",
                          "Foundation", "HealthKit", "Observation", "SwiftUI", "UIKit", "UserNotifications"},
-    "apps/gram/Gram": {"AppIntents", "BulkheadCore", "BulkheadUI", "Charts", "Foundation",
+    "apps/gram/Gram": {"AppIntents", "BulkheadUI", "Charts", "Foundation",
                        "HealthKit", "Observation", "SwiftData", "SwiftUI", "UIKit", "UserNotifications", "WidgetKit"},
-    "apps/gram/GramWidget": {"AppIntents", "BulkheadCore", "BulkheadUI", "Foundation", "SwiftUI", "WidgetKit"},
+    "apps/gram/GramWidget": {"AppIntents", "BulkheadUI", "Foundation", "SwiftUI", "WidgetKit"},
     "packages/BulkheadCore/Sources/BulkheadCore": {"Foundation", "Security"},
     "packages/BulkheadCore/Sources/BulkheadSignals": {"Foundation"},
     "packages/BulkheadUI/Sources/BulkheadUI": {"BulkheadCore", "Foundation", "SwiftUI"},
@@ -467,7 +476,7 @@ APP_SOURCES = {
 def verify_project(root: Path, name: str) -> None:
     app = root / "apps" / name.lower()
     project = load_feature_project(app)
-    packages = ["BulkheadCore", "BulkheadUI"]
+    packages = ["BulkheadUI"] if name == "Gram" else ["BulkheadCore", "BulkheadUI"]
     if name == "Ballast":
         packages.append("BulkheadHealth")
     if project["packages"] != {p: {"path": f"../../packages/{p}"} for p in packages}:
@@ -637,7 +646,8 @@ UserDefaults """# \#(Security)
     for name in ("Gram", "Tare"):
         path = f"apps/{name.lower()}/project.yml"
         text = (fixture / path).read_bytes()
-        reject(path, text.replace(b"product: BulkheadCore", b"product: BulkheadHealth", 1), f"{name} dependencies")
+        needle = b"product: BulkheadUI" if name == "Gram" else b"product: BulkheadCore"
+        reject(path, text.replace(needle, b"product: BulkheadHealth", 1), f"{name} dependencies")
         for suffix in (["gram", "gram.widget"] if name == "Gram" else ["tare"]):
             reject(path, text.replace(f"{BUNDLE_PREFIX}.{suffix}\n".encode(), b"wrong\n", 1), "identity")
     tare = "apps/tare/project.yml"
@@ -704,8 +714,8 @@ def selftest_controls(root: Path) -> tuple[str, str]:
     errors: list[str] = []
     with tempfile.TemporaryDirectory() as td:
         errors.extend(feature_closure_controls(root, Path(td).resolve()))
-    # 1. Verify bundled check-docs & check-private negative controls
-    for name in ("check-docs.sh", "check-private.sh"):
+    # 1. Verify bundled check-docs, check-private & check-dead-code negative controls
+    for name in ("check-docs.sh", "check-private.sh", "check-dead-code.sh"):
         gate = root / "scripts" / name
         if gate.is_file():
             r = run_cmd(["bash", str(gate), "--self-test"])
@@ -779,7 +789,7 @@ def selftest_controls(root: Path) -> tuple[str, str]:
             errors.append("check_ballast_icloud_scope missed missing INFOPLIST_PREPROCESS")
     if errors:
         return "fail", "; ".join(errors)
-    return "pass", "self-tests ok (docs, private, syntax, makefile, xcconfig-override-order, ballast-icloud-scope, offline-features-zero-network, feature-dependency-closure positive and negative controls)"
+    return "pass", "self-tests ok (docs, private, dead-code, syntax, makefile, xcconfig-override-order, ballast-icloud-scope, offline-features-zero-network, feature-dependency-closure positive and negative controls)"
 
 
 def main() -> int:
@@ -795,6 +805,7 @@ def main() -> int:
         ("script-syntax", check_script_syntax),
         ("check-docs", check_docs),
         ("check-private", check_private),
+        ("check-dead-code", check_dead_code),
         ("makefile-fail-closed", check_makefile_fail_closed),
         ("xcconfig-override-order", check_xcconfig_override_order),
         ("ballast-icloud-scope", check_ballast_icloud_scope),

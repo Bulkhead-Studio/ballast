@@ -298,7 +298,7 @@ private actor SpyWebhookTransport: WebhookTransport {
     #expect(WorkoutActivityCatalog.descriptor(for: "future_sport_2030").displayName == "Future Sport 2030")
 }
 
-@Test func muscleGroupsFractionalVolumeAndEstimatedOneRM() throws {
+@Test func strengthLibraryMuscleGroupsAndLegacyDecoding() throws {
     // Every standard movement has primary muscles and no primary/secondary overlap.
     for variant in StrengthLibrary.standard {
         #expect(!variant.primaryMuscles.isEmpty, "Missing primary muscles for \(variant.id)")
@@ -319,62 +319,4 @@ private actor SpyWebhookTransport: WebhookTransport {
     let legacyJSON = #"{"id":"00000000-0000-4000-8000-000000000099","name":"Cable Fly","family":"Push","kind":"stack","measure":"reps","aliases":[]}"#
     let decodedLegacy = try JSONDecoder().decode(LiftVariant.self, from: Data(legacyJSON.utf8))
     #expect(decodedLegacy.primaryMuscles.isEmpty && decodedLegacy.secondaryMuscles.isEmpty)
-
-    // Estimated 1RM checks.
-    #expect(MuscleVolumeEngine.estimatedOneRM(load: 100, reps: 1) == 100)
-    #expect(MuscleVolumeEngine.estimatedOneRM(load: 100, reps: 5) == 116.7)
-    #expect(MuscleVolumeEngine.estimatedOneRM(load: 0, reps: 5) == nil)
-    #expect(MuscleVolumeEngine.estimatedOneRM(load: 100, reps: 31) == nil)
-
-    // Build a strength week with bench press (3 planned sets, 2 performed working + 1 warmup + 1 skipped).
-    var bench = try #require(library.variant("bench.bar")?.prescription())
-    bench.sets = 3
-    bench.warmups = [.init(count: 10, load: 40)]
-    let slot = TrainingSlot(day: "2026-12-10", title: "Push", activity: "strength_training", exercises: [bench])
-    var calendar = TrainingCalendar()
-    calendar.entries = [.init(slot: slot)]
-    let now = try #require(BulkheadHealthCodec.date(fromDayString: "2026-12-11"))
-    try calendar.performLift(.init(sessionID: slot.id, revision: 0, action: .start), now: now)
-    // Record warmup (must NOT count toward volume!)
-    let warmupTarget = try #require(calendar.entries[0].lift?.next)
-    #expect(warmupTarget.isWarmup)
-    try calendar.performLift(.init(sessionID: slot.id, revision: calendar.revision,
-        action: .recordSet(warmupTarget.id, .init(segments: [.init(load: 40, count: 10)], warmup: true))), now: now)
-    // Record 2 working sets (1 hard RIR 2, 1 easy RIR 5) and skip the 3rd working set!
-    let set1 = try #require(calendar.entries[0].lift?.next)
-    try calendar.performLift(.init(sessionID: slot.id, revision: calendar.revision,
-        action: .recordSet(set1.id, .init(segments: [.init(load: 100, count: 8)], effort: .rir(2)))), now: now)
-    let set2 = try #require(calendar.entries[0].lift?.next)
-    try calendar.performLift(.init(sessionID: slot.id, revision: calendar.revision,
-        action: .recordSet(set2.id, .init(segments: [.init(load: 100, count: 8)], effort: .rir(5)))), now: now)
-    let set3 = try #require(calendar.entries[0].lift?.next)
-    try calendar.performLift(.init(sessionID: slot.id, revision: calendar.revision, action: .skipSet(set3.id)), now: now)
-
-    let report = MuscleVolumeEngine.weeklyVolume(calendar: calendar, fromDay: "2026-12-07", throughDay: "2026-12-13")
-    let history = PerformedStrength(calendar: calendar, fromDay: "2026-12-07", throughDay: "2026-12-13")
-    #expect(history.days["2026-12-11"]?.sets == 2)
-    #expect(history.days[slot.day] == nil)
-    #expect(report.totalPlannedSets == 3)
-    #expect(report.totalPerformedSets == 2)
-    let chest = try #require(report.performed.first { $0.muscle == .chest })
-    #expect(chest.directSets == 2)
-    #expect(chest.indirectSets == 0)
-    #expect(chest.effectiveSets == 2.0)
-    #expect(chest.hardSets == 1.0)
-    #expect(chest.tonnageKg == 1600.0)
-
-    let triceps = try #require(report.performed.first { $0.muscle == .triceps })
-    #expect(triceps.directSets == 0)
-    #expect(triceps.indirectSets == 2)
-    #expect(triceps.effectiveSets == 1.0)
-    #expect(triceps.hardSets == 0.5)
-
-    // UnifiedWorkout joins Health + Lift + Supplement + derived MuscleVolume cleanly.
-    let health = WorkoutDeltaRecord(externalUUID: UUID(), activityType: "strength_training",
-                                    start: now.addingTimeInterval(-1800), end: now, durationSeconds: 1800)
-    let sup = WorkoutSupplement(workoutID: health.externalUUID, title: "Heavy Push", notes: "Elbow felt solid", tags: ["pr"])
-    let unified = UnifiedWorkout(health: health, entry: calendar.entries[0], supplement: sup, library: library)
-    #expect(unified.displayName == "Heavy Push")
-    #expect(unified.muscleVolume.first { $0.muscle == .chest }?.effectiveSets == 2.0)
-    #expect(unified.supplement?.tags == ["pr"])
 }

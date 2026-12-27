@@ -15,7 +15,6 @@ public actor WorkoutInboxProcessor {
     private enum Command: Sendable {
         case sync
         case save(TrainingBatch, StrengthLibrary?, Bool)
-        case watch(WatchBatch)
         case review(UUID, String, Bool, TrainingProposal?)
         case undo(Int)
         case agentGrant(String, AgentGrant?)
@@ -42,10 +41,6 @@ public actor WorkoutInboxProcessor {
     @discardableResult
     public func performLift(_ operation: LiftOperation, now: Date = Date()) async throws -> TrainingCalendar {
         try await serialized { try $0.commitLift(operation, now: now) }
-    }
-
-    public func receive(_ batch: WatchBatch) async throws {
-        _ = try await perform(.watch(batch), now: Date())
     }
 
     public func review(_ id: UUID, digest: String, approve: Bool, now: Date = Date()) async throws {
@@ -240,17 +235,6 @@ public actor WorkoutInboxProcessor {
             }
             initial = calendar
         }
-        if case .watch(let batch) = command {
-            // A previous reservation is still owned by that wrist after a switch change.
-            // receive checks the original execution, device and contiguous event positions.
-            try calendar.receive(batch)
-            try Task.checkCancellation()
-            if calendar != initial {
-                calendar.ownerID = deviceID
-                try router.persist(calendar, replacingData: snapshot)
-            }
-            return InboxSyncReport()
-        }
         if case .deletedWorkouts(let deletedIDs) = command {
             var changed = false
             for i in calendar.entries.indices {
@@ -344,7 +328,7 @@ public actor WorkoutInboxProcessor {
         case .undo(let revision):
             if calendar.canUndo && !calendar.canUndo(for: features) { throw TrainingError.sportDisabled }
             try calendar.revert(baseRevision: revision)
-        case .sync, .claim, .watch, .agentGrant, .deletedWorkouts: break
+        case .sync, .claim, .agentGrant, .deletedWorkouts: break
         }
 
         var resolved: [UUID] = []

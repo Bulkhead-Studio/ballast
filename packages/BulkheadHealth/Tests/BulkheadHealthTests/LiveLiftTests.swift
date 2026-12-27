@@ -161,12 +161,6 @@ import WorkoutKit
         #expect(!log.rows[2].isWarmup)
         #expect(log.matches(calendar.entries[0]))
 
-        // Muscle volume excludes warmup, counts failure + drop set as working sets, and counts failure as hard set.
-        let volume = MuscleVolumeEngine.workoutVolume(lift: log, library: calendar.strengthLibrary)
-        let chest = try #require(volume.first { $0.muscle == .chest })
-        #expect(chest.directSets == 2)
-        #expect(chest.hardSets == 1.0)
-
         // Switching set type on an already-logged set preserves slot ownership and round-trips through JSON.
         var flipped = try #require(log.rows[1].performance)
         flipped.setKind = .warmup

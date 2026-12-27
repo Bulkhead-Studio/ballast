@@ -94,40 +94,6 @@ private actor FeatureSchedule: WatchWorkoutScheduling {
     #expect(await watch.scheduledPlans().count == unmanaged.count + 1)
 }
 
-@Test func returningReservedLiftWhileStrengthIsOffFreesTheWatch() async throws {
-    let dir = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
-    defer { try? FileManager.default.removeItem(at: dir) }
-    let store = CoordinatedContainerFileStore(rootURL: dir)
-    let router = BallastCommandRouter(store: store)
-    let phone = WorkoutInboxProcessor(store: store, scheduler: FeatureSchedule(), deviceID: UUID())
-    var watch = WatchJournal()
-    let exercise = try #require(StrengthLibrary().variant("pushup")?.prescription())
-    let slot = TrainingSlot(day: "2027-03-09", title: "Lift", activity: "strength_training", exercises: [exercise])
-    try await phone.save([.put(slot)], baseRevision: 0)
-    func perform(_ action: LiftAction) async throws {
-        let revision = try router.trainingCalendar().revision
-        try await phone.performLift(.init(sessionID: slot.id, revision: revision, action: action))
-    }
-    let prepare = LiftAction.prepareWatch(watch.watchID)
-    try await perform(prepare)
-    let first = try #require(try router.trainingCalendar().entries.first)
-    let offer = try #require(WatchOffer(first, library: .init()))
-    try watch.accept(offer)
-    try await perform(.setWatchAside)
-    _ = try router.updateConfig(.init(features: .init(strength: false)))
-    try watch.record(.discardEmpty)
-    let batch = try #require(watch.pending)
-    try await phone.receive(batch)
-    #expect(try router.trainingCalendar().entries.first?.lift == nil)
-    try watch.release(offer.execution)
-    await #expect(throws: TrainingError.self) { try await perform(prepare) }
-    _ = try router.updateConfig(.init(features: .init()))
-    try await perform(prepare)
-    let next = try #require(try router.trainingCalendar().entries.first)
-    try watch.accept(try #require(WatchOffer(next, library: .init())))
-    #expect(watch.offer?.execution != offer.execution)
-}
-
 private actor RetiredWorkoutKitMock: WatchWorkoutScheduling {
     let capacity = 0
     var rows: [ScheduledWatchPlanSummary] = []

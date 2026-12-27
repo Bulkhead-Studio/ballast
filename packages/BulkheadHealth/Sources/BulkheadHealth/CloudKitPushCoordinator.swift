@@ -32,20 +32,6 @@ public protocol CloudKitPushCoordinating: Sendable {
     func isBallastPlanNotification(userInfo: [AnyHashable: Any]) -> Bool
 }
 
-public struct NoopCloudKitPushCoordinator: CloudKitPushCoordinating {
-    public init() {}
-
-    public func ensurePrivateSubscription() async -> CloudKitPushResult {
-        CloudKitPushResult(state: .disabled, detail: "CloudKit push disabled")
-    }
-
-    public func publishPlanNudge(planID: UUID, scheduledFor: Date) async throws {}
-
-    public func isBallastPlanNotification(userInfo: [AnyHashable: Any]) -> Bool {
-        false
-    }
-}
-
 #if canImport(CloudKit)
 public final class LiveCloudKitPushCoordinator: CloudKitPushCoordinating, @unchecked Sendable {
     public static let subscriptionID = "ballast-private-planned-workouts-v1"

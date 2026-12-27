@@ -668,7 +668,6 @@ extension TrainingCalendar {
             if case .prepareWatch(let id) = op.action,
                entries.contains(where: { $0.lift?.watchID == id && $0.lift?.finishedAt == nil }) { throw conflict }
             entry.lift = LiftRecord(operation: op, plan: entry.slot.exercises, now: now)
-            if let handoff = WatchOffer(entry, library: strengthLibrary) { _ = try handoff.encoded() }
         case .setWatchAside:
             guard let log = entry.lift, log.active, log.owner == .watch else { throw conflict }
             entry.lift?.setAside = true

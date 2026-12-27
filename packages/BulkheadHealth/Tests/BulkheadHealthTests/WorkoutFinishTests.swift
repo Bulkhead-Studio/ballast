@@ -122,7 +122,7 @@ private actor OfflineReceiver: WebhookTransport {
     #expect(await receiver.calls == 1)
 }
 
-@Test func watchReviewWaitsForFinishedSetsEvenWhenHealthArrivesFirst() async throws {
+@Test func reviewWaitsForFinishedSetsEvenWhenHealthArrivesFirst() async throws {
     let dir = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
     defer { try? FileManager.default.removeItem(at: dir) }
     let store = CoordinatedContainerFileStore(rootURL: dir)
@@ -135,22 +135,19 @@ private actor OfflineReceiver: WebhookTransport {
     await hook.setReviewSince(now.addingTimeInterval(-1))
     let exercise = try #require(StrengthLibrary().variant("pushup")?.prescription())
     let slot = TrainingSlot(day: "2027-03-09", title: "Lift", activity: "strength_training", exercises: [exercise])
-    var watch = WatchJournal()
+    let execution = UUID()
     var calendar = TrainingCalendar()
     calendar.entries = [.init(slot: slot)]
-    try calendar.performLift(.init(sessionID: slot.id, revision: 0, action: .prepareWatch(watch.watchID)), now: now)
+    try calendar.performLift(.init(id: execution, sessionID: slot.id, revision: 0, action: .startWithHealth), now: now)
     try router.persist(calendar)
-    let offer = try #require(WatchOffer(calendar.entries[0], library: .init()))
-    try watch.accept(offer)
-    try watch.record(.start)
-    while let step = watch.log?.next {
-        try watch.record(.recordSet(step.id, .init(segments: [.init(count: 5)])))
-    }
-    try watch.record(.finish(effort: nil))
-    await hook.receive(.init(id: offer.execution, finishedAt: now, sport: .strength))
+    await hook.receive(.init(id: execution, finishedAt: now, sport: .strength))
     #expect(await receiver.calls == 1)
     #expect(await hook.nextReview() == nil)
-    try calendar.receive(try #require(watch.pending))
+    while let step = calendar.entries[0].lift?.next {
+        try calendar.performLift(.init(sessionID: slot.id, revision: calendar.revision,
+                                       action: .recordSet(step.id, .init(segments: [.init(count: 5)]))), now: now)
+    }
+    try calendar.performLift(.init(sessionID: slot.id, revision: calendar.revision, action: .finish(effort: nil)), now: now)
     try router.persist(calendar)
     let completed = try #require(WorkoutFinish(calendar.entries[0]))
     await hook.receive(completed)

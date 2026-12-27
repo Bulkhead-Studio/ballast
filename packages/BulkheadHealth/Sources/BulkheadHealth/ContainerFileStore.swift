@@ -13,14 +13,12 @@ public enum ContainerStoreError: Error, LocalizedError, Sendable {
     case coordinationFailed(String)
     case invalidWorkoutID(String)
     case workoutNotFound(UUID)
-    case mealNotFound(UUID)
 
     public var errorDescription: String? {
         switch self {
         case .coordinationFailed(let reason): return "File coordination failed: \(reason)"
         case .invalidWorkoutID(let raw): return "Invalid workout UUID: \(raw)"
         case .workoutNotFound(let id): return "Planned workout not found: \(id.uuidString)"
-        case .mealNotFound(let id): return "Planned meal not found: \(id.uuidString)"
         }
     }
 }
@@ -51,10 +49,6 @@ public protocol HealthContainerStore: Sendable {
     func loadSyncStatus() throws -> SyncStatusRecord?
     func loadPlannedWorkouts(status: PlannedWorkoutStatus?) throws -> [PlannedWatchWorkout]
     func deletePlannedWorkout(id: UUID) throws
-    func saveGramMeal(_ meal: PlannedGramMeal) throws
-    func loadGramMeals(status: PlannedGramMealStatus?) throws -> [PlannedGramMeal]
-    func loadGramMeal(id: UUID) throws -> PlannedGramMeal?
-    func deleteGramMeal(id: UUID) throws
     func saveConfig(_ config: BallastConfig) throws
     func loadConfig() throws -> BallastConfig?
     func saveJournalEntry(_ entry: JournalEntry) throws
@@ -64,22 +58,11 @@ public protocol HealthContainerStore: Sendable {
     func loadGramSiblingContexts(days: Int?, exactDay: String?) throws -> [GramSiblingDailyContext]
     func saveMedicationsSnapshot(_ snapshot: MedicationsSnapshot) throws
     func loadMedicationsSnapshot() throws -> MedicationsSnapshot?
-    func saveHealthConditions(_ snapshot: HealthConditionsSnapshot) throws
-    func saveHealthConditions(_ snapshot: HealthConditionsSnapshot, replacing previous: HealthConditionsSnapshot?) throws
-    func loadHealthConditions() throws -> HealthConditionsSnapshot?
     func saveWorkoutSupplement(_ supplement: WorkoutSupplement) throws
     func saveWorkoutSupplement(_ supplement: WorkoutSupplement, replacing previous: WorkoutSupplement?) throws
     func loadWorkoutSupplement(workoutID: UUID) throws -> WorkoutSupplement?
     func loadWorkoutSupplements() throws -> [WorkoutSupplement]
     func deleteWorkoutSupplement(workoutID: UUID) throws
-    func saveHevyState(_ state: HevySyncState) throws
-    func loadHevyState() throws -> HevySyncState?
-    func saveHevyWorkout(_ workout: HevyWorkoutRecord) throws
-    func loadHevyWorkouts(since: Date?, limit: Int?) throws -> [HevyWorkoutRecord]
-    func loadHevyWorkout(id: String) throws -> HevyWorkoutRecord?
-    func loadHevyWorkout(linkedHealthWorkoutID: UUID) throws -> HevyWorkoutRecord?
-    func deleteHevyWorkout(id: String) throws
-    func clearHevyData() throws
     func purgeMirroredHealthCache() throws
     func migrateLegacyHealthCacheIfNeeded() throws
     func clearLocalHealthCache() throws
@@ -130,11 +113,6 @@ public extension HealthContainerStore {
     func loadBodyTrends() throws -> BodyTrendSnapshot? { nil }
     func saveMedicationsSnapshot(_ snapshot: MedicationsSnapshot) throws {}
     func loadMedicationsSnapshot() throws -> MedicationsSnapshot? { nil }
-    func saveHealthConditions(_ snapshot: HealthConditionsSnapshot) throws {}
-    func saveHealthConditions(_ snapshot: HealthConditionsSnapshot, replacing previous: HealthConditionsSnapshot?) throws {
-        try saveHealthConditions(snapshot)
-    }
-    func loadHealthConditions() throws -> HealthConditionsSnapshot? { nil }
     func saveWorkoutSupplement(_ supplement: WorkoutSupplement) throws {}
     func saveWorkoutSupplement(_ supplement: WorkoutSupplement, replacing previous: WorkoutSupplement?) throws {
         try saveWorkoutSupplement(supplement)
@@ -142,14 +120,6 @@ public extension HealthContainerStore {
     func loadWorkoutSupplement(workoutID: UUID) throws -> WorkoutSupplement? { nil }
     func loadWorkoutSupplements() throws -> [WorkoutSupplement] { [] }
     func deleteWorkoutSupplement(workoutID: UUID) throws {}
-    func saveHevyState(_ state: HevySyncState) throws {}
-    func loadHevyState() throws -> HevySyncState? { nil }
-    func saveHevyWorkout(_ workout: HevyWorkoutRecord) throws {}
-    func loadHevyWorkouts(since: Date?, limit: Int?) throws -> [HevyWorkoutRecord] { [] }
-    func loadHevyWorkout(id: String) throws -> HevyWorkoutRecord? { nil }
-    func loadHevyWorkout(linkedHealthWorkoutID: UUID) throws -> HevyWorkoutRecord? { nil }
-    func deleteHevyWorkout(id: String) throws {}
-    func clearHevyData() throws {}
     func purgeMirroredHealthCache() throws {}
     func migrateLegacyHealthCacheIfNeeded() throws {}
     func clearLocalHealthCache() throws {}
@@ -647,55 +617,6 @@ public final class CoordinatedContainerFileStore: HealthContainerStore, @uncheck
         try deleteFile(at: fileURL)
     }
 
-    // MARK: - Gram Meals Inbox
-
-    public func saveGramMeal(_ meal: PlannedGramMeal) throws {
-        let dir = directoryURL(BulkheadContainerLayout.gramMealsInboxDirectory)
-        let fileURL = dir.appendingPathComponent("\(meal.id.uuidString.lowercased()).json")
-        try writeJSON(meal, to: fileURL)
-    }
-
-    public func loadGramMeals(status: PlannedGramMealStatus? = nil) throws -> [PlannedGramMeal] {
-        let dir = directoryURL(BulkheadContainerLayout.gramMealsInboxDirectory)
-        let files = try listJSONFiles(in: dir)
-        let decoder = BulkheadHealthCodec.makeDecoder()
-
-        var meals: [PlannedGramMeal] = []
-        meals.reserveCapacity(files.count)
-        for file in files {
-            if let data = try readData(from: file),
-               let meal = try? decoder.decode(PlannedGramMeal.self, from: data) {
-                if let status, meal.status != status { continue }
-                meals.append(meal)
-            }
-        }
-        meals.sort { lhs, rhs in
-            if lhs.dateString != rhs.dateString {
-                return lhs.dateString < rhs.dateString
-            }
-            let lDate = lhs.createdAt ?? lhs.updatedAt ?? .distantPast
-            let rDate = rhs.createdAt ?? rhs.updatedAt ?? .distantPast
-            if lDate != rDate {
-                return lDate < rDate
-            }
-            return lhs.id.uuidString < rhs.id.uuidString
-        }
-        return meals
-    }
-
-    public func loadGramMeal(id: UUID) throws -> PlannedGramMeal? {
-        let fileURL = directoryURL(BulkheadContainerLayout.gramMealsInboxDirectory)
-            .appendingPathComponent("\(id.uuidString.lowercased()).json")
-        guard let data = try readData(from: fileURL) else { return nil }
-        return try BulkheadHealthCodec.makeDecoder().decode(PlannedGramMeal.self, from: data)
-    }
-
-    public func deleteGramMeal(id: UUID) throws {
-        let fileURL = directoryURL(BulkheadContainerLayout.gramMealsInboxDirectory)
-            .appendingPathComponent("\(id.uuidString.lowercased()).json")
-        try deleteFile(at: fileURL)
-    }
-
     // MARK: - Synced Ballast Config
 
     public func saveConfig(_ config: BallastConfig) throws {
@@ -782,44 +703,6 @@ public final class CoordinatedContainerFileStore: HealthContainerStore, @uncheck
         return try BulkheadHealthCodec.makeDecoder().decode(MedicationsSnapshot.self, from: data)
     }
 
-    // MARK: - Medical Conditions & Active Episodes (Ballast-Owned iCloud Semantic Container)
-
-    public func saveHealthConditions(_ snapshot: HealthConditionsSnapshot) throws {
-        let fileURL = directoryURL(BulkheadContainerLayout.conditionsDirectory)
-            .appendingPathComponent(BulkheadContainerLayout.conditionsFilename)
-        try writeJSON(snapshot, to: fileURL)
-    }
-
-    public func saveHealthConditions(_ snapshot: HealthConditionsSnapshot, replacing previous: HealthConditionsSnapshot?) throws {
-        let fileURL = directoryURL(BulkheadContainerLayout.conditionsDirectory)
-            .appendingPathComponent(BulkheadContainerLayout.conditionsFilename)
-        try writeJSON(snapshot, to: fileURL, immutable: previous == nil) { path in
-            guard let previous else { return }
-            let stub = Self.placeholderURL(for: path)
-            if !self.fileManager.fileExists(atPath: path.path) {
-                if self.fileManager.fileExists(atPath: stub.path) {
-                    try? self.fileManager.startDownloadingUbiquitousItem(at: stub)
-                    throw TrainingError.conflict("id", "Waiting for conditions to download from iCloud.")
-                }
-                guard previous == .empty else {
-                    throw TrainingError.conflict("id", "This item changed. Refresh before editing.")
-                }
-                return
-            }
-            let current = try BulkheadHealthCodec.makeDecoder().decode(HealthConditionsSnapshot.self, from: Data(contentsOf: path))
-            guard current == previous else {
-                throw TrainingError.conflict("id", "This item changed. Refresh before editing.")
-            }
-        }
-    }
-
-    public func loadHealthConditions() throws -> HealthConditionsSnapshot? {
-        let fileURL = directoryURL(BulkheadContainerLayout.conditionsDirectory)
-            .appendingPathComponent(BulkheadContainerLayout.conditionsFilename)
-        guard let data = try readData(from: fileURL) else { return nil }
-        return try BulkheadHealthCodec.makeDecoder().decode(HealthConditionsSnapshot.self, from: data)
-    }
-
     // MARK: - Workout Supplements (Ballast-Owned Non-HealthKit Semantics in Semantic Container)
 
     public func saveWorkoutSupplement(_ supplement: WorkoutSupplement) throws {
@@ -870,117 +753,6 @@ public final class CoordinatedContainerFileStore: HealthContainerStore, @uncheck
     private func supplementFileURL(workoutID: UUID) -> URL {
         directoryURL(BulkheadContainerLayout.workoutSupplementsDirectory)
             .appendingPathComponent("\(workoutID.uuidString.lowercased()).json")
-    }
-
-    // MARK: - Hevy Sync State & Logged Strength Workouts (Ballast-Owned iCloud Semantic Container)
-
-    public func saveHevyState(_ state: HevySyncState) throws {
-        let fileURL = directoryURL(BulkheadContainerLayout.hevyDirectory)
-            .appendingPathComponent(BulkheadContainerLayout.hevyStateFilename)
-        try writeJSON(state, to: fileURL)
-    }
-
-    public func loadHevyState() throws -> HevySyncState? {
-        let fileURL = directoryURL(BulkheadContainerLayout.hevyDirectory)
-            .appendingPathComponent(BulkheadContainerLayout.hevyStateFilename)
-        guard let data = try readData(from: fileURL) else { return nil }
-        return try BulkheadHealthCodec.makeDecoder().decode(HevySyncState.self, from: data)
-    }
-
-    public static func hevyWorkoutFilename(for workout: HevyWorkoutRecord, timeZone: TimeZone = .gmt) -> String {
-        let day = BulkheadHealthCodec.dayString(from: workout.startTime, timeZone: timeZone)
-        let safeID = sanitizeHevyID(workout.id)
-        return "\(day)_\(safeID).json"
-    }
-
-    private static func sanitizeHevyID(_ raw: String) -> String {
-        let allowed = CharacterSet.alphanumerics.union(CharacterSet(charactersIn: "-_"))
-        let cleaned = raw.unicodeScalars.map { allowed.contains($0) ? Character($0) : "_" }
-        let value = String(cleaned).trimmingCharacters(in: CharacterSet(charactersIn: "_"))
-        return value.isEmpty ? "workout" : value
-    }
-
-    private static func filenameMatchesHevyID(_ file: URL, safeID: String) -> Bool {
-        let stem = file.deletingPathExtension().lastPathComponent
-        guard stem.count > 11, let underscore = stem.firstIndex(of: "_") else { return false }
-        let suffix = stem[stem.index(after: underscore)...]
-        return suffix == safeID
-    }
-
-    public func saveHevyWorkout(_ workout: HevyWorkoutRecord) throws {
-        let dir = directoryURL(BulkheadContainerLayout.hevyWorkoutsDirectory)
-        let targetName = Self.hevyWorkoutFilename(for: workout)
-        let targetURL = dir.appendingPathComponent(targetName)
-        let safeID = Self.sanitizeHevyID(workout.id)
-        let decoder = BulkheadHealthCodec.makeDecoder()
-        if let existing = try? listJSONFiles(in: dir) {
-            for file in existing where file.lastPathComponent != targetName && Self.filenameMatchesHevyID(file, safeID: safeID) {
-                if let data = try? readData(from: file),
-                   let record = try? decoder.decode(HevyWorkoutRecord.self, from: data),
-                   record.id == workout.id {
-                    try? deleteFile(at: file)
-                }
-            }
-        }
-        try writeJSON(workout, to: targetURL)
-    }
-
-    public func loadHevyWorkouts(since: Date? = nil, limit: Int? = nil) throws -> [HevyWorkoutRecord] {
-        let dir = directoryURL(BulkheadContainerLayout.hevyWorkoutsDirectory)
-        var records: [HevyWorkoutRecord] = try readHistory(in: dir) { record in
-            if let since, record.startTime < since { return false }
-            return true
-        }
-        records.sort { ($0.startTime, $0.id) > ($1.startTime, $1.id) }
-        if let limit, limit > 0, records.count > limit {
-            return Array(records.prefix(limit))
-        }
-        return records
-    }
-
-    public func loadHevyWorkout(id: String) throws -> HevyWorkoutRecord? {
-        let dir = directoryURL(BulkheadContainerLayout.hevyWorkoutsDirectory)
-        let safeID = Self.sanitizeHevyID(id)
-        let files = try listJSONFiles(in: dir)
-        let decoder = BulkheadHealthCodec.makeDecoder()
-        for file in files where Self.filenameMatchesHevyID(file, safeID: safeID) {
-            if let data = try readData(from: file),
-               let record = try? decoder.decode(HevyWorkoutRecord.self, from: data),
-               record.id == id {
-                return record
-            }
-        }
-        return try loadHevyWorkouts(since: nil, limit: nil).first { $0.id == id }
-    }
-
-    public func loadHevyWorkout(linkedHealthWorkoutID: UUID) throws -> HevyWorkoutRecord? {
-        try loadHevyWorkouts(since: nil, limit: nil).first { $0.linkedHealthWorkoutID == linkedHealthWorkoutID }
-    }
-
-    public func deleteHevyWorkout(id: String) throws {
-        let dir = directoryURL(BulkheadContainerLayout.hevyWorkoutsDirectory)
-        let safeID = Self.sanitizeHevyID(id)
-        let decoder = BulkheadHealthCodec.makeDecoder()
-        for file in try listJSONFiles(in: dir) {
-            let candidate = Self.filenameMatchesHevyID(file, safeID: safeID)
-            if let data = try readData(from: file),
-               let record = try? decoder.decode(HevyWorkoutRecord.self, from: data) {
-                if record.id == id {
-                    try deleteFile(at: file)
-                }
-            } else if candidate {
-                try deleteFile(at: file)
-            }
-        }
-    }
-
-    public func clearHevyData() throws {
-        let stateURL = directoryURL(BulkheadContainerLayout.hevyDirectory)
-            .appendingPathComponent(BulkheadContainerLayout.hevyStateFilename)
-        try deleteFile(at: stateURL)
-        for file in try listJSONFiles(in: directoryURL(BulkheadContainerLayout.hevyWorkoutsDirectory)) {
-            try deleteFile(at: file)
-        }
     }
 
     // MARK: - Rebuildable Health Cache Lifecycle & Legacy Import
