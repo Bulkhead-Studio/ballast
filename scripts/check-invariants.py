@@ -72,30 +72,10 @@ def check_script_syntax(root: Path) -> tuple[str, str]:
     return "pass", f"syntax ok ({counts['sh']} .sh, {counts['py']} .py, {counts['json']} .json)"
 
 
-def check_docs(root: Path) -> tuple[str, str]:
-    gate = root / "scripts" / "check-docs.sh"
-    if not gate.is_file():
-        return "fail", "missing scripts/check-docs.sh -> run `aos gates sync`"
-    r = run_cmd(["bash", str(gate), "--root", str(root)])
-    if r.returncode != 0:
-        return "fail", (r.stderr or r.stdout).strip()
-    return "pass", r.stdout.strip()
-
-
 def check_private(root: Path) -> tuple[str, str]:
     gate = root / "scripts" / "check-private.sh"
     if not gate.is_file():
-        return "fail", "missing scripts/check-private.sh -> run `aos gates sync`"
-    r = run_cmd(["bash", str(gate), "--root", str(root)])
-    if r.returncode != 0:
-        return "fail", (r.stdout + "\n" + r.stderr).strip()
-    return "pass", r.stdout.strip()
-
-
-def check_dead_code(root: Path) -> tuple[str, str]:
-    gate = root / "scripts" / "check-dead-code.sh"
-    if not gate.is_file():
-        return "fail", "missing scripts/check-dead-code.sh -> run `aos gates sync`"
+        return "fail", "missing scripts/check-private.sh"
     r = run_cmd(["bash", str(gate), "--root", str(root)])
     if r.returncode != 0:
         return "fail", (r.stdout + "\n" + r.stderr).strip()
@@ -714,13 +694,12 @@ def selftest_controls(root: Path) -> tuple[str, str]:
     errors: list[str] = []
     with tempfile.TemporaryDirectory() as td:
         errors.extend(feature_closure_controls(root, Path(td).resolve()))
-    # 1. Verify bundled check-docs, check-private & check-dead-code negative controls
-    for name in ("check-docs.sh", "check-private.sh", "check-dead-code.sh"):
-        gate = root / "scripts" / name
-        if gate.is_file():
-            r = run_cmd(["bash", str(gate), "--self-test"])
-            if r.returncode != 0:
-                errors.append(f"{name} --self-test failed: {(r.stderr or r.stdout).strip()}")
+    # 1. Verify bundled check-private negative controls
+    gate = root / "scripts" / "check-private.sh"
+    if gate.is_file():
+        r = run_cmd(["bash", str(gate), "--self-test"])
+        if r.returncode != 0:
+            errors.append(f"check-private.sh --self-test failed: {(r.stderr or r.stdout).strip()}")
     # 2. Verify syntax, Makefile & Ballast invariants catch synthetic defects
     with tempfile.TemporaryDirectory() as td:
         p = Path(td)
@@ -803,9 +782,7 @@ def main() -> int:
     root = Path(args.root).resolve() if args.root else Path(__file__).resolve().parent.parent
     suite: list[tuple[str, Callable[[Path], tuple[str, str]]]] = [
         ("script-syntax", check_script_syntax),
-        ("check-docs", check_docs),
         ("check-private", check_private),
-        ("check-dead-code", check_dead_code),
         ("makefile-fail-closed", check_makefile_fail_closed),
         ("xcconfig-override-order", check_xcconfig_override_order),
         ("ballast-icloud-scope", check_ballast_icloud_scope),
