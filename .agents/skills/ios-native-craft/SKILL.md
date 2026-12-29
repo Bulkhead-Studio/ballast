@@ -42,7 +42,7 @@ Build Apple-native apps that feel unmistakably like first-party iOS—sharper, f
 - **Dynamic Island & Live Activities (`ActivityKit`):** Surface live progress/hardware sessions on Lock Screen and Compact/Minimal/Expanded Island; end cleanly via `Activity.end(..., dismissalPolicy:)`.
 - **Apple Watch:** Send scannable local `UNNotification` payloads (concise metric + action buttons + haptic—zero prose walls). Add a `watchOS` companion and `WidgetKit` Watch complications / Smart Stack widgets when wrist glanceability or quick control adds value.
 - **Widgets & Control Center (`WidgetKit`):** Ship Home/Lock Screen accessories (`.accessoryCircular`, `.accessoryRectangular`, `.accessoryInline`) and `ControlWidget` toggles/triggers for Control Center and the Action Button.
-- **App Intents (`AppIntents`):** Expose core actions to Siri, Spotlight, Control Center, Action Button, and Shortcuts (`openAppWhenRun = false` for silent background actions; see [apple-shortcuts](../apple-shortcuts/SKILL.md) for `.shortcut` plist composition).
+- **App Intents (`AppIntents`):** Expose core actions to Siri, Spotlight, Control Center, Action Button, and Shortcuts (`openAppWhenRun = false` for silent background actions).
 
 ## 5. Black-Magic Speed & Zero Battery Hit
 - **Event-driven OS handoffs—never poll:** Ban background timers, busy loops, continuous background BLE scans, and unnecessary wake-locks. Hand waiting to OS daemons so the app stays suspended/terminated at **0% CPU** between events.
