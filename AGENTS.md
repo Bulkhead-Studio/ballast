@@ -19,5 +19,6 @@
 - **Signing** uses [Config/Base.xcconfig](Config/Base.xcconfig) and gitignored `Config/LocalSigning.xcconfig` included last. Never commit Team IDs, identities, UDIDs, personal bundle prefixes, credentials, health exports, `.mobileprovision`, `.p12`, or `.p8` files.
 - **macOS & signing:** Build, test, and sign Apple targets on macOS with Xcode (signed deploys require an unlocked GUI Keychain session).
 - **Methodology (BPINP):** Follow BPINP (Best Part Is No Part) — keep changes clean and minimal, and research SOTA / existing solutions outside the repo before reinventing the wheel.
+- **Git:** Work directly on `main` with linear commits (no feature branches, worktrees, or PRs); run the fast gate before pushing.
 - **Native apps** use Swift 6 strict concurrency, SwiftUI, `@Observable`, and iOS 26/27 Liquid Glass APIs verified in installed SDK interfaces (see [.agents/skills/ios-native-craft/SKILL.md](.agents/skills/ios-native-craft/SKILL.md)). Use OS callbacks for Bluetooth, HealthKit, and WorkoutKit; never use polling timers.
 - **Code and tests** define behavior. Keep entry module ownership headers to 3–8 lines, preserve `INVARIANT:` and `WHY:` tags, record consequential choices and rejected options in [DECISIONS.md](DECISIONS.md), and limit nested READMEs to 60 lines.
